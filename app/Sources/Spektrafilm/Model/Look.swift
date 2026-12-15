@@ -62,6 +62,27 @@ struct LensSettings: Codable, Equatable, Sendable {
     var chromaticAberration = true
 }
 
+/// The part of lens correction a look carries: whether it's on and how strong. Which profile
+/// corrects a photo belongs to that photo (its lens, matched or chosen), so a look never changes it.
+struct LensCorrection: Codable, Equatable, Sendable {
+    var enabled: Bool
+    var distortion: Double
+    var vignetting: Double
+    var chromaticAberration: Bool
+}
+
+extension LensSettings {
+    var correction: LensCorrection {
+        get { LensCorrection(enabled: enabled, distortion: distortion, vignetting: vignetting, chromaticAberration: chromaticAberration) }
+        set {
+            enabled = newValue.enabled
+            distortion = newValue.distortion
+            vignetting = newValue.vignetting
+            chromaticAberration = newValue.chromaticAberration
+        }
+    }
+}
+
 /// What the lens database knows about the open photo.
 struct LensInfo: Decodable, Sendable, Equatable {
     struct Shot: Decodable, Sendable, Equatable {

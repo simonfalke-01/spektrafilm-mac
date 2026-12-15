@@ -21,6 +21,8 @@ cp "$binary" "$app/Contents/MacOS/Spektrafilm"
 cp -R "$root/app/Resources/." "$app/Contents/Resources/"
 cp -R "${binary:h}/SpektraEngine_SpektraEngine.bundle" "$app/Contents/Resources/"
 cp "$root/../spektrafilm-swift/"{LICENSE,SPEKTRAFILM_LICENSE.txt} "$app/Contents/Resources/"
+# the Fotufilm profiles' licence (the engine bundle above also carries it, with CHANGELOG.txt)
+cp "$root/../spektrafilm-swift/Sources/SpektraEngine/Resources/FOTUFILM_LICENSE.txt" "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

@@ -2,10 +2,6 @@ import AppKit
 import CoreImage
 import SpektraEngine
 
-struct ProgressEvent: Sendable {
-    let step: Int
-}
-
 struct OpenedSource: Sendable {
     let original: CGImage
     let highlights: [CGPoint]
@@ -54,8 +50,11 @@ actor NativeRenderer {
         let frame = RGBImage(rendering: image)
         let proxy = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1440))
         let thumb = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 256))
+        // the original as the RAW is normally seen, not the engine's flat linear input
+        let shown = url.isRawImage ? try source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: true) : image
+        try Task.checkCancellation()
         let context = CIContext()
-        guard let original = context.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
+        guard let original = context.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
         else { throw PipelineError.invalid("Could not display the original photo.") }
         let color = try Tables.load().colourSpaces["ITU-R BT.2020"]!
         let readings = Dictionary(uniqueKeysWithValues: MeteringMethod.allCases.map {
@@ -145,8 +144,7 @@ actor NativeRenderer {
     }
 
     func export(_ url: URL, input: URL, edits: Adjustments, exact: Bool, format: ExportFormat,
-                space: ColorSpaceOption, linear: Bool, metadata: URL?, progress: @Sendable (ProgressEvent) -> Void) throws {
-        progress(.init(step: 1))
+                space: ColorSpaceOption, linear: Bool, metadata: URL?) throws {
         if openedURL != input || settings?.needsDecode(from: edits.source) != false {
             _ = try open(input, source: edits.source)
         }
@@ -155,13 +153,10 @@ actor NativeRenderer {
         let isLinear = format == .exr || (format.supportsLinear && linear)
         var p = try look.parameters(for: pipe, exact: exact, output: space, linear: isLinear)
         p.io.upscaleFactor = look.scan.resolution.rawValue
-        progress(.init(step: 3))
         let pixels = try pipe.process(full, parameters: p, digested: true, meteredEV: meters[look.camera.metering])
         try Task.checkCancellation()
-        progress(.init(step: 7))
         try pixels.writePhoto(url, format: format, space: space, linear: isLinear, turns: edits.source.quarterTurns,
                               metadata: metadata, pipeline: pipe)
-        progress(.init(step: 9))
     }
 }
 

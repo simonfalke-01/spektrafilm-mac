@@ -385,17 +385,21 @@ struct LooksPanel: View {
         LazyVGrid(columns: presetColumns, spacing: Space.xs) {
             ForEach(store.looks) { saved in
                 PresetTile(title: saved.name, image: session.filmThumbnails[saved.look.film.stock],
-                           isSelected: saved.look == session.adjustments.look,
+                           isSelected: session.shows(saved),
                            badge: store.defaultLookID == saved.id ? "Default" : nil) {
-                    session.apply(saved.look, named: "Apply Look")
+                    session.apply(saved)
                 }
                 .draggable(saved)
                 .contextMenu {
-                    Button("Apply") { session.apply(saved.look, named: "Apply Look") }
-                    Button("Rename…") { name = saved.name; renaming = saved }
-                    Button(store.defaultLookID == saved.id ? "Stop Using for New Photos" : "Use for New Photos") {
-                        store.defaultLookID = store.defaultLookID == saved.id ? nil : saved.id
+                    Button("Apply") { session.apply(saved) }
+                    Button("Update with Current Settings") {
+                        store.update(saved.id, look: session.adjustments.look, lens: session.sourceSettings.lens.correction)
                     }
+                    .disabled(session.shows(saved) && saved.lens != nil)
+                    Divider()
+                    Button("Rename…") { name = saved.name; renaming = saved }
+                    Toggle("Default Look", isOn: Binding { store.defaultLookID == saved.id }
+                           set: { store.defaultLookID = $0 ? saved.id : nil })
                     Divider()
                     Button("Delete", role: .destructive) { store.delete(saved.id) }
                 }
@@ -425,7 +429,7 @@ struct LooksPanel: View {
         .controlSize(.large)
         .alert("Save Look", isPresented: $session.isNamingLook) {
             TextField("Name", text: $name)
-            Button("Save") { store.save(session.adjustments.look, named: name); name = "" }
+            Button("Save") { store.save(session.adjustments.look, lens: session.sourceSettings.lens.correction, named: name); name = "" }
             Button("Cancel", role: .cancel) { name = "" }
         }
         .alert("Rename Look", isPresented: Binding { renaming != nil } set: { if !$0 { renaming = nil } }) {

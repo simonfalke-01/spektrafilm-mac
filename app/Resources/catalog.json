@@ -115,6 +115,82 @@
    }
   },
   {
+   "id": "kodak_portra_400nc",
+   "name": "Kodak Portra 400NC",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "kodak_portra_400vc",
+   "name": "Kodak Portra 400VC",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
    "id": "kodak_portra_800",
    "name": "Kodak Portra 800",
    "type": "negative",
@@ -274,6 +350,82 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "kodak_kodacolor_100",
+   "name": "Kodak Kodacolor 100",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 100,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "kodak_aerocolor_2460",
+   "name": "Kodak Aerocolor IV 2460",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": null,
    "defaults": {
     "halationStrength": [
      0.08,
@@ -495,6 +647,158 @@
    }
   },
   {
+   "id": "kodak_exr_100t",
+   "name": "Kodak EXR 100T",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_pro_160ns",
+   "name": "Fujifilm Pro 160NS",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 160,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_pro_160s",
+   "name": "Fujifilm Pro 160S",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 160,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_pro_160c",
+   "name": "Fujifilm Pro 160C",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 160,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
    "id": "fujifilm_pro_400h",
    "name": "Fujifilm Pro 400H",
    "type": "negative",
@@ -533,6 +837,44 @@
    }
   },
   {
+   "id": "fujifilm_pro_800z",
+   "name": "Fujifilm Pro 800Z",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 800,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
    "id": "fujifilm_c200",
    "name": "Fujifilm C200",
    "type": "negative",
@@ -540,6 +882,120 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 200,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_superia_200",
+   "name": "Fujifilm Superia 200",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 200,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_reala_100",
+   "name": "Fujifilm Superia Reala 100",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 100,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_reala_ace",
+   "name": "Fujifilm Reala Ace",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 100,
    "defaults": {
     "halationStrength": [
      0.08,
@@ -609,6 +1065,690 @@
    }
   },
   {
+   "id": "fujifilm_true_definition_400",
+   "name": "Fujifilm True Definition 400",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_superia_1600",
+   "name": "Fujifilm Superia 1600",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "fujifilm_crystal_archive_typeii",
+   "speed": 1600,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_f64d",
+   "name": "Fujifilm F-64D",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_eterna_250d",
+   "name": "Fujifilm Eterna 250D",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_eterna_vivid_250d",
+   "name": "Fujifilm Eterna Vivid 250D",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_reala_500d",
+   "name": "Fujifilm Reala 500D",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_eterna_vivid_160",
+   "name": "Fujifilm Eterna Vivid 160",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_eterna_250",
+   "name": "Fujifilm Eterna 250",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_eterna_400",
+   "name": "Fujifilm Eterna 400",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_eterna_500",
+   "name": "Fujifilm Eterna 500",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_eterna_vivid_500",
+   "name": "Fujifilm Eterna Vivid 500",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2383",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     50.0,
+     50.0,
+     50.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "agfa_portrait_xps_160",
+   "name": "Agfa Portrait XPS 160",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 160,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "konica_professional_160",
+   "name": "Konica Minolta Professional 160",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 160,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "cinestill_400d",
+   "name": "CineStill 400D",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.3,
+     0.1,
+     0.015
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "cinestill_800t",
+   "name": "CineStill 800T",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 800,
+   "defaults": {
+    "halationStrength": [
+     0.3,
+     0.1,
+     0.015
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "lomography_color_100",
+   "name": "Lomography Color Negative 100",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": 100,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "lomography_lomochrome_metropolis",
+   "name": "LomoChrome Metropolis",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
+   "id": "lomography_lomochrome_turquoise",
+   "name": "LomoChrome Turquoise",
+   "type": "negative",
+   "support": "film",
+   "use": "still",
+   "targetPrint": "kodak_portra_endura",
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.336,
+     0.319,
+     0.273
+    ],
+    "couplerRToGB": [
+     0.353,
+     0.302
+    ],
+    "couplerGToRB": [
+     0.154,
+     0.353
+    ],
+    "couplerBToRG": [
+     0.168,
+     0.226
+    ]
+   }
+  },
+  {
    "id": "kodak_ektachrome_100",
    "name": "Kodak Ektachrome 100",
    "type": "positive",
@@ -647,6 +1787,44 @@
    }
   },
   {
+   "id": "kodak_kodachrome_25",
+   "name": "Kodak Kodachrome 25",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 25,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
    "id": "kodak_kodachrome_64",
    "name": "Kodak Kodachrome 64",
    "type": "positive",
@@ -654,6 +1832,120 @@
    "use": "still",
    "targetPrint": null,
    "speed": 64,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "kodak_kodachrome_200",
+   "name": "Kodak Kodachrome 200",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 200,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "kodak_aerochrome_1443",
+   "name": "Kodak Aerochrome III 1443 (infrared)",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_velvia_50",
+   "name": "Fujifilm Velvia 50",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 50,
    "defaults": {
     "halationStrength": [
      0.08,
@@ -723,6 +2015,44 @@
    }
   },
   {
+   "id": "fujifilm_velvia_100f",
+   "name": "Fujifilm Velvia 100F",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 100,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
    "id": "fujifilm_provia_100f",
    "name": "Fujifilm Provia 100F",
    "type": "positive",
@@ -757,6 +2087,424 @@
     "couplerBToRG": [
      0.078,
      0.078
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_provia_400f",
+   "name": "Fujifilm Provia 400F",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_provia_400x",
+   "name": "Fujifilm Provia 400X",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_astia_100f",
+   "name": "Fujifilm Astia 100F",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 100,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_sensia_100",
+   "name": "Fujifilm Sensia 100",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 100,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_sensia_200",
+   "name": "Fujifilm Sensia 200",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 200,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_sensia_400",
+   "name": "Fujifilm Sensia 400",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 400,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fujifilm_64t_type_ii",
+   "name": "Fujifilm 64T Type II",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 64,
+   "defaults": {
+    "halationStrength": [
+     0.015,
+     0.005,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "agfa_agfachrome_50",
+   "name": "Agfa Agfachrome 50",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 50,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "agfa_agfachrome_100",
+   "name": "Agfa Agfachrome 100",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 100,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "agfa_agfachrome_200",
+   "name": "Agfa Agfachrome 200",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": 200,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
+    ]
+   }
+  },
+  {
+   "id": "fotufilm_infrared_color",
+   "name": "Infrared Color (creative)",
+   "type": "positive",
+   "support": "film",
+   "use": "still",
+   "targetPrint": null,
+   "speed": null,
+   "defaults": {
+    "halationStrength": [
+     0.08,
+     0.02,
+     0.0
+    ],
+    "halationFirstSigma": [
+     65.0,
+     65.0,
+     65.0
+    ],
+    "couplerGammaSame": [
+     0.12,
+     0.08,
+     0.06
+    ],
+    "couplerRToGB": [
+     0.12,
+     0.06
+    ],
+    "couplerGToRB": [
+     0.08,
+     0.06
+    ],
+    "couplerBToRG": [
+     0.06,
+     0.06
     ]
    }
   }
@@ -799,6 +2547,15 @@
    "speed": null
   },
   {
+   "id": "kodak_ultra_endura",
+   "name": "Kodak Professional Ultra Endura",
+   "type": "negative",
+   "support": "paper",
+   "use": "still",
+   "targetPrint": null,
+   "speed": null
+  },
+  {
    "id": "fujifilm_crystal_archive_typeii",
    "name": "Fujifilm Crystal Archive Type II",
    "type": "negative",
@@ -819,6 +2576,51 @@
   {
    "id": "kodak_2393",
    "name": "Kodak Vision Premier 2393",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": null,
+   "speed": null
+  },
+  {
+   "id": "fujifilm_eterna_cp_3513di",
+   "name": "Fujifilm Eterna-CP 3513DI",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": null,
+   "speed": null
+  },
+  {
+   "id": "fujifilm_eterna_cp_3514di",
+   "name": "Fujifilm Eterna-CP 3514DI",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": null,
+   "speed": null
+  },
+  {
+   "id": "fujifilm_eterna_cp_3521xd",
+   "name": "Fujifilm Eterna-CP 3521XD",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": null,
+   "speed": null
+  },
+  {
+   "id": "fujifilm_eterna_cp_3523xd",
+   "name": "Fujifilm Eterna-CP 3523XD",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": null,
+   "speed": null
+  },
+  {
+   "id": "agfa_print_cp30",
+   "name": "Agfa Print CP30",
    "type": "negative",
    "support": "film",
    "use": "cine",

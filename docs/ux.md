@@ -84,7 +84,7 @@ them around the photographer's mental model: the physical process.
 | ADVANCED / tune: film gamma factor | Film > Contrast |
 | ADVANCED / experimental: print illuminant | Print > Advanced (enlarger lamp) |
 | ADVANCED / experimental: film / print channel swap | Film > Experimental, Print > Experimental |
-| CONFIG / save current as default | Looks > Set as Default for New Photos |
+| CONFIG / save current as default | Looks > Default Look (context menu), Settings > Default look |
 | CONFIG / save current to file, load from file | Looks > Export Look, Import Look |
 | CONFIG / restore factory default | Edit > Reset All Adjustments |
 | CONFIG / display: display transform | Always on: the canvas is colour managed by macOS |

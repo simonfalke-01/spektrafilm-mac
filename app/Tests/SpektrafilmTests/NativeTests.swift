@@ -41,7 +41,7 @@ import SpektraEngine
     for format in ExportFormat.allCases {
         let url = dir.appendingPathComponent("export-"+format.rawValue+"."+format.fileExtension)
         try await renderer.export(url,input:input,edits:edits,exact:true,format:format,space:.proPhoto,
-                                  linear:format.supportsLinear,metadata:input) { _ in }
+                                  linear:format.supportsLinear,metadata:input)
         let decoded = try RGBImage(contentsOf:url)
         #expect(decoded.width == 144 && decoded.height == 192)
         #expect(decoded.pixels.allSatisfy { $0.isFinite })
@@ -58,4 +58,24 @@ import SpektraEngine
     let image = try await renderer.render(Look(),pass:.full,exact:true)
     #expect(image.width == opened.original.width)
     #expect(image.height == opened.original.height)
+}
+
+/// Saving over a file writes into it, so Lightroom Classic, which watches the file it sent to Edit In,
+/// always sees the change. A file swapped into its place would be a different file.
+@Test func savingOverAFileKeepsTheFile() throws {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("photo-Edit.tif")
+    let pipeline = try FilmPipeline()
+    func identity() throws -> Int { try FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber] as! Int }
+    try RGBImage(width: 64, height: 48, pixels: Array(repeating: 0.2, count: 64 * 48 * 3))
+        .writePhoto(url, format: .tiff16, space: .proPhoto, linear: false, turns: 0, metadata: nil, pipeline: pipeline)
+    let before = try identity()
+    try RGBImage(width: 64, height: 48, pixels: Array(repeating: 0.7, count: 64 * 48 * 3))
+        .writePhoto(url, format: .tiff16, space: .proPhoto, linear: false, turns: 0, metadata: nil, pipeline: pipeline)
+    #expect(try identity() == before)
+    let written = try RGBImage(contentsOf: url)
+    #expect(written.width == 64 && written.pixels.allSatisfy { $0 > 0.5 })
+    #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["photo-Edit.tif"])
 }

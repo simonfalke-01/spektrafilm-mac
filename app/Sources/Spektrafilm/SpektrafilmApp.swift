@@ -1,37 +1,13 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-extension Notification.Name { static let openPhoto = Notification.Name("OpenPhoto") }
-
 @main
 struct SpektrafilmApp: App {
-    @State private var session: PhotoSession? = ProcessInfo.processInfo.environment["SPEKTRAFILM_PHOTO"].map {
-        PhotoDocument.makeSession(file: URL(fileURLWithPath: $0))
-    }
-
     var body: some Scene {
-        WindowGroup {
-            Group {
-                if let session {
-                    PhotoWindow(session: session).id(ObjectIdentifier(session))
-                } else {
-                    ContentUnavailableView {
-                        Label("Spektrafilm", systemImage: "camera.aperture")
-                    } description: {
-                        Text("Open a photo to develop it.")
-                    } actions: {
-                        Button("Open Photo…") { PhotoDocument.choose() }.buttonStyle(.borderedProminent)
-                    }
-                }
-            }
-                .onOpenURL { url in
-                    guard url.isFileURL else { return }
-                    session = PhotoDocument.makeSession(file: url)
-                }
-                .onReceive(NotificationCenter.default.publisher(for: .openPhoto)) { message in
-                    if let url = message.object as? URL { session = PhotoDocument.makeSession(file: url) }
-                }
-                .frame(minWidth: 1000, minHeight: 640)
+        // One window per photo, identified by the file it was opened with. Each window owns its
+        // session, so opening another photo never changes what an existing window shows.
+        WindowGroup(for: URL.self) { $file in
+            PhotoWindowRoot(file: $file)
         }
         .defaultSize(width: 1480, height: 940)
         .defaultLaunchBehavior(.presented)
@@ -45,20 +21,95 @@ struct SpektrafilmApp: App {
     }
 }
 
+/// A window's content: its photo, or an invitation to open one.
+struct PhotoWindowRoot: View {
+    @Binding var file: URL?
+    @State private var session: PhotoSession?
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Group {
+            if let session {
+                PhotoWindow(session: session).id(ObjectIdentifier(session))
+            } else {
+                ContentUnavailableView {
+                    Label("Spektrafilm", systemImage: "camera.aperture")
+                } description: {
+                    Text("Open a photo to develop it.")
+                } actions: {
+                    Button("Open Photo…") { open(PhotoDocument.choose()) }.buttonStyle(.borderedProminent)
+                }
+                .navigationTitle("Spektrafilm")
+            }
+        }
+        .frame(minWidth: 1000, minHeight: 640)
+        // Photos opened from Finder or Lightroom: a window takes its own photo again (and comes to
+        // the front); an empty window takes any photo; anything else gets a new window.
+        .handlesExternalEvents(preferring: file.map { [$0.absoluteString] } ?? [],
+                               allowing: file.map { [$0.absoluteString] } ?? ["*"])
+        .onOpenURL { url in
+            guard url.isFileURL else { return }
+            open([url])
+        }
+        .onChange(of: file, initial: true) { _, url in
+            if session == nil, let url { session = PhotoDocument.makeSession(file: url) }
+        }
+        .task {
+            if file == nil, let launch = PhotoDocument.takeLaunchPhoto() { file = launch }
+        }
+        .focusedSceneValue(\.openPhotos, OpenPhotosAction(perform: open))
+    }
+
+    /// Shows the photos: the first in this window if it is empty, each other in its own window
+    /// (SwiftUI brings a window that already shows one of them to the front instead).
+    private func open(_ urls: [URL]) {
+        for url in urls.map(\.standardizedFileURL) {
+            if file == nil {
+                file = url
+            } else if url != file {
+                openWindow(value: url)
+            }
+        }
+    }
+}
+
+/// Opens photos from the menu bar into the frontmost window, or new windows.
+struct OpenPhotosAction {
+    let perform: @MainActor ([URL]) -> Void
+    @MainActor func callAsFunction(_ urls: [URL]) { perform(urls) }
+}
+
+extension FocusedValues {
+    @Entry var openPhotos: OpenPhotosAction?
+}
+
 /// The menu bar. Every command acts on the frontmost photo window.
 struct AppCommands: Commands {
     @FocusedValue(PhotoSession.self) private var session
+    @FocusedValue(\.openPhotos) private var openPhotos
+    @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("Open…") { PhotoDocument.choose() }.keyboardShortcut("o")
+            Button("Open…") {
+                let urls = PhotoDocument.choose()
+                if let openPhotos { openPhotos(urls) } else { urls.forEach { openWindow(value: $0.standardizedFileURL) } }
+            }
+            .keyboardShortcut("o")
         }
-        CommandGroup(replacing: .saveItem) {
-            Button("Export…") { session?.isPresentingExport = true }
+        // after Close, which stays in this group
+        CommandGroup(after: .saveItem) {
+            Button(session?.lightroomTarget != nil ? "Save to Lightroom" : (session?.saveDestination != nil ? "Save" : "Save…")) {
+                session?.save()
+            }
+            .keyboardShortcut("s")
+            .disabled(session == nil || session?.activity != nil)
+            Button("Export…") { session?.presentExport() }
                 .keyboardShortcut("e")
-                .disabled(session == nil)
+                .disabled(session == nil || session?.activity != nil)
+            Divider()
             Button("Show in Finder") {
-                if let url = session?.fileURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+                if let url = session?.lightroomTarget ?? session?.fileURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
             .disabled(session == nil)
@@ -83,7 +134,6 @@ struct AppCommands: Commands {
             Button("Rotate Right") { session?.rotate(clockwise: true) }
                 .keyboardShortcut("]")
             Divider()
-            Divider()
             Button("Next Film") { step(film: 1) }
                 .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
             Button("Previous Film") { step(film: -1) }
@@ -104,7 +154,7 @@ struct AppCommands: Commands {
             if !LooksStore.shared.looks.isEmpty {
                 Menu("Apply Look") {
                     ForEach(LooksStore.shared.looks) { saved in
-                        Button(saved.name) { session?.apply(saved.look, named: "Apply Look") }
+                        Button(saved.name) { session?.apply(saved) }
                     }
                 }
             }
@@ -180,8 +230,8 @@ private struct GeneralSettings: View {
 
     var body: some View {
         Form {
-            Picker("New photos start with", selection: $looks.defaultLookID) {
-                Text("Default settings").tag(UUID?.none)
+            Picker("Default look", selection: $looks.defaultLookID) {
+                Text("None").tag(UUID?.none)
                 if !looks.looks.isEmpty { Divider() }
                 ForEach(looks.looks) { Text($0.name).tag(Optional($0.id)) }
             }
@@ -231,12 +281,19 @@ private struct LightroomSettings: View {
 
 @MainActor
 enum PhotoDocument {
-    static func choose() {
+    /// File > Open: the standard app-modal open panel, as in every document app.
+    static func choose() -> [URL] {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image,.rawImage]
-        if panel.runModal() == .OK, let url = panel.url {
-            NotificationCenter.default.post(name: .openPhoto, object: url)
-        }
+        panel.allowedContentTypes = [.image, .rawImage]
+        panel.allowsMultipleSelection = true
+        return panel.runModal() == .OK ? panel.urls : []
+    }
+
+    /// A photo named by the launch environment (for scripted runs), handed to the first window only.
+    private static var launchPhoto = ProcessInfo.processInfo.environment["SPEKTRAFILM_PHOTO"].map { URL(fileURLWithPath: $0) }
+    static func takeLaunchPhoto() -> URL? {
+        defer { launchPhoto = nil }
+        return launchPhoto
     }
 
     static func makeSession(file: URL) -> PhotoSession {
@@ -252,7 +309,7 @@ enum PhotoDocument {
         }
         let session = PhotoSession(catalog:catalog, fileURL:url, isLightroomSession:lightroom, isRaw:url.isRawImage)
         session.lightroomTarget = lightroom ? file : nil
-        if let saved = LooksStore.shared.defaultLook { session.adjustments.look = saved.look }
+        if let saved = LooksStore.shared.defaultLook { session.start(with: saved) }
         session.surround = Surround(rawValue: UserDefaults.standard.string(forKey:"defaultSurround") ?? "") ?? .dark
         return session
     }

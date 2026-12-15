@@ -23,14 +23,20 @@ extension ColorSpaceOption {
 }
 
 extension SourceSettings {
-    func decode(_ url: URL, lens info: LensInfo?, gpu: GPU) throws -> CIImage {
+    /// The photo as the engine takes it: a RAW developed linearly, with no tone curve. With
+    /// `forDisplay`, a RAW is developed as the system shows it instead (its standard contrast and
+    /// exposure), for the original the canvas compares against; white balance and lens correction
+    /// are the same either way, so the two line up.
+    func decode(_ url: URL, lens info: LensInfo?, gpu: GPU, forDisplay: Bool = false) throws -> CIImage {
         if url.isRawImage {
             guard let raw = CIRAWFilter(imageURL: url) else { throw PipelineError.invalid("Unsupported RAW image") }
-            raw.boostAmount = 0
-            raw.shadowBias = 0
-            raw.baselineExposure = 0
-            raw.isGamutMappingEnabled = false
-            if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
+            if !forDisplay {
+                raw.boostAmount = 0
+                raw.shadowBias = 0
+                raw.baselineExposure = 0
+                raw.isGamutMappingEnabled = false
+                if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
+            }
             if raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = false }
             switch whiteBalance {
             case .asShot: break
@@ -98,7 +104,20 @@ extension RGBImage {
             CGImageDestinationAddImage(dest,image,properties as CFDictionary)
             guard CGImageDestinationFinalize(dest) else { throw PipelineError.invalid("Failed writing photo") }
         }
-        if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: temporary) }
-        else { try fm.moveItem(at: temporary, to: url) }
+        if fm.fileExists(atPath: url.path) {
+            // Written into the existing file, as Photoshop saves: Lightroom Classic watches the file it
+            // handed to Edit In, and a file swapped in its place (a new file at the same path) reaches it
+            // only when it happens to read the folder again. The photo is fully encoded first, so a
+            // failed render never touches the original.
+            let data = try Data(contentsOf: temporary, options: .mappedIfSafe)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: 0)
+            try handle.write(contentsOf: data)
+            try handle.truncate(atOffset: UInt64(data.count))
+            try handle.synchronize()
+        } else {
+            try fm.moveItem(at: temporary, to: url)
+        }
     }
 }

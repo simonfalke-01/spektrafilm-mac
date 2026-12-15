@@ -247,9 +247,9 @@ private struct GrainStrip: View {
 // MARK: - Dye layers
 
 /// The grain of each dye layer on its own, measured from the engine: the film's density in that
-/// layer around its mean, drawn in the dye's colour, with its RMS granularity (density σ × 1000,
-/// the figure on film datasheets). Yellow (blue-sensitive) on top, then magenta, then cyan, as the
-/// layers are coated. Drag a layer sideways for coarser or finer crystals in it.
+/// layer around its mean, drawn in the dye's colour, with its crystal size relative to all layers
+/// (its RMS granularity, density σ × 1000, is in the tooltip). Yellow (blue-sensitive) on top, then
+/// magenta, then cyan, as the layers are coated. Drag a layer sideways for coarser or finer crystals in it.
 private struct LayerGrain: View {
     @Binding var grain: FilmSettings.Grain
     let strips: GrainStrips?
@@ -274,10 +274,18 @@ private struct LayerGrain: View {
                 let band = size.height / 3
                 ZStack(alignment: .topLeading) {
                     if let image = strips?.layers {
-                        Image(decorative: image, scale: 1)
-                            .interpolation(.none)
-                            .frame(width: size.width, height: size.height, alignment: .topLeading)
-                            .clipped()
+                        // the engine stacks the three layers in one image; each goes into its own row,
+                        // drawn pixel for pixel (never scaled, which would change the grain)
+                        let rows = image.height / 3
+                        ForEach(0..<3, id: \.self) { row in
+                            if let layer = image.cropping(to: CGRect(x: 0, y: row * rows, width: image.width, height: rows)) {
+                                Image(decorative: layer, scale: 1)
+                                    .interpolation(.none)
+                                    .frame(width: size.width, height: band, alignment: .topLeading)
+                                    .clipped()
+                                    .offset(y: CGFloat(row) * band)
+                            }
+                        }
                     } else {
                         ProgressView().controlSize(.mini).frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
@@ -288,16 +296,9 @@ private struct LayerGrain: View {
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(dyeColors[channel])
                             Spacer(minLength: 0)
-                            if active {
-                                Text("×" + UnitFormat.with(1).string(grain.particleScale.array[channel]))
-                                    .font(.system(size: 9.5, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(Color.scopeText)
-                            }
-                            if let rms = strips?.rms[safe: channel] {
-                                Text("RMS \(UnitFormat.with(rms < 10 ? 1 : 0).string(rms))")
-                                    .font(.system(size: 9.5, weight: active ? .semibold : .regular).monospacedDigit())
-                                    .foregroundStyle(active ? Color.scopeText : Color.scopeLabel)
-                            }
+                            Text("×" + UnitFormat.with(1).string(grain.particleScale.array[channel]))
+                                .font(.system(size: 9.5, weight: active ? .semibold : .regular).monospacedDigit())
+                                .foregroundStyle(active ? Color.scopeText : Color.scopeLabel)
                         }
                         .padding(.horizontal, 7)
                         .frame(width: size.width, height: band)
@@ -310,7 +311,8 @@ private struct LayerGrain: View {
                             if active { Rectangle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1) }
                         }
                         .offset(y: CGFloat(row) * band)
-                        .help("\(dyeNames[channel]) dye, formed in the layer that records \(sensitivity[channel]) light")
+                        .help("\(dyeNames[channel]) dye, formed in the layer that records \(sensitivity[channel]) light"
+                              + (strips?.rms[safe: channel].map { ". RMS granularity \(UnitFormat.with($0 < 10 ? 1 : 0).string($0))." } ?? "."))
                     }
                 }
                 .contentShape(Rectangle())

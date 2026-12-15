@@ -152,12 +152,10 @@ final class RenderPipeline {
     }
 
     func export(to url: URL, format: ExportFormat, colorSpace: ColorSpaceOption, linear: Bool, copyMetadata: Bool,
-                metadataSource: URL?, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> URL {
+                metadataSource: URL?) async throws {
         guard let session = owner else { throw PipelineError.invalid("The photo is closed.") }
         try await renderer.export(url, input: session.fileURL, edits: session.adjustments, exact: exact, format: format,
-                                  space: colorSpace, linear: linear, metadata: copyMetadata ? metadataSource ?? session.fileURL : nil,
-                                  progress: progress)
-        return url
+                                  space: colorSpace, linear: linear, metadata: copyMetadata ? metadataSource ?? session.fileURL : nil)
     }
 }
 

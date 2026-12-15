@@ -14,6 +14,8 @@ struct SavedLook: Codable, Identifiable, Equatable, Sendable, Transferable {
     var id = UUID()
     var name: String
     var look: Look
+    /// Lens correction, when the look was saved with it (looks from before this have none).
+    var lens: LensCorrection?
     var created = Date()
 
     static var transferRepresentation: some TransferRepresentation {
@@ -23,6 +25,16 @@ struct SavedLook: Codable, Identifiable, Equatable, Sendable, Transferable {
             try JSONEncoder().encode(saved).write(to: url)
             return SentTransferredFile(url)
         }
+    }
+}
+
+extension SavedLook {
+    /// `adjustments` with this look, and its lens correction when it has one.
+    func applied(to adjustments: Adjustments) -> Adjustments {
+        var next = adjustments
+        next.look = look
+        if let lens { next.source.lens.correction = lens }
+        return next
     }
 }
 
@@ -60,8 +72,8 @@ final class LooksStore {
     var defaultLook: SavedLook? { looks.first { $0.id == defaultLookID } }
 
     @discardableResult
-    func save(_ look: Look, named name: String) -> SavedLook {
-        let saved = SavedLook(name: uniqueName(name), look: look)
+    func save(_ look: Look, lens: LensCorrection?, named name: String) -> SavedLook {
+        let saved = SavedLook(name: uniqueName(name), look: look, lens: lens)
         looks.append(saved)
         persist()
         return saved
@@ -80,6 +92,14 @@ final class LooksStore {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         looks[index].name = trimmed
+        persist()
+    }
+
+    /// Replaces a look's settings with these, keeping its name and place.
+    func update(_ id: UUID, look: Look, lens: LensCorrection?) {
+        guard let index = looks.firstIndex(where: { $0.id == id }) else { return }
+        looks[index].look = look
+        looks[index].lens = lens
         persist()
     }
 

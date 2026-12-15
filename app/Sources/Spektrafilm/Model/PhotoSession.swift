@@ -213,7 +213,16 @@ final class PhotoSession {
     var grainChannel = ChannelChoice.all
     var halationChannel = ChannelChoice.all
     var couplerChannel = ChannelChoice.red
-    var isPresentingExport = false
+
+    // Saving
+    /// The save or export being written, shown in the title bar.
+    var activity: SaveActivity?
+    /// The last save or export that failed, shown as an alert.
+    var saveFailure: SaveFailure?
+    /// Where Save writes a photo that did not come from Lightroom.
+    var saveDestination: SaveDestination?
+    /// The window showing this photo: sheets attach to it.
+    @ObservationIgnored weak var window: NSWindow?
 
     // Images
     /// The last exact render (grain, halation and every other effect).
@@ -269,10 +278,10 @@ final class PhotoSession {
     }
 
     func export(to url: URL, format: ExportFormat, colorSpace: ColorSpaceOption, linear: Bool, copyMetadata: Bool,
-                metadataSource: URL?, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> URL {
+                metadataSource: URL?) async throws {
         guard let pipeline else { throw PipelineError.invalid("The photo isn't ready yet.") }
-        return try await pipeline.export(to: url, format: format, colorSpace: colorSpace, linear: linear,
-                                         copyMetadata: copyMetadata, metadataSource: metadataSource, progress: progress)
+        try await pipeline.export(to: url, format: format, colorSpace: colorSpace, linear: linear,
+                                  copyMetadata: copyMetadata, metadataSource: metadataSource)
     }
 
     var fileName: String { fileURL.lastPathComponent }
@@ -305,6 +314,25 @@ final class PhotoSession {
     func apply(_ look: Look, named name: String) {
         adjustments.look = look
         commitNow(named: name)
+    }
+
+    /// Applies a saved look, with its lens correction when it has one.
+    func apply(_ saved: SavedLook) {
+        adjustments = saved.applied(to: adjustments)
+        commitNow(named: "Apply Look")
+    }
+
+    /// Whether the photo has exactly this look.
+    func shows(_ saved: SavedLook) -> Bool {
+        saved.look == adjustments.look && (saved.lens.map { $0 == sourceSettings.lens.correction } ?? true)
+    }
+
+    /// The settings a new photo opens with: not an edit, so not undoable, and set before rendering starts.
+    func start(with saved: SavedLook) {
+        let renderer = pipeline
+        pipeline = nil
+        restore(saved.applied(to: adjustments))
+        pipeline = renderer
     }
 
     func rotate(clockwise: Bool) {
