@@ -1,0 +1,104 @@
+import AppKit
+import CoreImage
+import SpektraEngine
+import UniformTypeIdentifiers
+
+extension ColorSpaceOption {
+    var space: CGColorSpace {
+        let name: CFString
+        switch self {
+        case .sRGB: name = CGColorSpace.sRGB
+        case .displayP3: name = CGColorSpace.displayP3
+        case .dciP3: name = CGColorSpace.dcip3
+        case .adobeRGB: name = CGColorSpace.adobeRGB1998
+        case .proPhoto: name = CGColorSpace.rommrgb
+        case .rec2020: name = CGColorSpace.itur_2020
+        case .aces:
+            // ACES2065-1 uses AP0 primaries and the D60 white point.
+            return CGColorSpace(calibratedRGBWhitePoint: [0.952646,1,1.008825], blackPoint: nil, gamma: [1,1,1],
+                matrix: [0.9525524,0.34396645,0, 0,0.7281661,0, 0.00009368,-0.07213255,1.008825])!
+        }
+        return CGColorSpace(name: name)!
+    }
+}
+
+extension SourceSettings {
+    func decode(_ url: URL, lens info: LensInfo?, gpu: GPU) throws -> CIImage {
+        if url.isRawImage {
+            guard let raw = CIRAWFilter(imageURL: url) else { throw PipelineError.invalid("Unsupported RAW image") }
+            raw.boostAmount = 0
+            raw.shadowBias = 0
+            raw.baselineExposure = 0
+            raw.isGamutMappingEnabled = false
+            if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
+            if raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = false }
+            switch whiteBalance {
+            case .asShot: break
+            case .daylight: raw.neutralTemperature = 5500; raw.neutralTint = 0
+            case .tungsten: raw.neutralTemperature = 3200; raw.neutralTint = 0
+            case .custom: raw.neutralTemperature = Float(temperature); raw.neutralTint = Float((tint-1)*100)
+            }
+            guard let image = raw.outputImage, !image.extent.isEmpty else { throw PipelineError.invalid("RAW decode failed") }
+            if lens.enabled, let info { return try NativeLens.correct(image, info: info, settings: lens, gpu: gpu) }
+            return image
+        }
+        guard inputColorSpace != nil || inputIsLinear != nil else { return try RGBImage.decode(contentsOf: url) }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL,nil), let cg = CGImageSourceCreateImageAtIndex(src,0,nil) else {
+            throw PipelineError.invalid("Cannot decode image")
+        }
+        let embedded = cg.colorSpace ?? ColorSpaceOption.sRGB.space
+        let profile = inputColorSpace?.space ?? embedded
+        let linear = inputIsLinear ?? cg.bitmapInfo.contains(.floatComponents)
+        let space = linear ? CGColorSpaceCreateLinearized(profile) ?? profile : profile
+        guard let image = CIImage(contentsOf: url, options: [.applyOrientationProperty:true, .colorSpace:space]) else {
+            throw PipelineError.invalid("Cannot apply input profile")
+        }
+        return image
+    }
+}
+
+extension RGBImage {
+    func writePhoto(_ url: URL, format: ExportFormat, space: ColorSpaceOption, linear: Bool, turns: Int,
+                    metadata: URL?, pipeline: FilmPipeline) throws {
+        let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).\(format.fileExtension)")
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: temporary) }
+        let color = linear ? CGColorSpaceCreateLinearized(space.space) ?? space.space : space.space
+        if format == .exr {
+            let context = CIContext(options: [.workingColorSpace:NSNull(), .outputColorSpace:NSNull()])
+            let orientation: [CGImagePropertyOrientation] = [.up,.right,.down,.left]
+            let image = ciImage.oriented(orientation[(turns%4+4)%4])
+            try context.writeOpenEXRRepresentation(of: image, to: temporary, options: [:])
+        } else {
+            let type: UTType = format == .jpeg ? .jpeg : (format == .png ? .png : .tiff)
+            let source = try pipeline.picture(self, bits: format == .tiff16 ? 16 : 8, space: color)
+            guard let image = source.rotated(quarterTurns: turns),
+                  let dest = CGImageDestinationCreateWithURL(temporary as CFURL, type.identifier as CFString,1,nil)
+            else { throw PipelineError.invalid("Cannot create export") }
+            var properties: [CFString:Any] = [:]
+            if let metadata, let src = CGImageSourceCreateWithURL(metadata as CFURL,nil),
+               let tags = CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [CFString:Any] {
+                for tag in [kCGImagePropertyExifDictionary,kCGImagePropertyGPSDictionary,kCGImagePropertyIPTCDictionary,kCGImagePropertyTIFFDictionary] {
+                    properties[tag] = tags[tag]
+                }
+                if var exif = properties[kCGImagePropertyExifDictionary] as? [CFString:Any] {
+                    exif[kCGImagePropertyExifColorSpace] = nil
+                    exif[kCGImagePropertyExifPixelXDimension] = image.width
+                    exif[kCGImagePropertyExifPixelYDimension] = image.height
+                    properties[kCGImagePropertyExifDictionary] = exif
+                }
+            }
+            var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString:Any] ?? [:]
+            tiff[kCGImagePropertyTIFFOrientation] = 1
+            tiff[kCGImagePropertyTIFFSoftware] = "Spektrafilm Swift"
+            if type == .tiff { tiff[kCGImagePropertyTIFFCompression] = 1 }
+            properties[kCGImagePropertyTIFFDictionary] = tiff
+            properties[kCGImagePropertyOrientation] = 1
+            properties[kCGImageDestinationLossyCompressionQuality] = 0.98
+            CGImageDestinationAddImage(dest,image,properties as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else { throw PipelineError.invalid("Failed writing photo") }
+        }
+        if fm.fileExists(atPath: url.path) { _ = try fm.replaceItemAt(url, withItemAt: temporary) }
+        else { try fm.moveItem(at: temporary, to: url) }
+    }
+}

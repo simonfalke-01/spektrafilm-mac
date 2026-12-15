@@ -1,3 +1,4 @@
+import SpektraEngine
 import IOSurface
 import AppKit
 import SwiftUI
@@ -10,6 +11,7 @@ final class PhotoSession {
     let catalog: Catalog
     let fileURL: URL
     let isLightroomSession: Bool
+    var lightroomTarget: URL?
     let isRaw: Bool
 
     // The settings, stored in slices observed separately: a view reads only the slice it shows,
@@ -68,7 +70,7 @@ final class PhotoSession {
     }
 
     private func settingsChanged(from old: Adjustments) {
-        pipeline?.adjustmentsChanged(sourceChanged: sourceSettings.rawDevelopmentDiffers(from: old.source))
+        pipeline?.adjustmentsChanged(sourceChanged: sourceSettings.needsDecode(from: old.source))
         if !isRestoring { scheduleCommit() }
     }
 
@@ -243,6 +245,7 @@ final class PhotoSession {
     func startRendering() { pipeline?.open() }
 
     func show(_ image: CGImage, refined: Bool) {
+        if !refined { previewFrames += 1 }
         rendered = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
         previewSurface = nil
         isShowingRefined = refined
@@ -267,7 +270,7 @@ final class PhotoSession {
 
     func export(to url: URL, format: ExportFormat, colorSpace: ColorSpaceOption, linear: Bool, copyMetadata: Bool,
                 metadataSource: URL?, progress: @escaping @Sendable (ProgressEvent) -> Void) async throws -> URL {
-        guard let pipeline else { throw EngineError(code: "no_pipeline", message: "The photo isn't ready yet.") }
+        guard let pipeline else { throw PipelineError.invalid("The photo isn't ready yet.") }
         return try await pipeline.export(to: url, format: format, colorSpace: colorSpace, linear: linear,
                                          copyMetadata: copyMetadata, metadataSource: metadataSource, progress: progress)
     }

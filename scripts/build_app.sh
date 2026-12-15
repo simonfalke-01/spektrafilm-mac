@@ -18,7 +18,9 @@ app="$root/app/build/Spektrafilm.app"
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/Spektrafilm"
-cp "$root/app/Resources/catalog.json" "$app/Contents/Resources/catalog.json"
+cp -R "$root/app/Resources/." "$app/Contents/Resources/"
+cp -R "${binary:h}/SpektraEngine_SpektraEngine.bundle" "$app/Contents/Resources/"
+cp "$root/../spektrafilm-swift/"{LICENSE,SPEKTRAFILM_LICENSE.txt} "$app/Contents/Resources/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -34,6 +36,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>LSMinimumSystemVersion</key><string>27.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleDocumentTypes</key><array><dict>
+    <key>CFBundleTypeRole</key><string>Editor</string>
+    <key>LSHandlerRank</key><string>Alternate</string>
+    <key>LSItemContentTypes</key><array><string>public.image</string><string>public.camera-raw-image</string></array>
+  </dict></array>
   <key>UTExportedTypeDeclarations</key>
   <array><dict>
     <key>UTTypeIdentifier</key><string>com.simonfalke.spektrafilm.look</string>

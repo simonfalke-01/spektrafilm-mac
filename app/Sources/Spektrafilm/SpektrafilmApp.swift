@@ -1,13 +1,36 @@
 import SwiftUI
+import UniformTypeIdentifiers
+
+extension Notification.Name { static let openPhoto = Notification.Name("OpenPhoto") }
 
 @main
 struct SpektrafilmApp: App {
-    @NSApplicationDelegateAdaptor private var appDelegate: AppDelegate
-    @State private var session = DemoContent.makeSession()
+    @State private var session: PhotoSession? = ProcessInfo.processInfo.environment["SPEKTRAFILM_PHOTO"].map {
+        PhotoDocument.makeSession(file: URL(fileURLWithPath: $0))
+    }
 
     var body: some Scene {
         WindowGroup {
-            PhotoWindow(session: session)
+            Group {
+                if let session {
+                    PhotoWindow(session: session).id(ObjectIdentifier(session))
+                } else {
+                    ContentUnavailableView {
+                        Label("Spektrafilm", systemImage: "camera.aperture")
+                    } description: {
+                        Text("Open a photo to develop it.")
+                    } actions: {
+                        Button("Open Photo…") { PhotoDocument.choose() }.buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+                .onOpenURL { url in
+                    guard url.isFileURL else { return }
+                    session = PhotoDocument.makeSession(file: url)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .openPhoto)) { message in
+                    if let url = message.object as? URL { session = PhotoDocument.makeSession(file: url) }
+                }
                 .frame(minWidth: 1000, minHeight: 640)
         }
         .defaultSize(width: 1480, height: 940)
@@ -22,22 +45,14 @@ struct SpektrafilmApp: App {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        EngineLocation.removeStaleWorkdirs()
-    }
-
-    func applicationWillTerminate(_ notification: Notification) {
-        // the engines see their input close and free their shared memory themselves
-        EngineLocation.removeWorkdir()
-    }
-}
-
 /// The menu bar. Every command acts on the frontmost photo window.
 struct AppCommands: Commands {
     @FocusedValue(PhotoSession.self) private var session
 
     var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("Open…") { PhotoDocument.choose() }.keyboardShortcut("o")
+        }
         CommandGroup(replacing: .saveItem) {
             Button("Export…") { session?.isPresentingExport = true }
                 .keyboardShortcut("e")
@@ -159,6 +174,7 @@ struct SettingsView: View {
 }
 
 private struct GeneralSettings: View {
+    @AppStorage("exactRendering") private var exact = false
     @State private var looks = LooksStore.shared
     @AppStorage("defaultSurround") private var surround = Surround.dark
 
@@ -169,6 +185,7 @@ private struct GeneralSettings: View {
                 if !looks.looks.isEmpty { Divider() }
                 ForEach(looks.looks) { Text($0.name).tag(Optional($0.id)) }
             }
+            Toggle("Use full spectral integration", isOn: $exact)
             Picker("Surround", selection: $surround) {
                 ForEach(Surround.allCases) { Text($0.label).tag($0) }
             }
@@ -212,61 +229,31 @@ private struct LightroomSettings: View {
     }
 }
 
-/// Opens one of the user's photos until the document architecture lands.
-enum DemoContent {
-    @MainActor
-    static func makeSession() -> PhotoSession {
+@MainActor
+enum PhotoDocument {
+    static func choose() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image,.rawImage]
+        if panel.runModal() == .OK, let url = panel.url {
+            NotificationCenter.default.post(name: .openPhoto, object: url)
+        }
+    }
+
+    static func makeSession(file: URL) -> PhotoSession {
         let catalogData = (try? Data(contentsOf: Bundle.main.resourceURL!.appendingPathComponent("catalog.json"))) ?? Data()
         let catalog = (try? JSONDecoder().decode(Catalog.self, from: catalogData)) ?? Catalog(films: [], papers: [], diffusionFilters: [])
-        let environment = ProcessInfo.processInfo.environment
-        let path = environment["SPEKTRAFILM_PHOTO"]
-            ?? NSHomeDirectory() + "/Pictures/Photography/2026/2026-11-18/20261118_untitled_5374.RAF"
-        let url = URL(fileURLWithPath: path)
-        let session = PhotoSession(catalog: catalog, fileURL: url, isLightroomSession: false, isRaw: url.isRawImage)
-        session.surround = Surround(rawValue: UserDefaults.standard.string(forKey: "defaultSurround") ?? "") ?? .dark
-        if let tool = environment["SPEKTRAFILM_DEMO_TOOL"].flatMap(Tool.init(rawValue:)) { session.tool = tool }
-        if let ev = environment["SPEKTRAFILM_DEMO_EV"].flatMap(Double.init) { session.adjustments.look.camera.compensationEV = ev }
-        // scripted scrub, as a pointer would: SPEKTRAFILM_DEMO_SCRUB=<target EV>, after the photo opens
-        if let target = environment["SPEKTRAFILM_DEMO_SCRUB"].flatMap(Double.init) {
-            Task { @MainActor [weak session] in
-                try? await Task.sleep(for: .seconds(12))
-                guard let session else { return }
-                let start = session.adjustments.look.camera.compensationEV
-                let began = Date(), framesBefore = session.previewFrames
-                let steps = Int(ProcessInfo.processInfo.environment["SPEKTRAFILM_DEMO_SCRUB_STEPS"] ?? "90") ?? 90
-                for step in 1...steps {
-                    // every step a distinct value, as a pointer moving a pixel at a time produces
-                    let value = start + (target - start) * Double(step) / Double(steps)
-                    if ProcessInfo.processInfo.environment["SPEKTRAFILM_DEMO_SCRUB_WHAT"] == "filter" {
-                        session.dragRanges = [-50...50, -50...50]  // as the print colour pad reports it
-                        session.printSettings.filterY = value * 10  // a diagonal across the pad
-                        session.printSettings.filterM = value * 5
-                    } else if ProcessInfo.processInfo.environment["SPEKTRAFILM_DEMO_SCRUB_WHAT"] == "contrast" {
-                        session.dragRanges = [0.5...1.5]  // as the contrast slider reports it
-                        session.adjustments.look.film.gamma = 1 + value / 10  // 0.8 to 1.2 for -2 to +2
-                    } else {
-                        session.exposureBinding.wrappedValue = value
-                    }
-                    try? await Task.sleep(for: .microseconds(Int(ProcessInfo.processInfo.environment["SPEKTRAFILM_DEMO_SCRUB_INTERVAL_US"] ?? "16000") ?? 16000))
-                }
-                let seconds = Date().timeIntervalSince(began)
-                let frames = session.previewFrames - framesBefore
-                let report = String(format: "%d steps in %.2f s (%.0f steps/s), %d preview frames (%.0f fps)\n",
-                                    steps, seconds, Double(steps) / seconds, frames, Double(frames) / seconds)
-                try? report.write(toFile: "/tmp/spk_t/scrub_stats.txt", atomically: true, encoding: .utf8)
-                session.commitNow(named: nil)
-            }
+        let stem = file.deletingPathExtension().lastPathComponent
+        let original = stem.replacingOccurrences(of: #"-Edit(-[0-9]+)?$"#, with:"", options:[.regularExpression,.caseInsensitive])
+        let lightroom = ["tiff","tif"].contains(file.pathExtension.lowercased()) && original != stem
+        var url = file
+        if lightroom && UserDefaults.standard.object(forKey: "lightroom.prefersRaw") as? Bool != false {
+            let siblings = try? FileManager.default.contentsOfDirectory(at: file.deletingLastPathComponent(), includingPropertiesForKeys:nil)
+            url = siblings?.first { $0.isRawImage && $0.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(original) == .orderedSame } ?? file
         }
-        if let brightness = environment["SPEKTRAFILM_DEMO_PRINT"].flatMap(Double.init) {
-            session.adjustments.look.print.exposureStops = -brightness
-        }
-        if let y = environment["SPEKTRAFILM_DEMO_Y"].flatMap(Double.init) { session.adjustments.look.print.filterY = y }
-        if let film = environment["SPEKTRAFILM_DEMO_FILM"] { session.selectFilm(film) }
-        if environment["SPEKTRAFILM_DEMO_EXPAND"] == "1" {
-            for id in ["film.format", "film.couplers", "film.grain", "film.halation"] { session.cardExpansion[id] = true }
-        }
-        if environment["SPEKTRAFILM_DEMO_ADVANCED"] == "1" { session.expandedGroups = ["grain", "halation", "couplers"] }
-        if environment["SPEKTRAFILM_DEMO_APPEARANCE"] == "light" { NSApplication.shared.appearance = NSAppearance(named: .aqua) }
+        let session = PhotoSession(catalog:catalog, fileURL:url, isLightroomSession:lightroom, isRaw:url.isRawImage)
+        session.lightroomTarget = lightroom ? file : nil
+        if let saved = LooksStore.shared.defaultLook { session.adjustments.look = saved.look }
+        session.surround = Surround(rawValue: UserDefaults.standard.string(forKey:"defaultSurround") ?? "") ?? .dark
         return session
     }
 }

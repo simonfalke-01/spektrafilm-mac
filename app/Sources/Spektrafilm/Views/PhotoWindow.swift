@@ -192,6 +192,15 @@ struct ExportSheet: View {
                 switch phase {
                 case .options:
                     Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+                    if let target = session.lightroomTarget {
+                        Button("Save to Lightroom") {
+                            let alert = NSAlert()
+                            alert.messageText = "Replace " + target.lastPathComponent + " with the edited TIFF?"
+                            alert.addButton(withTitle:"Replace")
+                            alert.addButton(withTitle:"Cancel")
+                            if alert.runModal() == .alertFirstButtonReturn { save(to: target, lightroom:true) }
+                        }
+                    }
                     Button("Export…") { chooseDestination() }.keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
                 case .exporting:
                     EmptyView()
@@ -215,15 +224,20 @@ struct ExportSheet: View {
         panel.directoryURL = session.fileURL.deletingLastPathComponent()
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        save(to:url, lightroom:false)
+    }
+
+    private func save(to url: URL, lightroom: Bool) {
         phase = .exporting
         step = 0
         Task {
             do {
-                let saved = try await session.export(to: url, format: format, colorSpace: colorSpace, linear: linear && format.supportsLinear,
-                                                     copyMetadata: copiesMetadata, metadataSource: nil) { event in
+                let saved = try await session.export(to: url, format: lightroom ? .tiff16 : format, colorSpace: lightroom ? .proPhoto : colorSpace, linear: !lightroom && linear && format.supportsLinear,
+                                                     copyMetadata: lightroom || copiesMetadata, metadataSource: lightroom ? url : nil) { event in
                     Task { @MainActor in step = event.step }
                 }
                 phase = .done(saved)
+                if lightroom { Lightroom.activate() }
             } catch {
                 phase = .failed(error.localizedDescription)
             }

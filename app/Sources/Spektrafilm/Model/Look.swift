@@ -43,9 +43,9 @@ struct SourceSettings: Codable, Equatable, Sendable {
     var quarterTurns = 0
 
     /// Whether the RAW has to be developed again (rotation and colour profile don't need it).
-    func rawDevelopmentDiffers(from other: SourceSettings) -> Bool {
+    func needsDecode(from other: SourceSettings) -> Bool {
         whiteBalance != other.whiteBalance || temperature != other.temperature || tint != other.tint
-            || lens != other.lens
+            || lens != other.lens || inputColorSpace != other.inputColorSpace || inputIsLinear != other.inputIsLinear
     }
 }
 
