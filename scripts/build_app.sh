@@ -1,0 +1,48 @@
+#!/bin/zsh
+# Builds Spektrafilm.app into app/build/. Usage: scripts/build_app.sh [release|debug] (release by default: the instruments draw per pixel)
+set -euo pipefail
+root=${0:A:h:h}
+config=${1:-release}
+cd "$root/app"
+# a failed compile must never package the previous binary
+if ! output=$(swift build -c "$config" 2>&1); then
+    print -r -- "$output" | grep -E "error" | sort -u
+    echo "build failed"
+    exit 1
+fi
+print -r -- "$output" | grep -E "warning: |Build complete" | grep -v "^\[" || true
+binary="$(swift build -c "$config" --show-bin-path)/Spektrafilm"
+[[ -x "$binary" ]] || { echo "build failed"; exit 1; }
+
+app="$root/app/build/Spektrafilm.app"
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$binary" "$app/Contents/MacOS/Spektrafilm"
+cp "$root/app/Resources/catalog.json" "$app/Contents/Resources/catalog.json"
+cat > "$app/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>com.simonfalke.spektrafilm</string>
+  <key>CFBundleName</key><string>Spektrafilm</string>
+  <key>CFBundleDisplayName</key><string>Spektrafilm</string>
+  <key>CFBundleExecutable</key><string>Spektrafilm</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>27.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.photography</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>UTExportedTypeDeclarations</key>
+  <array><dict>
+    <key>UTTypeIdentifier</key><string>com.simonfalke.spektrafilm.look</string>
+    <key>UTTypeDescription</key><string>Spektrafilm Look</string>
+    <key>UTTypeConformsTo</key><array><string>public.json</string></array>
+    <key>UTTypeTagSpecification</key><dict><key>public.filename-extension</key><array><string>spektrafilm-look</string></array></dict>
+  </dict></array>
+</dict>
+</plist>
+PLIST
+codesign --force --sign - "$app" >/dev/null 2>&1
+echo "built $app"

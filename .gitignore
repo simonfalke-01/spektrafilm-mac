@@ -1,0 +1,13 @@
+# Swift build products
+app/.build/
+app/build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS
+.DS_Store
