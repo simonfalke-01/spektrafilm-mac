@@ -163,7 +163,7 @@ final class CanvasHostView: NSView {
     private var lastCommandID = 0
     private var documentSize = CGSize.zero
     private var lastClipSourceID: ObjectIdentifier?
-    private var lastClipFlags: (shadow: Bool, highlight: Bool) = (false, false)
+    private var clipTask: Task<Void, Never>?
     private var cachedShadowOverlay: CGImage?
     private var cachedHighlightOverlay: CGImage?
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
@@ -203,6 +203,7 @@ final class CanvasHostView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     deinit {
+        clipTask?.cancel()
         observers.forEach(NotificationCenter.default.removeObserver)
     }
 
@@ -248,23 +249,37 @@ final class CanvasHostView: NSView {
 
         let wantShadow = session.showsShadowClippingOverlay
         let wantHighlight = session.showsHighlightClippingOverlay
-        if wantShadow || wantHighlight, let renderedCG {
+        if let renderedCG {
             let id = ObjectIdentifier(renderedCG)
-            if lastClipSourceID != id || lastClipFlags.shadow != wantShadow || lastClipFlags.highlight != wantHighlight {
+            if lastClipSourceID != id {
+                // Frame changed: invalidate stale masks and asynchronously compute BOTH shadow & highlight
+                // masks in one zero-copy Metal GPU pass when settled or actively visible, keeping J instant.
                 lastClipSourceID = id
-                lastClipFlags = (wantShadow, wantHighlight)
-                cachedShadowOverlay = wantShadow ? ClippingOverlayGPU.render(renderedCG, shadows: true) : nil
-                cachedHighlightOverlay = wantHighlight ? ClippingOverlayGPU.render(renderedCG, shadows: false) : nil
+                clipTask?.cancel()
+                cachedShadowOverlay = nil
+                cachedHighlightOverlay = nil
+                document.shadowClipLayer.contents = nil
+                document.highlightClipLayer.contents = nil
+                if session.isShowingRefined || wantShadow || wantHighlight {
+                    startClippingOverlayJob(for: renderedCG, id: id)
+                }
+            } else if (wantShadow || wantHighlight) && cachedShadowOverlay == nil && clipTask == nil {
+                startClippingOverlayJob(for: renderedCG, id: id)
             }
             document.shadowClipLayer.contents = cachedShadowOverlay
             document.highlightClipLayer.contents = cachedHighlightOverlay
+            document.shadowClipLayer.isHidden = !wantShadow
+            document.highlightClipLayer.isHidden = !wantHighlight
         } else {
             lastClipSourceID = nil
-            lastClipFlags = (false, false)
+            clipTask?.cancel()
+            clipTask = nil
             cachedShadowOverlay = nil
             cachedHighlightOverlay = nil
             document.shadowClipLayer.contents = nil
             document.highlightClipLayer.contents = nil
+            document.shadowClipLayer.isHidden = true
+            document.highlightClipLayer.isHidden = true
         }
 
         let showsOriginal = session.isPeekingOriginal || session.isSplitComparing
@@ -280,6 +295,26 @@ final class CanvasHostView: NSView {
             perform(session.zoomCommand)
         }
         viewportChanged()
+    }
+
+    private func startClippingOverlayJob(for image: CGImage, id: ObjectIdentifier) {
+        clipTask?.cancel()
+        clipTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let masks = ClippingOverlayGPU.renderBoth(image)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.lastClipSourceID == id else { return }
+                self.clipTask = nil
+                if let masks {
+                    self.cachedShadowOverlay = masks.shadows
+                    self.cachedHighlightOverlay = masks.highlights
+                    self.document.shadowClipLayer.contents = masks.shadows
+                    self.document.highlightClipLayer.contents = masks.highlights
+                    self.document.shadowClipLayer.isHidden = !self.session.showsShadowClippingOverlay
+                    self.document.highlightClipLayer.isHidden = !self.session.showsHighlightClippingOverlay
+                }
+            }
+        }
     }
 
     private func imageSize() -> CGSize {
@@ -436,9 +471,9 @@ private extension NSRect {
     var center: NSPoint { NSPoint(x: midX, y: midY) }
 }
 
-/// Renders a 1:1 full-resolution shadow or highlight clipping overlay directly on the Apple Silicon Metal GPU.
+/// Renders 1:1 full-resolution shadow & highlight clipping overlays directly on the Apple Silicon Metal GPU.
 private enum ClippingOverlayGPU {
-    static func render(_ image: CGImage, shadows: Bool) -> CGImage? {
-        NativePostDevelopMetal.shared?.renderClippingOverlay(image, shadows: shadows)
+    static func renderBoth(_ image: CGImage) -> (shadows: CGImage, highlights: CGImage)? {
+        NativePostDevelopMetal.shared?.renderClippingOverlays(image)
     }
 }

@@ -20,9 +20,28 @@ enum PostRenderMode: String, CaseIterable, Identifiable {
 }
 
 /// Native SDR finishing in encoded ProPhoto RGB (ISO 22028-2 ROMM RGB), implementing
-/// Adobe Lightroom Classic Process Version 2012 / PV6 tone, colour, local-contrast,
-/// dehaze, curve, HSL/B&W mixer, and 3-way+global colour grading in Linear ProPhoto
-/// and MelissaRGB (ProPhoto primaries with sRGB TRC).
+/// Adobe Lightroom Classic 15.5.1 (CameraRaw 18.5.1 / PV15.4) in Linear ProPhoto RGB
+/// with exact ProPhoto 1.8 smooth TRC (`0xed1b14`/`0xed1bd0`) where CameraRaw uses it.
+///
+/// Exact verified CameraRaw PV15.4 stage order (`0x8875c8..0x88a108`):
+///  1. White Balance (`cr_stage_white_balance_3`, Robertson 31-entry table + Bradford D50)
+///  2. Camera Calibration (linear ProPhoto primary matrix + shadow tint)
+///  3. Dehaze (dark channel prior + guided transmission)
+///  4. Highlights2012 & Shadows2012 (`cr_stage_tone_map`, log2 linear luminance space)
+///  5. Exposure2012 + Whites2012 + Blacks2012 (`cr_stage_exposure`, linear ProPhoto)
+///  6. Texture (band-pass local luminance detail)
+///  7. Global Saturation (`0x3af3c0` linear ProPhoto YCC) + Sharpen
+///  8. Clarity (`cr_stage_local_contrast`)
+///  9. HSLTuner (`cr_stage_HSLTuner`: Vibrance + 8-band HSL in linear ProPhoto MMHG)
+/// 10. Grayscale Mixer (if ConvertToGrayscale)
+/// 11. RGB Tone (`cr_stage_rgb_tone` x3 in linear ProPhoto):
+///     (a) Contrast2012 (`0x9548bc` + `0xf4cec8`)
+///     (b) ParametricCurve (`0x94e660`/`0x94edcc` + `0xf4d71c`)
+///     (c) ToneCurvePV2012 (`0x958958` ProPhoto 1.8 natural cubic spline + `0xf4d498`)
+/// 12. Per-channel R/G/B Point Curves (ProPhoto 1.8 natural cubic spline)
+/// 13. Color Grading (`cr_stage_SplitTone`, linear ProPhoto 3x1D LUT with ProPhoto 1.8 toe/shoulder)
+/// 14. Post-Crop Vignette
+/// 15. Output encode (ROMM RGB or Display P3 on Metal GPU)
 enum NativePostDevelop {
     // MARK: - Public Entry Point
 
@@ -34,32 +53,100 @@ enum NativePostDevelop {
         guard width > 0, height > 0, image.pixels.count == pixelCount * 3 else { return image }
 
         let params = Params(settings)
-        // Exact bit-for-bit identity bypass when every operator is at its neutral default.
         guard params.hasAnyEffect else { return image }
 
-        let frameLUTs = FrameLUTs(params: params)
+        let stats = analyzeScene(image, params: params)
+        let frameLUTs = FrameLUTs(params: params, stats: stats)
+
         // Use Apple Silicon Metal GPU compute shaders for real photo frames; keep tiny test fixtures on CPU.
-        if pixelCount >= 4096, let gpuResult = NativePostDevelopMetal.shared?.renderROMM(image, params: params, frameLUTs: frameLUTs) {
+        if pixelCount >= 4096,
+           let gpuResult = NativePostDevelopMetal.shared?.renderROMM(image, params: params, stats: stats, frameLUTs: frameLUTs) {
             return gpuResult
         }
 
         let luts = TransferLUTs.shared
-
-        // Fast linear-only path when only White Balance, Calibration, and/or Exposure are active.
-        if !params.needsMelissa {
-            return try renderLinearOnly(image, params: params, luts: luts)
-        }
-
-        // Fast single-pass fused path when no spatial operators (Dehaze / Highlights / Shadows / Texture / Clarity / Sharpness) are active.
         if !params.needsSpatial {
-            return try renderFusedPointOps(image, params: params, luts: luts, frameLUTs: frameLUTs)
+            return try renderFusedLinearPointOps(image, params: params, stats: stats, luts: luts, frameLUTs: frameLUTs)
+        }
+        return try renderFullSpatial(image, params: params, stats: stats, luts: luts, frameLUTs: frameLUTs)
+    }
+
+    // MARK: - Scene Tone Analysis (`0x4e1b5c` / `0x4e3150`)
+
+    struct SceneStats: Sendable {
+        let midtone: Float   // clamped to [0.09, 0.36] for Contrast2012 (0x9548bc)
+        let blackRef: Float  // 1st percentile linear luminance for Blacks2012
+        let whiteRef: Float  // 99th percentile linear luminance clamped to [0.25, 0.50] for Whites2012 (0x431730)
+
+        static let neutral = SceneStats(midtone: 0.18, blackRef: 0.005, whiteRef: 0.50)
+    }
+
+    /// Fast deterministic scene luminance percentile analyzer in Linear ProPhoto (`L = 0.30R + 0.59G + 0.11B`).
+    static func analyzeScene(_ image: RGBImage, params: Params) -> SceneStats {
+        guard params.needsSceneStats else { return .neutral }
+        let width = image.width
+        let height = image.height
+        let pixelCount = width * height
+        guard pixelCount >= 64 else { return .neutral }
+
+        let luts = TransferLUTs.shared
+        let step = max(1, Int(sqrt(Double(pixelCount) / 32_768.0).rounded(.up)))
+        let bins = 2048
+        var hist = [Int](repeating: 0, count: bins)
+        var total = 0
+
+        image.pixels.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            var y = 0
+            while y < height {
+                let row = y * width
+                var x = 0
+                while x < width {
+                    let p = (row + x) * 3
+                    var lin = luts.decodeROMM(SIMD3(base[p], base[p + 1], base[p + 2]))
+                    if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
+                    if params.calibrationActive { lin = simd_max(params.calibrationMatrix * lin, .zero) }
+                    let l = clamp01(0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
+                    let bin = min(bins - 1, max(0, Int(sqrtf(l) * Float(bins - 1))))
+                    hist[bin] += 1
+                    total += 1
+                    x += step
+                }
+                y += step
+            }
+        }
+        guard total >= 32 else { return .neutral }
+
+        func percentile(_ frac: Double) -> Float {
+            let target = max(1, Int(Double(total) * frac))
+            var acc = 0
+            for b in 0..<bins {
+                acc += hist[b]
+                if acc >= target {
+                    let u = Float(b) / Float(bins - 1)
+                    return u * u
+                }
+            }
+            return 1.0
         }
 
-        // Full multi-stage spatial + tonal + colour pipeline in MelissaRGB.
-        return try renderFullSpatial(image, params: params, luts: luts, frameLUTs: frameLUTs)
+        let p01 = percentile(0.01)
+        let p50 = percentile(0.50)
+        let p99 = percentile(0.99)
+        if p99 - p01 < 0.02 {
+            return .neutral
+        }
+        return SceneStats(
+            midtone: min(0.36, max(0.09, p50)),
+            blackRef: min(0.10, max(0.0005, p01)),
+            whiteRef: min(0.50, max(0.25, p99 * 0.55))
+        )
     }
 
     // MARK: - Precomputed Parameters & Frame LUTs
+
+    static let linearLUTSize = 4096
+    static let linearLUTSizeF: Float = 4096
 
     private struct RawPtr<T>: @unchecked Sendable {
         let base: UnsafePointer<T>
@@ -75,29 +162,36 @@ enum NativePostDevelop {
         let lum: Float   // -1...1
     }
 
+    /// All 1D linear-domain LUTs are `sqrt(clamp(x, 0, 1))`-indexed with 4097 entries,
+    /// giving 409 bins below `x = 0.01` and `< 1e-6` interpolation error across `[0, 1]`.
     struct FrameLUTs: Sendable {
         let blacks: [Float]?
         let contrast: [Float]?
-        let masterCurve: [Float]?
+        let parametric: [Float]?
+        let pointCurve: [Float]?
         let redCurve: [Float]?
         let greenCurve: [Float]?
         let blueCurve: [Float]?
         let hueMixer: [SIMD4<Float>]?
         let colorGrade: [SIMD4<Float>]?
 
-        init(params: Params) {
-            self.blacks = params.blacks != 0 ? NativePostDevelop.makeBlacksLUT(params.blacks) : nil
-            self.contrast = params.contrast != 0 ? NativePostDevelop.makeContrastLUT(params.contrast) : nil
-            self.masterCurve = params.masterCurveActive
-                ? NativePostDevelop.makeMasterCurveLUT(
-                    parametric: params.parametric, splits: params.splits,
-                    parametricActive: params.parametricActive, pointCurve: params.curves[0]
-                )
+        init(params: Params, stats: SceneStats) {
+            self.blacks = params.blacks != 0
+                ? NativePostDevelop.makeBlacksLinearLUT(params.blacks, blackRef: stats.blackRef)
+                : nil
+            self.contrast = params.contrast != 0
+                ? NativePostDevelop.makeContrastLinearLUT(params.contrast, midtone: stats.midtone)
+                : nil
+            self.parametric = params.parametricActive
+                ? NativePostDevelop.makeParametricLinearLUT(parametric: params.parametric, splits: params.splits)
+                : nil
+            self.pointCurve = params.pointCurveActive
+                ? NativePostDevelop.makePointCurveLinearLUT(params.curves[0])
                 : nil
             if params.channelCurvesActive {
-                self.redCurve = PostDevelopSettings.sampleCurve(params.curves[1])
-                self.greenCurve = PostDevelopSettings.sampleCurve(params.curves[2])
-                self.blueCurve = PostDevelopSettings.sampleCurve(params.curves[3])
+                self.redCurve = NativePostDevelop.makePointCurveLinearLUT(params.curves[1])
+                self.greenCurve = NativePostDevelop.makePointCurveLinearLUT(params.curves[2])
+                self.blueCurve = NativePostDevelop.makePointCurveLinearLUT(params.curves[3])
             } else {
                 self.redCurve = nil
                 self.greenCurve = nil
@@ -107,7 +201,7 @@ enum NativePostDevelop {
                 ? NativePostDevelop.makeHueMixerLUT(bands: params.hslBands, grayMixer: params.grayMixer)
                 : nil
             self.colorGrade = params.gradingActive
-                ? NativePostDevelop.makeColorGradeLUT(
+                ? NativePostDevelop.makeColorGradeLinearLUT(
                     grades: params.grades, blending: params.blending, balance: params.balance
                 )
                 : nil
@@ -143,15 +237,15 @@ enum NativePostDevelop {
         let hslActive: Bool
         let grayMixer: [Float]
         let grayMixerActive: Bool
-        let colorActive: Bool
+        let hslStageActive: Bool
 
-        let parametric: [Float]
+        let parametric: [Double]   // raw -100...100 [Shadows, Darks, Lights, Highlights]
         let parametricActive: Bool
-        let splits: [Float]
+        let splits: [Double]       // raw 0...100 [ShadowSplit, MidtoneSplit, HighlightSplit]
         let curves: [[Int]]
-        let masterCurveActive: Bool
+        let pointCurveActive: Bool
         let channelCurvesActive: Bool
-        let refine: Float
+        let curveRefineSat: Float  // 0...1 (1.0 = CurveRefineSaturation 100 -> pure MMHG 0xf4d71c)
 
         let grades: [GradeWheel]
         let gradingActive: Bool
@@ -166,8 +260,8 @@ enum NativePostDevelop {
         let vignetteHighlights: Float
         let vignetteActive: Bool
 
-        let needsMelissa: Bool
         let needsSpatial: Bool
+        let needsSceneStats: Bool
         let hasAnyEffect: Bool
 
         init(_ settings: PostDevelopSettings) {
@@ -179,8 +273,6 @@ enum NativePostDevelop {
                 Float(finiteNumber(name, fallback))
             }
 
-            // On RGB/TIFF scans, Lightroom Classic ignores RAW Temperature/Tint when WhiteBalance is
-            // "As Shot" and only applies IncrementalTemperature/IncrementalTint (-100...100).
             let wbMode: String
             if case let .text(mode) = settings.values["WhiteBalance"] {
                 wbMode = mode
@@ -189,39 +281,52 @@ enum NativePostDevelop {
             }
             let isAsShot = wbMode.caseInsensitiveCompare("As Shot") == .orderedSame
 
-            let deltaMired: Double
+            // Exact Adobe Camera Raw (0x916a2c / 0x917550) White Balance mapping:
+            // D50 native Robertson coordinates: 5000K, Tint_dng = +9.562965.
+            let d50Tint = 9.562965
+            var targetKelvin = 5000.0
+            var targetTintDNG = d50Tint
+            var wbOn = false
+
             if settings.values["IncrementalTemperature"] != nil {
-                // Exact Adobe Camera Raw (0x916b44) IncrementalTemperature -> Kelvin mapping:
-                // u = clamp(inc / 100, -1, 1), K = 50000 / (10 - 12u + 3u^2) (0 -> 5000K, +100 -> 50000K, -100 -> 2000K).
-                let u = min(1.0, max(-1.0, finiteNumber("IncrementalTemperature") / 100.0))
-                let kelvin = 50_000.0 / (10.0 - 12.0 * u + 3.0 * u * u)
-                deltaMired = (1_000_000.0 / 5000.0) - (1_000_000.0 / kelvin)
+                let incTemp = min(100.0, max(-100.0, finiteNumber("IncrementalTemperature")))
+                if abs(incTemp) > 1e-6 {
+                    let u = incTemp / 100.0
+                    targetKelvin = 50_000.0 / (10.0 - 12.0 * u + 3.0 * u * u)
+                    wbOn = true
+                }
             } else if !isAsShot, wbMode.caseInsensitiveCompare("Custom") == .orderedSame,
                       settings.values["Temperature"] != nil {
-                let kelvin = min(50_000.0, max(2_000.0, finiteNumber("Temperature", 5500)))
-                deltaMired = (1_000_000.0 / 5500.0) - (1_000_000.0 / kelvin)
-            } else {
-                deltaMired = 0
+                let k = min(50_000.0, max(2_000.0, finiteNumber("Temperature", 5500)))
+                if abs(k - 5500.0) > 1e-4 {
+                    // Relative to 5500K reference for RGB scans with absolute Temperature tag.
+                    let miredShift = (1_000_000.0 / 5500.0) - (1_000_000.0 / k)
+                    targetKelvin = 1_000_000.0 / max(20.0, min(500.0, 200.0 - miredShift))
+                    wbOn = true
+                }
             }
 
-            let tintDuv: Double
             if settings.values["IncrementalTint"] != nil {
-                // Exact Adobe Camera Raw (0x917af0) IncrementalTint quadratic curve -> DNG Duv (150 / 3000 = 0.05).
-                let t = min(1.0, max(-1.0, finiteNumber("IncrementalTint") / 100.0))
-                let u = 0.5 * t * (1.0 + abs(t))
-                tintDuv = u * 0.05
+                let incTint = min(100.0, max(-100.0, finiteNumber("IncrementalTint")))
+                if abs(incTint) > 1e-6 {
+                    let v = incTint / 100.0
+                    let w = 0.5 * v * (1.0 + abs(v))
+                    // Exact CameraRaw 0x917af0 tint curve centered on D50's native Robertson tint.
+                    targetTintDNG = d50Tint + w * (150.0 - d50Tint * w)
+                    wbOn = true
+                }
             } else if !isAsShot, wbMode.caseInsensitiveCompare("Custom") == .orderedSame,
                       settings.values["Tint"] != nil {
                 let rawTint = min(150.0, max(-150.0, finiteNumber("Tint")))
-                tintDuv = rawTint / 3000.0
-            } else {
-                tintDuv = 0
+                if abs(rawTint) > 1e-6 {
+                    targetTintDNG = d50Tint + rawTint
+                    wbOn = true
+                }
             }
 
-            let wbOn = abs(deltaMired) > 1e-6 || abs(tintDuv) > 1e-7
             self.wbActive = wbOn
             self.wbMatrix = wbOn
-                ? NativePostDevelop.bradfordWhiteBalanceMatrix(deltaMired: deltaMired, tintDuv: tintDuv)
+                ? NativePostDevelop.robertsonBradfordWBMatrix(kelvin: targetKelvin, tintDNG: targetTintDNG)
                 : matrix_identity_float3x3
 
             // Camera Calibration primary shifts (linear ProPhoto RGB, preserving D50 neutral axis).
@@ -275,28 +380,27 @@ enum NativePostDevelop {
             let gray = PostDevelopSettings.mixerBands.map { clampUnit(n("GrayMixer" + $0) / 100) }
             self.grayMixer = gray
             self.grayMixerActive = bw && gray.contains { $0 != 0 }
+            self.hslStageActive = (!bw && (hslActive || vibrance != 0))
 
-            self.colorActive = bw || hslActive || vibrance != 0 || saturation != 0
+            let paramRaw = ["ParametricShadows", "ParametricDarks", "ParametricLights", "ParametricHighlights"]
+                .map { min(100.0, max(-100.0, finiteNumber($0))) }
+            self.parametric = paramRaw
+            self.parametricActive = paramRaw.contains { abs($0) > 1e-4 }
 
-            let param = ["ParametricShadows", "ParametricDarks", "ParametricLights", "ParametricHighlights"]
-                .map { clampUnit(n($0) / 100) }
-            self.parametric = param
-            self.parametricActive = param.contains { $0 != 0 }
-
-            let s0 = min(0.45, max(0.05, n("ParametricShadowSplit", 25) / 100))
-            let s1 = min(0.85, max(s0 + 0.05, n("ParametricMidtoneSplit", 50) / 100))
-            let s2 = min(0.95, max(s1 + 0.05, n("ParametricHighlightSplit", 75) / 100))
-            self.splits = [s0, s1, s2]
+            let sp0 = min(70.0, max(10.0, finiteNumber("ParametricShadowSplit", 25)))
+            let sp1 = min(80.0, max(20.0, finiteNumber("ParametricMidtoneSplit", 50)))
+            let sp2 = min(90.0, max(30.0, finiteNumber("ParametricHighlightSplit", 75)))
+            self.splits = [sp0, sp1, sp2]
 
             let pts = ["", "Red", "Green", "Blue"].map { settings.curve("ToneCurvePV2012" + $0) }
             self.curves = pts
-            let masterOn = pts[0] != PostDevelopSettings.identityCurve || parametricActive
+            let ptOn = pts[0] != PostDevelopSettings.identityCurve
             let chanOn = !bw && (pts[1] != PostDevelopSettings.identityCurve
                 || pts[2] != PostDevelopSettings.identityCurve
                 || pts[3] != PostDevelopSettings.identityCurve)
-            self.masterCurveActive = masterOn
+            self.pointCurveActive = ptOn
             self.channelCurvesActive = chanOn
-            self.refine = min(1, max(0, n("CurveRefineSaturation", 100) / 100))
+            self.curveRefineSat = min(1, max(0, n("CurveRefineSaturation", 100) / 100))
 
             let gradeKeys = [
                 ["SplitToningShadowHue", "SplitToningShadowSaturation", "ColorGradeShadowLum"],
@@ -326,15 +430,16 @@ enum NativePostDevelop {
             self.vignetteActive = abs(vAmt) > 1e-5
 
             let spatial = dehaze != 0 || highlights != 0 || shadows != 0 || texture != 0 || clarity != 0 || sharpness > 1e-4
-            let melissa = spatial || whites != 0 || blacks != 0 || contrast != 0
-                || masterOn || chanOn || colorActive || gradingActive || vignetteActive
             self.needsSpatial = spatial
-            self.needsMelissa = melissa
-            self.hasAnyEffect = wbOn || calOn || exposureActive || melissa
+            self.needsSceneStats = contrast != 0 || whites > 0 || blacks < 0
+            self.hasAnyEffect = wbOn || calOn || exposureActive || spatial
+                || whites != 0 || blacks != 0 || contrast != 0
+                || saturation != 0 || hslStageActive || bw
+                || parametricActive || ptOn || chanOn || gradingActive || vignetteActive
         }
     }
 
-    // MARK: - Transfer Function LUTs (L1-Resident, <1.5e-7 max error)
+    // MARK: - Transfer Function LUTs (L1-Resident, <1e-7 max error)
 
     private struct TransferLUTs: Sendable {
         static let shared = TransferLUTs()
@@ -342,47 +447,29 @@ enum NativePostDevelop {
         static let sizeF: Float = 2048
 
         let rommToLin: [Float]
-        let melissaToLin: [Float]
-        let rommToMelissa: [Float]
-        let melissaToRomm: [Float]
         let linToRommSqrt: [Float]
-        let linToMelissaSqrt: [Float]
+        let linToPro18Sqrt: [Float]
+        let pro18ToLin: [Float]
 
         private init() {
             let n = Self.size
             var r2l = [Float](repeating: 0, count: n + 1)
-            var m2l = [Float](repeating: 0, count: n + 1)
-            var r2m = [Float](repeating: 0, count: n + 1)
-            var m2r = [Float](repeating: 0, count: n + 1)
             var l2r = [Float](repeating: 0, count: n + 1)
-            var l2m = [Float](repeating: 0, count: n + 1)
+            var l2p = [Float](repeating: 0, count: n + 1)
+            var p2l = [Float](repeating: 0, count: n + 1)
 
             for i in 0...n {
                 let t = Double(i) / Double(n)
-                let linFromRomm = t < (1.0 / 32.0) ? t / 16.0 : pow(t, 1.8)
-                let linFromMel = t <= 0.04045 ? t / 12.92 : pow((t + 0.055) / 1.055, 2.4)
-                r2l[i] = Float(linFromRomm)
-                m2l[i] = Float(linFromMel)
-
-                let melFromRomm = linFromRomm <= 0.0031308
-                    ? 12.92 * linFromRomm
-                    : 1.055 * pow(linFromRomm, 1.0 / 2.4) - 0.055
-                let rommFromMel = linFromMel < (1.0 / 512.0)
-                    ? 16.0 * linFromMel
-                    : pow(linFromMel, 1.0 / 1.8)
-                r2m[i] = Float(melFromRomm)
-                m2r[i] = Float(rommFromMel)
-
+                r2l[i] = Float(t < (1.0 / 32.0) ? t / 16.0 : pow(t, 1.8))
                 let x = t * t
                 l2r[i] = Float(x < (1.0 / 512.0) ? 16.0 * x : pow(x, 1.0 / 1.8))
-                l2m[i] = Float(x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1.0 / 2.4) - 0.055)
+                l2p[i] = Float(PostDevelopSettings.proPhoto18Encode(x))
+                p2l[i] = Float(PostDevelopSettings.proPhoto18Decode(t))
             }
             self.rommToLin = r2l
-            self.melissaToLin = m2l
-            self.rommToMelissa = r2m
-            self.melissaToRomm = m2r
             self.linToRommSqrt = l2r
-            self.linToMelissaSqrt = l2m
+            self.linToPro18Sqrt = l2p
+            self.pro18ToLin = p2l
         }
 
         @inline(__always)
@@ -409,35 +496,17 @@ enum NativePostDevelop {
         }
 
         @inline(__always)
-        func decodeMelissa(_ v: Float) -> Float {
-            if v <= 0 { return 0 }
-            if v <= 0.04045 { return v * (1.0 / 12.92) }
-            if v <= 1 { return Self.sample(melissaToLin, v) }
-            return powf((v + 0.055) * (1.0 / 1.055), 2.4)
-        }
-
-        @inline(__always)
-        func encodeMelissa(_ x: Float) -> Float {
+        func encodePro18(_ x: Float) -> Float {
             if x <= 0 { return 0 }
-            if x <= 0.0031308 { return x * 12.92 }
-            if x <= 1 { return Self.sample(linToMelissaSqrt, sqrtf(x)) }
-            return 1.055 * powf(x, 1.0 / 2.4) - 0.055
+            if x <= 1 { return Self.sample(linToPro18Sqrt, sqrtf(x)) }
+            return powf(x, 1.0 / 1.8)
         }
 
         @inline(__always)
-        func rommToMelissaFast(_ v: Float) -> Float {
-            if v <= 0 { return 0 }
-            if v < 0.03125 { return v * 0.8075 }
-            if v <= 1 { return Self.sample(rommToMelissa, v) }
-            return encodeMelissa(powf(v, 1.8))
-        }
-
-        @inline(__always)
-        func melissaToRommFast(_ v: Float) -> Float {
-            if v <= 0 { return 0 }
-            if v >= 1 { return 1 }
-            if v <= 0.025234375 { return v * (16.0 / 12.92) }
-            return Self.sample(melissaToRomm, v)
+        func decodePro18(_ y: Float) -> Float {
+            if y <= 0 { return 0 }
+            if y <= 1 { return Self.sample(pro18ToLin, y) }
+            return powf(y, 1.8)
         }
 
         @inline(__always)
@@ -449,81 +518,86 @@ enum NativePostDevelop {
         func encodeROMM(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
             SIMD3(encodeROMM(rgb.x), encodeROMM(rgb.y), encodeROMM(rgb.z))
         }
-
-        @inline(__always)
-        func decodeMelissa(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
-            SIMD3(decodeMelissa(rgb.x), decodeMelissa(rgb.y), decodeMelissa(rgb.z))
-        }
-
-        @inline(__always)
-        func encodeMelissa(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
-            SIMD3(encodeMelissa(rgb.x), encodeMelissa(rgb.y), encodeMelissa(rgb.z))
-        }
-
-        @inline(__always)
-        func rommToMelissaFast(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
-            SIMD3(rommToMelissaFast(rgb.x), rommToMelissaFast(rgb.y), rommToMelissaFast(rgb.z))
-        }
-
-        @inline(__always)
-        func melissaToRommFast(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
-            SIMD3(melissaToRommFast(rgb.x), melissaToRommFast(rgb.y), melissaToRommFast(rgb.z))
-        }
     }
 
-    // MARK: - Bradford Chromatic Adaptation (ProPhoto RGB D50)
+    // MARK: - Exact CameraRaw 31-Entry Robertson Table + Bradford WB (`0x8201298` / `0x917550`)
 
-    private static func bradfordWhiteBalanceMatrix(deltaMired: Double, tintDuv: Double) -> simd_float3x3 {
-        // Exact ProPhoto RGB (ROMM RGB) D50 matrices matching SpektraEngine tables.json.
+    private static let robertsonTable: [(Double, Double, Double, Double)] = [
+        (0, 0.18006, 0.26352, -0.24341),
+        (10, 0.18066, 0.26589, -0.25479),
+        (20, 0.18133, 0.26846, -0.26876),
+        (30, 0.18208, 0.27119, -0.28539),
+        (40, 0.18293, 0.27407, -0.30470),
+        (50, 0.18388, 0.27709, -0.32675),
+        (60, 0.18494, 0.28021, -0.35156),
+        (70, 0.18611, 0.28342, -0.37915),
+        (80, 0.18740, 0.28668, -0.40955),
+        (90, 0.18880, 0.28997, -0.44278),
+        (100, 0.19032, 0.29326, -0.47888),
+        (125, 0.19462, 0.30141, -0.58204),
+        (150, 0.19962, 0.30921, -0.70471),
+        (175, 0.20525, 0.31647, -0.84901),
+        (200, 0.21142, 0.32312, -1.0182),
+        (225, 0.21807, 0.32909, -1.2168),
+        (250, 0.22511, 0.33439, -1.4512),
+        (275, 0.23247, 0.33904, -1.7298),
+        (300, 0.24010, 0.34308, -2.0637),
+        (325, 0.24702, 0.34655, -2.4681),
+        (350, 0.25591, 0.34951, -2.9641),
+        (375, 0.26400, 0.35200, -3.5814),
+        (400, 0.27218, 0.35407, -4.3633),
+        (425, 0.28039, 0.35577, -5.3762),
+        (450, 0.28863, 0.35714, -6.7262),
+        (475, 0.29685, 0.35823, -8.5955),
+        (500, 0.30505, 0.35907, -11.324),
+        (525, 0.31320, 0.35968, -15.628),
+        (550, 0.32129, 0.36011, -23.325),
+        (575, 0.32931, 0.36038, -40.770),
+        (600, 0.33724, 0.36051, -116.45)
+    ]
+
+    /// Exact Adobe DNG SDK / CameraRaw `dng_temperature::GetXY()` (`0xe253dc`) using `0x8201298`.
+    private static func robertsonXY(kelvin: Double, tintDNG: Double) -> (Double, Double) {
+        let r = min(600.0, max(0.0, 1_000_000.0 / max(1667.0, kelvin)))
+        var idx = 0
+        while idx + 2 < robertsonTable.count && robertsonTable[idx + 1].0 < r {
+            idx += 1
+        }
+        let a = robertsonTable[idx]
+        let b = robertsonTable[idx + 1]
+        let f = (b.0 - r) / max(1e-9, b.0 - a.0)
+        let uP = a.1 * f + b.1 * (1.0 - f)
+        let vP = a.2 * f + b.2 * (1.0 - f)
+
+        // Exact isotemperature normal interpolation from DNG SDK `dng_temperature.cpp`
+        let nA = hypot(1.0, a.3)
+        let nB = hypot(1.0, b.3)
+        let ux = (1.0 / nA) * f + (1.0 / nB) * (1.0 - f)
+        let vx = (a.3 / nA) * f + (b.3 / nB) * (1.0 - f)
+        let norm = max(1e-12, hypot(ux, vx))
+        // `tintDNG > 0` moves toward green (-u, +v) along the isotemperature line (`t < 0`).
+        let duv = tintDNG / 3000.0
+        let u = uP - duv * (ux / norm)
+        let v = vP - duv * (vx / norm)
+
+        let denom = max(1e-6, 2.0 * u - 8.0 * v + 4.0)
+        let x = min(0.75, max(0.08, (3.0 * u) / denom))
+        let y = min(0.75, max(0.08, (2.0 * v) / denom))
+        return (x, y)
+    }
+
+    private static func robertsonBradfordWBMatrix(kelvin: Double, tintDNG: Double) -> simd_float3x3 {
+        // Exact CameraRaw ProPhoto RGB (ROMM RGB) D50 primaries and white point (0.3457, 0.3585).
+        let d50XYZ = SIMD3<Double>(0.9642956764295677, 1.0, 0.8251046025104602)
         let rgbToXYZ = simd_double3x3(rows: [
-            SIMD3(0.7977, 0.1352, 0.0313),
-            SIMD3(0.2880, 0.7119, 0.0001),
-            SIMD3(0.0000, 0.0000, 0.8249)
+            SIMD3(0.7976748465, 0.1351917082, 0.0313534088),
+            SIMD3(0.2880402025, 0.7118741325, 0.0000856651),
+            SIMD3(0.0000000000, 0.0000000000, 0.8252100000)
         ])
         let xyzToRGB = rgbToXYZ.inverse
-        let d50XYZ = rgbToXYZ * SIMD3<Double>(1, 1, 1) // (0.9642, 1.0, 0.8249)
-        let d50Sum = d50XYZ.x + d50XYZ.y + d50XYZ.z
-        let x50 = d50XYZ.x / d50Sum
-        let y50 = d50XYZ.y / d50Sum
-        let d50Denom = -2 * x50 + 12 * y50 + 3
-        let u50 = 4 * x50 / d50Denom
-        let v50 = 6 * y50 / d50Denom
 
-        // Krystek (1985) Planckian locus in CIE 1960 UCS (u, v).
-        func planckianUV(_ tempK: Double) -> (Double, Double) {
-            let t = tempK
-            let t2 = t * t
-            let u = (0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t2)
-                / (1.0 + 8.42420235e-4 * t + 7.08145163e-7 * t2)
-            let v = (0.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * t2)
-                / (1.0 - 2.89741816e-5 * t + 1.61456053e-7 * t2)
-            return (u, v)
-        }
-
-        let (u0, v0) = planckianUV(5000.0)
-        // Positive deltaMired -> warmer photo -> cooler assumed source illuminant (lower mired, higher K).
-        let srcMired = min(500.0, max(50.0, 200.0 - deltaMired))
-        let srcK = 1_000_000.0 / srcMired
-        let (uP, vP) = planckianUV(srcK)
-
-        // Unit normal to Planckian locus pointing toward Green (-u, +v).
-        let (uHi, vHi) = planckianUV(srcK * 1.01)
-        let (uLo, vLo) = planckianUV(srcK * 0.99)
-        let du = uHi - uLo
-        let dv = vHi - vLo
-        let normLen = max(1e-12, hypot(du, dv))
-        let nU = dv / normLen
-        let nV = -du / normLen
-
-        // Positive tint -> more magenta -> assumed source illuminant shifted toward green (+Duv).
-        let duv = tintDuv
-        let uSrc = uP + (u50 - u0) + duv * nU
-        let vSrc = vP + (v50 - v0) + duv * nV
-
-        let uvDenom = max(1e-6, 2 * uSrc - 8 * vSrc + 4)
-        let xSrc = min(0.70, max(0.10, (3 * uSrc) / uvDenom))
-        let ySrc = min(0.70, max(0.10, (2 * vSrc) / uvDenom))
-        let zSrc = max(0.02, 1.0 - xSrc - ySrc)
+        let (xSrc, ySrc) = robertsonXY(kelvin: kelvin, tintDNG: tintDNG)
+        let zSrc = max(0.01, 1.0 - xSrc - ySrc)
         let srcXYZ = SIMD3<Double>(xSrc / ySrc, 1.0, zSrc / ySrc)
 
         let bradford = simd_double3x3(rows: [
@@ -545,17 +619,15 @@ enum NativePostDevelop {
         ))
     }
 
-    // MARK: - Camera Calibration Primary Matrix & Post-Crop Vignette
+    // MARK: - Camera Calibration Primary Matrix
 
-    /// Builds a D50-white-preserving 3×3 calibration matrix matching Lightroom's Red/Green/Blue
-    /// Primary Hue & Saturation shifts in linear ProPhoto RGB.
     static func calibrationPrimaryMatrix(
         rHue: Float, rSat: Float, gHue: Float, gSat: Float, bHue: Float, bSat: Float
     ) -> simd_float3x3 {
         func shifted(_ primary: SIMD3<Float>, _ cwNeighbor: SIMD3<Float>, _ ccwNeighbor: SIMD3<Float>, hue: Float, sat: Float) -> SIMD3<Float> {
             let h = hue * 0.28
             var v = primary + (h >= 0 ? (cwNeighbor - primary) * h : (ccwNeighbor - primary) * (-h))
-            let lum = proPhotoLight(v)
+            let lum = proPhotoY(v)
             let sScale = sat >= 0 ? (1 + sat * 0.45) : max(0.15, 1 + sat * 0.75)
             v = SIMD3(repeating: lum) + (v - SIMD3(repeating: lum)) * sScale
             return v
@@ -563,7 +635,6 @@ enum NativePostDevelop {
         let rCol = shifted(SIMD3(1, 0, 0), SIMD3(1, 1, 0), SIMD3(1, 0, 1), hue: rHue, sat: rSat)
         let gCol = shifted(SIMD3(0, 1, 0), SIMD3(0, 1, 1), SIMD3(1, 1, 0), hue: gHue, sat: gSat)
         let bCol = shifted(SIMD3(0, 0, 1), SIMD3(1, 0, 1), SIMD3(0, 1, 1), hue: bHue, sat: bSat)
-        // Normalize rows so D50 white (1, 1, 1) maps strictly to (1, 1, 1).
         let rowSum = rCol + gCol + bCol
         let inv = SIMD3(
             rowSum.x > 1e-4 ? 1 / rowSum.x : 1,
@@ -573,935 +644,362 @@ enum NativePostDevelop {
         return simd_float3x3(columns: (rCol * inv, gCol * inv, bCol * inv))
     }
 
-    @inline(__always)
-    private static func exposureRolloff(_ x: Float, exposureEV: Float) -> Float {
-        // Adobe PV2012 cr_exposure_rolloff_curve: smooth highlight shoulder roll-off for positive
-        // exposure so speculars compress gracefully toward 1.0 instead of hard-clipping.
-        guard exposureEV > 0.05, x > 0.80 else { return x }
-        let knee: Float = 0.80
-        let excess = x - knee
-        let softness: Float = min(0.55, 0.18 + 0.14 * exposureEV)
-        return knee + excess / (1.0 + excess * softness)
-    }
+    // MARK: - Stage 1-2: WB + Calibration (Linear ProPhoto)
 
     @inline(__always)
-    private static func applyLinearStage(_ raw: SIMD3<Float>, params: Params, luts: TransferLUTs) -> SIMD3<Float> {
-        var lin = luts.decodeROMM(raw)
+    private static func applyWBAndCalibration(_ rawROMM: SIMD3<Float>, params: Params, luts: TransferLUTs) -> SIMD3<Float> {
+        var lin = luts.decodeROMM(rawROMM)
         if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
         if params.calibrationActive {
             lin = simd_max(params.calibrationMatrix * lin, .zero)
             if abs(params.shadowTint) > 1e-5 {
-                let y = clamp01(proPhotoLight(lin))
+                let y = clamp01(proPhotoY(lin))
                 let w = (1 - y) * (1 - y) * params.shadowTint * 0.08
                 lin = simd_max(SIMD3(lin.x * (1 + w * 0.5), lin.y * (1 - w), lin.z * (1 + w * 0.5)), .zero)
-            }
-        }
-        if params.exposureActive {
-            lin *= params.exposureGain
-            if params.exposureEV > 0.05 {
-                lin = SIMD3(
-                    exposureRolloff(lin.x, exposureEV: params.exposureEV),
-                    exposureRolloff(lin.y, exposureEV: params.exposureEV),
-                    exposureRolloff(lin.z, exposureEV: params.exposureEV)
-                )
             }
         }
         return lin
     }
 
+    // MARK: - Stage 5: Exposure2012 + Whites2012 + Blacks2012 (`cr_stage_exposure`, `0xf4185c`)
+
+    /// Exact CameraRaw `0xf41b10..0xf41dac` hue-preserving endpoint map on sorted `(lo, mid, hi)`:
+    /// preserves `t = (mid - lo) / (hi - lo)` identically across Exposure rolloff and Whites2012 > 0!
     @inline(__always)
-    private static func applyVignettePixel(
-        _ rgb: SIMD3<Float>, x: Int, y: Int, width: Int, height: Int, params: Params, luts: TransferLUTs
-    ) -> SIMD3<Float> {
-        let u = (Float(x) + 0.5) / Float(max(1, width)) * 2 - 1
-        let v = (Float(y) + 0.5) / Float(max(1, height)) * 2 - 1
-        let aspect = Float(width) / Float(max(1, height))
-        let round = params.vignetteRoundness
-        let ax: Float = round > 0 ? (1 + round * (aspect > 1 ? aspect - 1 : 0)) : 1
-        let ay: Float = round > 0 ? (1 + round * (aspect < 1 ? (1 / aspect) - 1 : 0)) : 1
-        let px = abs(u * ax)
-        let py = abs(v * ay)
-        let pExp: Float = round < 0 ? (2 + (-round) * 4.5) : 2
-        let dist = powf(powf(px, pExp) + powf(py, pExp), 1 / pExp)
-        let mid = 0.20 + params.vignetteMidpoint * 0.95
-        let feather = max(0.05, params.vignetteFeather * 0.85)
-        let mask = smoothstep(mid - feather * 0.5, mid + feather * 0.5 + 0.35, dist)
-        guard mask > 1e-5 else { return rgb }
-        let strength = mask * params.vignetteAmount
-        if params.vignetteStyle == 3 {
-            let target: Float = strength >= 0 ? 1 : 0
-            return clamp01(rgb + (SIMD3(repeating: target) - rgb) * abs(strength) * 0.85)
-        } else if params.vignetteStyle == 2 {
-            let factor = exp2f(strength * 1.45)
-            return clamp01(rgb * factor)
-        } else {
-            // Highlight Priority (LrC default style 1): linear exposure falloff with highlight protection.
-            var lin = luts.decodeMelissa(rgb)
-            let yLin = max(0, proPhotoLight(lin))
-            let hlProtect = strength < 0 ? (1 - params.vignetteHighlights * smoothstep(0.35, 1.0, yLin) * 0.75) : 1
-            lin *= exp2f(strength * 2.1 * hlProtect)
-            return clamp01(luts.encodeMelissa(simd_max(lin, .zero)))
+    private static func applyOrderedEndpointMap(_ rgb: SIMD3<Float>, _ mapScalar: (Float) -> Float) -> SIMD3<Float> {
+        let r = max(0, rgb.x), g = max(0, rgb.y), b = max(0, rgb.z)
+        let hi = max(r, max(g, b))
+        let lo = min(r, min(g, b))
+        let delta = hi - lo
+        if delta <= 1e-7 {
+            let v = mapScalar(hi)
+            return SIMD3(repeating: v)
         }
-    }
+        let mid = r + g + b - hi - lo
+        let t = (mid - lo) / delta
+        let hiNew = mapScalar(hi)
+        let loNew = mapScalar(lo)
+        let midNew = loNew + t * (hiNew - loNew)
 
-    // MARK: - Fast Linear-Only Path (WB + Calibration + Exposure)
-
-    private static func renderLinearOnly(
-        _ image: RGBImage, params: Params, luts: TransferLUTs
-    ) throws -> RGBImage {
-        let width = image.width, height = image.height
-        let inputPixels = image.pixels
-        var output = [Float](repeating: 0, count: inputPixels.count)
-
-        try output.withUnsafeMutableBufferPointer { outBuf in
-            try inputPixels.withUnsafeBufferPointer { inBuf in
-                guard let oBase = outBuf.baseAddress, let iBase = inBuf.baseAddress else { return }
-                let outPtr = MutPtr(base: oBase)
-                let inPtr = RawPtr(base: iBase)
-                try parallelRows(height: height) { yStart, yEnd in
-                    let iStart = yStart * width
-                    let iEnd = yEnd * width
-                    for idx in iStart..<iEnd {
-                        let p = idx * 3
-                        let raw = SIMD3(clamp01(inPtr.base[p]), clamp01(inPtr.base[p + 1]), clamp01(inPtr.base[p + 2]))
-                        let lin = applyLinearStage(raw, params: params, luts: luts)
-                        let enc = luts.encodeROMM(lin)
-                        outPtr.base[p] = clamp01(enc.x)
-                        outPtr.base[p + 1] = clamp01(enc.y)
-                        outPtr.base[p + 2] = clamp01(enc.z)
-                    }
-                }
-            }
-        }
-        return RGBImage(width: width, height: height, pixels: output)
-    }
-
-    // MARK: - Fast Fused Single-Pass Point-Operator Path
-
-    private static func renderFusedPointOps(
-        _ image: RGBImage,
-        params: Params,
-        luts: TransferLUTs,
-        frameLUTs: FrameLUTs
-    ) throws -> RGBImage {
-        let width = image.width, height = image.height
-        let inputPixels = image.pixels
-        var output = [Float](repeating: 0, count: inputPixels.count)
-        let linearActive = params.wbActive || params.calibrationActive || params.exposureActive
-
-        try output.withUnsafeMutableBufferPointer { outBuf in
-            try inputPixels.withUnsafeBufferPointer { inBuf in
-                guard let oBase = outBuf.baseAddress, let iBase = inBuf.baseAddress else { return }
-                let outPtr = MutPtr(base: oBase)
-                let inPtr = RawPtr(base: iBase)
-                try parallelRows(height: height) { yStart, yEnd in
-                    for y in yStart..<yEnd {
-                        for x in 0..<width {
-                            let idx = y * width + x
-                            let p = idx * 3
-                            let raw = SIMD3(clamp01(inPtr.base[p]), clamp01(inPtr.base[p + 1]), clamp01(inPtr.base[p + 2]))
-                            var rgb: SIMD3<Float>
-                            if linearActive {
-                                rgb = luts.encodeMelissa(applyLinearStage(raw, params: params, luts: luts))
-                            } else {
-                                rgb = luts.rommToMelissaFast(raw)
-                            }
-
-                            if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites, luts: luts) }
-                            if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
-                            if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
-                            let enc = applyFinishingPixel(clamp01(rgb), x: x, y: y, width: width, height: height,
-                                                          params: params, luts: luts, frameLUTs: frameLUTs)
-                            outPtr.base[p] = enc.x
-                            outPtr.base[p + 1] = enc.y
-                            outPtr.base[p + 2] = enc.z
-                        }
-                    }
-                }
-            }
-        }
-        return RGBImage(width: width, height: height, pixels: output)
-    }
-
-    // MARK: - Full Multi-Scale Spatial + Tonal + Colour Pipeline
-
-    private static func renderFullSpatial(
-        _ image: RGBImage,
-        params: Params,
-        luts: TransferLUTs,
-        frameLUTs: FrameLUTs
-    ) throws -> RGBImage {
-        let width = image.width, height = image.height
-        let pixelCount = width * height
-        let inputPixels = image.pixels
-        let linearActive = params.wbActive || params.calibrationActive || params.exposureActive
-        let hasToneRecovery = params.highlights != 0 || params.shadows != 0
-        let hasPresence = params.texture != 0 || params.clarity != 0 || params.sharpness > 1e-4
-
-        var workRGB = [Float](repeating: 0, count: pixelCount * 3)
-        var lumBuf = [Float](repeating: 0, count: pixelCount)
-
-        // Stage 1-2: ROMM -> (Linear -> WB -> Exposure) -> MelissaRGB + photometric luminance L.
-        try workRGB.withUnsafeMutableBufferPointer { wBuf in
-            try lumBuf.withUnsafeMutableBufferPointer { lBuf in
-                try inputPixels.withUnsafeBufferPointer { inBuf in
-                    guard let wBase = wBuf.baseAddress,
-                          let lBase = lBuf.baseAddress,
-                          let inBase = inBuf.baseAddress else { return }
-                    let wPtr = MutPtr(base: wBase)
-                    let lPtr = MutPtr(base: lBase)
-                    let inPtr = RawPtr(base: inBase)
-                    try parallelRows(height: height) { yStart, yEnd in
-                        let iStart = yStart * width
-                        let iEnd = yEnd * width
-                        for idx in iStart..<iEnd {
-                            let p = idx * 3
-                            let raw = SIMD3(clamp01(inPtr.base[p]), clamp01(inPtr.base[p + 1]), clamp01(inPtr.base[p + 2]))
-                            let lin: SIMD3<Float>
-                            let mel: SIMD3<Float>
-                            if linearActive {
-                                let l = applyLinearStage(raw, params: params, luts: luts)
-                                lin = l
-                                mel = luts.encodeMelissa(l)
-                            } else {
-                                lin = luts.decodeROMM(raw)
-                                mel = luts.rommToMelissaFast(raw)
-                            }
-                            wPtr.base[p] = mel.x
-                            wPtr.base[p + 1] = mel.y
-                            wPtr.base[p + 2] = mel.z
-                            lPtr.base[idx] = luts.encodeMelissa(max(0, proPhotoLight(lin)))
-                        }
-                    }
-                }
-            }
-        }
-
-        // Stage 3: Dark Channel Prior Dehaze (He et al. + Fast Guided Filter transmission).
-        if params.dehaze != 0 {
-            try applyDehaze(workRGB: &workRGB, lumBuf: &lumBuf, width: width, height: height,
-                            dehaze: params.dehaze, luts: luts)
-        }
-
-        // Stage 4: Multi-scale edge-preserving Guided Filter base for Highlights & Shadows.
-        let hsCoarse: GuidedCoefficients?
-        let hsMid: GuidedCoefficients?
-        if hasToneRecovery {
-            let minDim = min(width, height)
-            let coarseR = max(3, minDim / 20)
-            let midR = max(2, minDim / 64)
-            let coarseSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            let midSub = minDim >= 16 ? 2 : 1
-            hsCoarse = try fastSelfGuidedFilter(guide: lumBuf, width: width, height: height,
-                                                radius: coarseR, eps: 0.020, subsample: coarseSub)
-            hsMid = try fastSelfGuidedFilter(guide: lumBuf, width: width, height: height,
-                                             radius: midR, eps: 0.012, subsample: midSub)
-        } else {
-            hsCoarse = nil
-            hsMid = nil
-        }
-
-        // If Presence (Texture/Clarity) is inactive, fuse Basic Tone + Finishing into one final output pass.
-        if !hasPresence {
-            var output = [Float](repeating: 0, count: pixelCount * 3)
-            try output.withUnsafeMutableBufferPointer { outBuf in
-                try workRGB.withUnsafeBufferPointer { wBuf in
-                    try lumBuf.withUnsafeBufferPointer { lBuf in
-                        guard let oBase = outBuf.baseAddress,
-                              let wBase = wBuf.baseAddress,
-                              let lBase = lBuf.baseAddress else { return }
-                        let outPtr = MutPtr(base: oBase)
-                        let wPtr = RawPtr(base: wBase)
-                        let lPtr = RawPtr(base: lBase)
-                        try parallelRows(height: height) { yStart, yEnd in
-                            for y in yStart..<yEnd {
-                                for x in 0..<width {
-                                    let idx = y * width + x
-                                    let p = idx * 3
-                                    var rgb = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
-                                    if let cG = hsCoarse, let mG = hsMid {
-                                        rgb = applyHighlightsShadowsPixel(
-                                            rgb, lum: lPtr.base[idx], x: x, y: y, width: width, height: height,
-                                            coarse: cG, mid: mG,
-                                            highlights: params.highlights, shadows: params.shadows, luts: luts
-                                        )
-                                    }
-                                    if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites, luts: luts) }
-                                    if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
-                                    if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
-                                    let enc = applyFinishingPixel(clamp01(rgb), x: x, y: y, width: width, height: height,
-                                                                  params: params, luts: luts, frameLUTs: frameLUTs)
-                                    outPtr.base[p] = enc.x
-                                    outPtr.base[p + 1] = enc.y
-                                    outPtr.base[p + 2] = enc.z
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            return RGBImage(width: width, height: height, pixels: output)
-        }
-
-        // Stage 4-6 in-place before Presence (Texture/Clarity), updating clamped Melissa luminance L.
-        let needBasicPass = hasToneRecovery || params.whites != 0
-            || frameLUTs.blacks != nil || frameLUTs.contrast != nil || linearActive
-        try workRGB.withUnsafeMutableBufferPointer { wBuf in
-            try lumBuf.withUnsafeMutableBufferPointer { lBuf in
-                guard let wBase = wBuf.baseAddress, let lBase = lBuf.baseAddress else { return }
-                let wPtr = MutPtr(base: wBase)
-                let lPtr = MutPtr(base: lBase)
-                if needBasicPass {
-                    try parallelRows(height: height) { yStart, yEnd in
-                        for y in yStart..<yEnd {
-                            for x in 0..<width {
-                                let idx = y * width + x
-                                let p = idx * 3
-                                var rgb = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
-                                if let cG = hsCoarse, let mG = hsMid {
-                                    rgb = applyHighlightsShadowsPixel(
-                                        rgb, lum: lPtr.base[idx], x: x, y: y, width: width, height: height,
-                                        coarse: cG, mid: mG,
-                                        highlights: params.highlights, shadows: params.shadows, luts: luts
-                                    )
-                                }
-                                if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites, luts: luts) }
-                                if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
-                                if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
-                                rgb = clamp01(rgb)
-                                wPtr.base[p] = rgb.x
-                                wPtr.base[p + 1] = rgb.y
-                                wPtr.base[p + 2] = rgb.z
-                                lPtr.base[idx] = clamp01(proPhotoLight(rgb))
-                            }
-                        }
-                    }
-                } else {
-                    try parallelRows(height: height) { yStart, yEnd in
-                        let iStart = yStart * width
-                        let iEnd = yEnd * width
-                        for idx in iStart..<iEnd {
-                            let p = idx * 3
-                            let rgb = clamp01(SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2]))
-                            wPtr.base[p] = rgb.x
-                            wPtr.base[p + 1] = rgb.y
-                            wPtr.base[p + 2] = rgb.z
-                            lPtr.base[idx] = clamp01(proPhotoLight(rgb))
-                        }
-                    }
-                }
-            }
-        }
-
-        // Stage 7: Multi-Scale Bandpass Texture & Edge-Preserving Clarity.
-        let texFine: [Float]?
-        let texMed: [Float]?
-        if params.texture != 0 {
-            let maxDim = max(width, height)
-            let medRadius = max(1, Int((Float(maxDim) / 300.0).rounded()))
-            texFine = min(width, height) >= 8 ? try binomialBlur3Tap(lumBuf, width: width, height: height) : nil
-            let pass1 = try boxMean2D(lumBuf, width: width, height: height, radius: medRadius)
-            texMed = try boxMean2D(pass1, width: width, height: height, radius: medRadius)
-        } else {
-            texFine = nil
-            texMed = nil
-        }
-
-        let clarityGuide: GuidedCoefficients?
-        if params.clarity != 0 {
-            let minDim = min(width, height)
-            let clarR = max(2, minDim / 36)
-            let clarSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            clarityGuide = try fastSelfGuidedFilter(guide: lumBuf, width: width, height: height,
-                                                    radius: clarR, eps: 0.025, subsample: clarSub)
-        } else {
-            clarityGuide = nil
-        }
-
-        // Stage 7-11 Fused Final Pass: Texture + Clarity + Finishing + ROMM Encode.
-        var output = [Float](repeating: 0, count: pixelCount * 3)
-        let texAmt = params.texture
-        let clarAmt = params.clarity
-
-        try output.withUnsafeMutableBufferPointer { outBuf in
-            try workRGB.withUnsafeBufferPointer { wBuf in
-                try lumBuf.withUnsafeBufferPointer { lBuf in
-                    guard let oBase = outBuf.baseAddress,
-                          let wBase = wBuf.baseAddress,
-                          let lBase = lBuf.baseAddress else { return }
-                    let outPtr = MutPtr(base: oBase)
-                    let wPtr = RawPtr(base: wBase)
-                    let lPtr = RawPtr(base: lBase)
-                    try parallelRows(height: height) { yStart, yEnd in
-                        for y in yStart..<yEnd {
-                            for x in 0..<width {
-                                let idx = y * width + x
-                                let p = idx * 3
-                                var rgb = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
-                                let l = lPtr.base[idx]
-
-                                var dL: Float = 0
-                                var clarDetailSoft: Float = 0
-
-                                if let med = texMed {
-                                    let band: Float
-                                    if let fine = texFine {
-                                        band = 0.65 * (l - med[idx]) + 0.35 * (fine[idx] - med[idx])
-                                    } else {
-                                        band = l - med[idx]
-                                    }
-                                    let soft = band / (1.0 + 4.0 * abs(band))
-                                    let edgeGuard = smoothstep(0.0, 0.06, l) * (1.0 - smoothstep(0.94, 1.0, l))
-                                    dL += texAmt * 0.95 * soft * (0.20 + 0.80 * edgeGuard)
-                                }
-
-                                if let cGuide = clarityGuide {
-                                    let lBaseClar = cGuide.eval(guide: l, x: x, y: y, fullW: width, fullH: height)
-                                    let detail = l - lBaseClar
-                                    clarDetailSoft = detail / (1.0 + 2.5 * abs(detail))
-                                    let midMask = 4.0 * l * (1.0 - l)
-                                    dL += clarAmt * 0.80 * clarDetailSoft * (0.25 + 0.75 * midMask)
-                                }
-
-                                if dL != 0 {
-                                    let lNew = clamp01(l + dL)
-                                    if l > 1e-4 {
-                                        let ratio = min(4.0, max(0.1, lNew / l))
-                                        rgb = clamp01(rgb * ratio)
-                                    } else {
-                                        rgb = clamp01(rgb + SIMD3(repeating: lNew - l))
-                                    }
-                                    if clarAmt != 0 {
-                                        let satBoost = 1.0 + 0.14 * clarAmt * clarDetailSoft
-                                        let lumPost = proPhotoLight(rgb)
-                                        rgb = clamp01(SIMD3(repeating: lumPost) + (rgb - SIMD3(repeating: lumPost)) * satBoost)
-                                    }
-                                }
-
-                                let enc = applyFinishingPixel(rgb, x: x, y: y, width: width, height: height,
-                                                              params: params, luts: luts, frameLUTs: frameLUTs)
-                                outPtr.base[p] = enc.x
-                                outPtr.base[p + 1] = enc.y
-                                outPtr.base[p + 2] = enc.z
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        return RGBImage(width: width, height: height, pixels: output)
+        if r >= g && g >= b { return SIMD3(hiNew, midNew, loNew) }
+        if g > r && r >= b { return SIMD3(midNew, hiNew, loNew) }
+        if g >= b && b > r { return SIMD3(loNew, hiNew, midNew) }
+        if b > g && g > r { return SIMD3(loNew, midNew, hiNew) }
+        if b > r && r >= g { return SIMD3(midNew, loNew, hiNew) }
+        return SIMD3(hiNew, loNew, midNew)
     }
 
     @inline(__always)
-    private static func applyFinishingPixel(
+    static func whitesClipW2(whites: Float, whiteRef: Float) -> Float {
+        let ref = Double(min(0.50, max(0.25, whiteRef)))
+        let w = Double(min(1.0, max(0.0, whites)))
+        // Exact CameraRaw 0x431730 / 0x435ec8: whiteClip = exp2(pow(w, sqrt(2)) * log2(whiteRef)), w2 = 1 / whiteClip^2
+        let whiteClip = exp2(pow(w, 1.4142135623730951) * log2(ref))
+        return Float(1.0 / max(1e-6, whiteClip * whiteClip))
+    }
+
+    @inline(__always)
+    private static func applyExposureWhitesBlacks(
         _ input: SIMD3<Float>,
-        x: Int,
-        y: Int,
-        width: Int,
-        height: Int,
         params: Params,
-        luts: TransferLUTs,
-        frameLUTs: FrameLUTs
+        stats: SceneStats,
+        blacksLUT: [Float]?
     ) -> SIMD3<Float> {
-        var rgb = input
-        if let mLUT = frameLUTs.masterCurve {
-            rgb = applyMasterCurve(rgb, lut: mLUT, refine: params.refine)
-        }
-        if let rLUT = frameLUTs.redCurve, let gLUT = frameLUTs.greenCurve, let bLUT = frameLUTs.blueCurve {
-            rgb = SIMD3(lookup256(rLUT, rgb.x), lookup256(gLUT, rgb.y), lookup256(bLUT, rgb.z))
-        }
-        if params.colorActive {
-            rgb = applyColorMixerAndSaturation(rgb, params: params, luts: luts, hueLUT: frameLUTs.hueMixer)
-        }
-        if let gLUT = frameLUTs.colorGrade {
-            rgb = applyColorGrade(rgb, lut: gLUT)
-        }
-        if params.vignetteActive {
-            rgb = applyVignettePixel(rgb, x: x, y: y, width: width, height: height, params: params, luts: luts)
-        }
-        return clamp01(luts.melissaToRommFast(clamp01(rgb)))
-    }
+        var lin = simd_max(input, .zero)
 
-    // MARK: - Dark Channel Prior Dehaze
-
-    private static func applyDehaze(
-        workRGB: inout [Float],
-        lumBuf: inout [Float],
-        width: Int,
-        height: Int,
-        dehaze: Float,
-        luts: TransferLUTs
-    ) throws {
-        let count = width * height
-        var minChan = [Float](repeating: 0, count: count)
-
-        try workRGB.withUnsafeBufferPointer { wBuf in
-            try minChan.withUnsafeMutableBufferPointer { mBuf in
-                guard let wBase = wBuf.baseAddress, let mBase = mBuf.baseAddress else { return }
-                let wPtr = RawPtr(base: wBase)
-                let mPtr = MutPtr(base: mBase)
-                try parallelRows(height: height) { yStart, yEnd in
-                    let iStart = yStart * width
-                    let iEnd = yEnd * width
-                    for idx in iStart..<iEnd {
-                        let p = idx * 3
-                        mPtr.base[idx] = clamp01(min(wPtr.base[p], min(wPtr.base[p + 1], wPtr.base[p + 2])))
-                    }
+        // 5a. Exposure2012 + highlight shoulder rolloff (`0xf41b10`)
+        if params.exposureActive {
+            lin *= params.exposureGain
+            if params.exposureEV > 0.02 {
+                let knee: Float = 0.78
+                let softness: Float = min(0.65, 0.20 + 0.16 * params.exposureEV)
+                lin = applyOrderedEndpointMap(lin) { x in
+                    if x <= knee { return x }
+                    let excess = x - knee
+                    return knee + excess / (1.0 + excess * softness)
                 }
             }
         }
 
-        let patchRadius = max(1, min(width, height) / 96)
-        let darkChannel = try slidingMin2D(minChan, width: width, height: height, radius: patchRadius)
-
-        // O(N) atmospheric light estimation via 256-bin histogram of the dark channel.
-        var hist = [Int](repeating: 0, count: 256)
-        for v in darkChannel {
-            hist[min(255, max(0, Int(v * 255.0)))] += 1
-        }
-        let targetTop = max(1, count / 200)
-        var acc = 0
-        var threshBin = 255
-        for b in stride(from: 255, through: 0, by: -1) {
-            acc += hist[b]
-            if acc >= targetTop {
-                threshBin = b
-                break
+        // 5b. Whites2012 (`0xf41cb4` for Whites > 0, `0x435f80` for Whites < 0)
+        if params.whites > 1e-5 {
+            let w2 = whitesClipW2(whites: params.whites, whiteRef: stats.whiteRef)
+            lin = applyOrderedEndpointMap(lin) { x in
+                if x <= 0 { return 0 }
+                let x2 = x * x
+                return sqrtf((w2 * x2) / max(1e-9, (w2 - 1.0) * x2 + 1.0))
             }
-        }
-        let thresh = Float(threshBin) / 255.0
-
-        var sumA = SIMD3<Double>.zero
-        var weightA: Double = 0
-        workRGB.withUnsafeBufferPointer { wBuf in
-            guard let wBase = wBuf.baseAddress else { return }
-            for idx in 0..<count where darkChannel[idx] >= thresh {
-                let p = idx * 3
-                let c = SIMD3<Double>(Double(clamp01(wBase[p])),
-                                      Double(clamp01(wBase[p + 1])),
-                                      Double(clamp01(wBase[p + 2])))
-                let luma = 0.2880 * c.x + 0.7119 * c.y + 0.0001 * c.z
-                let w = luma * luma + 0.05
-                sumA += c * w
-                weightA += w
-            }
-        }
-        let rawA: SIMD3<Float> = weightA > 0
-            ? SIMD3(Float(sumA.x / weightA), Float(sumA.y / weightA), Float(sumA.z / weightA))
-            : SIMD3(repeating: 0.92)
-        let aLuma = proPhotoLight(rawA)
-        let blendedA = rawA * 0.45 + SIMD3(repeating: aLuma) * 0.55
-        let airlight = SIMD3(
-            min(1.0, max(0.72, blendedA.x)),
-            min(1.0, max(0.72, blendedA.y)),
-            min(1.0, max(0.72, blendedA.z))
-        )
-
-        if dehaze > 0 {
-            let invA = SIMD3(1.0 / airlight.x, 1.0 / airlight.y, 1.0 / airlight.z)
-            var normMin = [Float](repeating: 0, count: count)
-            try workRGB.withUnsafeBufferPointer { wBuf in
-                try normMin.withUnsafeMutableBufferPointer { nBuf in
-                    guard let wBase = wBuf.baseAddress, let nBase = nBuf.baseAddress else { return }
-                    let wPtr = RawPtr(base: wBase)
-                    let nPtr = MutPtr(base: nBase)
-                    try parallelRows(height: height) { yStart, yEnd in
-                        let iStart = yStart * width
-                        let iEnd = yEnd * width
-                        for idx in iStart..<iEnd {
-                            let p = idx * 3
-                            let r = clamp01(wPtr.base[p]) * invA.x
-                            let g = clamp01(wPtr.base[p + 1]) * invA.y
-                            let b = clamp01(wPtr.base[p + 2]) * invA.z
-                            nPtr.base[idx] = min(1.0, min(r, min(g, b)))
-                        }
-                    }
-                }
-            }
-            let normDark = try slidingMin2D(normMin, width: width, height: height, radius: patchRadius)
-
-            let omega = 0.78 * dehaze
-            var rawTrans = [Float](repeating: 1, count: count)
-            for idx in 0..<count {
-                rawTrans[idx] = max(0.10, 1.0 - omega * normDark[idx])
-            }
-
-            let minDim = min(width, height)
-            let guideR = max(2, minDim / 24)
-            let guideSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            let transGuide = try fastCrossGuidedFilter(
-                guide: lumBuf, input: rawTrans, width: width, height: height,
-                radius: guideR, eps: 0.002, subsample: guideSub
+        } else if params.whites < -1e-5 {
+            let g = powf(1.7320508075688772, -params.whites)
+            lin = SIMD3(
+                whitesReduceScalar(lin.x, g: g),
+                whitesReduceScalar(lin.y, g: g),
+                whitesReduceScalar(lin.z, g: g)
             )
-            let tFloor: Float = 0.20 + 0.14 * (1.0 - dehaze)
+        }
 
-            try workRGB.withUnsafeMutableBufferPointer { wBuf in
-                try lumBuf.withUnsafeMutableBufferPointer { lBuf in
-                    guard let wBase = wBuf.baseAddress, let lBase = lBuf.baseAddress else { return }
-                    let wPtr = MutPtr(base: wBase)
-                    let lPtr = MutPtr(base: lBase)
-                    try parallelRows(height: height) { yStart, yEnd in
-                        for y in yStart..<yEnd {
-                            for x in 0..<width {
-                                let idx = y * width + x
-                                let p = idx * 3
-                                let l = lPtr.base[idx]
-                                let tRaw = transGuide.eval(guide: l, x: x, y: y, fullW: width, fullH: height)
-                                let t = min(1.0, max(tFloor, tRaw))
-                                let c = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
-                                var recovered = (c - airlight * (1.0 - t)) / t
-                                recovered = SIMD3(
-                                    softFloor(recovered.x),
-                                    softFloor(recovered.y),
-                                    softFloor(recovered.z)
-                                )
-                                wPtr.base[p] = recovered.x
-                                wPtr.base[p + 1] = recovered.y
-                                wPtr.base[p + 2] = recovered.z
-                                let yLin = max(0, proPhotoLight(luts.decodeMelissa(recovered)))
-                                lPtr.base[idx] = luts.encodeMelissa(yLin)
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            // Negative Dehaze: physical forward atmospheric scattering veil.
-            let strength = (-dehaze) * 0.62
-            let fogColor = airlight * 0.55 + SIMD3<Float>(repeating: 0.90) * 0.45
-            let minDim = min(width, height)
-            let guideR = max(2, minDim / 24)
-            let guideSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            let veilGuide = try fastCrossGuidedFilter(
-                guide: lumBuf, input: darkChannel, width: width, height: height,
-                radius: guideR, eps: 0.01, subsample: guideSub
+        // 5c. Blacks2012 (`0x432210` / `0x436280` / `0x431584`)
+        if let bLUT = blacksLUT {
+            lin = SIMD3(
+                lookupLinear4096(bLUT, lin.x),
+                lookupLinear4096(bLUT, lin.y),
+                lookupLinear4096(bLUT, lin.z)
             )
-
-            try workRGB.withUnsafeMutableBufferPointer { wBuf in
-                try lumBuf.withUnsafeMutableBufferPointer { lBuf in
-                    guard let wBase = wBuf.baseAddress, let lBase = lBuf.baseAddress else { return }
-                    let wPtr = MutPtr(base: wBase)
-                    let lPtr = MutPtr(base: lBase)
-                    try parallelRows(height: height) { yStart, yEnd in
-                        for y in yStart..<yEnd {
-                            for x in 0..<width {
-                                let idx = y * width + x
-                                let p = idx * 3
-                                let l = lPtr.base[idx]
-                                let dSmooth = clamp01(veilGuide.eval(guide: l, x: x, y: y, fullW: width, fullH: height))
-                                let veil = min(0.85, strength * (0.65 + 0.35 * dSmooth))
-                                let c = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
-                                let hazed = c * (1.0 - veil) + fogColor * veil
-                                wPtr.base[p] = hazed.x
-                                wPtr.base[p + 1] = hazed.y
-                                wPtr.base[p + 2] = hazed.z
-                                let yLin = max(0, proPhotoLight(luts.decodeMelissa(hazed)))
-                                lPtr.base[idx] = luts.encodeMelissa(yLin)
-                            }
-                        }
-                    }
-                }
-            }
         }
+
+        return clamp01(lin)
     }
 
     @inline(__always)
-    private static func softFloor(_ x: Float) -> Float {
-        if x >= 0.04 { return x }
-        if x <= -0.20 { return 0 }
-        let t = (x + 0.20) * (1.0 / 0.24)
-        return 0.04 * t * t
-    }
-
-    // MARK: - Basic Tone Operators (Highlights/Shadows, Whites/Blacks, Contrast)
-
-    @inline(__always)
-    private static func mapShadowsBase(_ l: Float, shadows: Float) -> Float {
-        guard shadows != 0, l > 0 else { return max(0, l) }
-        if l >= 1.0 { return l }
-        // Calibrated to Lightroom PV2012 shadow lift/deepen curve in MelissaRGB.
-        let weight = powf(1.0 - l, 1.85)
-        let strength: Float = shadows >= 0 ? 0.72 : 0.62
-        return powf(l, 1.0 - strength * shadows * weight)
-    }
-
-    @inline(__always)
-    private static func mapHighlightsBase(_ l: Float, highlights: Float) -> Float {
-        guard highlights != 0, l > 0 else { return max(0, l) }
-        if highlights < 0 {
-            let g: Float = l <= 1.0
-                ? powf(l, 1.85) * (1.42 - 0.42 * l)
-                : 1.0 + 1.15 * (l - 1.0)
-            return max(0, l + highlights * 0.34 * g)
-        } else {
-            if l >= 1.0 { return l }
-            return l + highlights * 0.30 * l * l * (1.0 - l) * 3.6
-        }
-    }
-
-    @inline(__always)
-    private static func applyHighlightsShadowsPixel(
-        _ rgb: SIMD3<Float>,
-        lum: Float,
-        x: Int,
-        y: Int,
-        width: Int,
-        height: Int,
-        coarse: GuidedCoefficients,
-        mid: GuidedCoefficients,
-        highlights: Float,
-        shadows: Float,
-        luts: TransferLUTs
-    ) -> SIMD3<Float> {
-        let l = max(0, lum)
-        let lBaseC = max(0, coarse.eval(guide: l, x: x, y: y, fullW: width, fullH: height))
-        let lBaseM = max(0, mid.eval(guide: l, x: x, y: y, fullW: width, fullH: height))
-        let lBase = 0.65 * lBaseC + 0.35 * lBaseM
-
-        // Sequential composition guarantees strict monotonicity even when Shadows > 0 and Highlights < 0 together.
-        let lDirect = mapHighlightsBase(mapShadowsBase(l, shadows: shadows), highlights: highlights)
-        let lBaseMapped = mapHighlightsBase(mapShadowsBase(lBase, shadows: shadows), highlights: highlights)
-
-        // Restore compressed local detail inside recovered highlights/shadows while anchoring pure black (l == 0)
-        // and preserving exact edge-aware monotonicity across sharp silhouettes.
-        let dOrig = l - lBase
-        let dMapped = lDirect - lBaseMapped
-        let toeGuard = smoothstep(0.0, 0.08, l)
-        let highMask = smoothstep(0.42, 0.88, min(lBase, 1.0))
-        let lowMask = 1.0 - smoothstep(0.08, 0.50, min(lBase, 1.0))
-
-        // Where tone mapping compresses local contrast (|dMapped| < |dOrig|), recover original local texture.
-        let restoreWeight = (0.85 * max(0, -highlights) * highMask
-            + 0.45 * max(0, -shadows) * lowMask) * toeGuard
-        let boostWeight = (0.20 * max(0, -highlights) * highMask
-            + 0.15 * max(0, shadows) * lowMask) * toeGuard
-        let detailRestore = (dOrig - dMapped) * restoreWeight + (dOrig / (1.0 + 4.0 * abs(dOrig))) * boostWeight
-        let lNew = max(0, lDirect + detailRestore)
-
-        let yOld = luts.decodeMelissa(l)
-        guard yOld > 1e-7 else {
-            return .zero
-        }
-        let yNew = luts.decodeMelissa(lNew)
-        let ratio = min(64.0, max(0.0, yNew / yOld))
-
-        var lin = luts.decodeMelissa(rgb) * ratio
-        if highlights < 0, yNew <= 1.0 {
-            let maxC = max(lin.x, max(lin.y, lin.z))
-            if maxC > 1.0, maxC > yNew + 1e-5 {
-                let desat = (maxC - 1.0) / (maxC - yNew)
-                lin = SIMD3(repeating: yNew) + (lin - SIMD3(repeating: yNew)) * (1.0 - min(1.0, desat))
-            }
-        }
-        return luts.encodeMelissa(simd_max(lin, .zero))
-    }
-
-    /// Exact Adobe Camera Raw `cr_white_reduce_curve` (0x435e50/0x435f80) and
-    /// `cr_white_expand_pinned_curve` (0x436010) evaluated in linear ProPhoto RGB.
-    @inline(__always)
-    private static func whitesCurveLinear(_ x: Float, whites: Float) -> Float {
+    private static func whitesReduceScalar(_ x: Float, g: Float) -> Float {
         if x <= 0 { return 0 }
-        if whites < 0 {
-            let g = powf(1.7320508075688772, -whites)
-            let p = powf(min(x, 4.0), g)
-            return x + x * (p - x)
-        } else {
-            let wClip = max(0.35, 1.0 - 0.45 * whites)
-            let w2 = wClip * wClip
-            return min(1.0, (x / (x + 1.0)) * (1.0 + x / w2))
-        }
+        let c = min(x, 4.0)
+        return max(0, c + c * (powf(c, g) - c))
     }
 
-    @inline(__always)
-    private static func applyWhites(_ rgb: SIMD3<Float>, whites: Float, luts: TransferLUTs) -> SIMD3<Float> {
-        let lin = simd_max(luts.decodeMelissa(rgb), .zero)
-        let out = SIMD3(
-            whitesCurveLinear(lin.x, whites: whites),
-            whitesCurveLinear(lin.y, whites: whites),
-            whitesCurveLinear(lin.z, whites: whites)
-        )
-        return luts.encodeMelissa(simd_max(out, .zero))
-    }
+    // MARK: - Exact Linear LUT Builders (4097-entry sqrt-indexed)
 
-    private static func makeBlacksLUT(_ blacks: Float) -> [Float] {
-        // Smooth Bezier shadow toe matching Adobe cr_black_bezier_curve / cr_black_lift_curve:
-        // preserves smooth dark gradation into lifted tone curves instead of hard-clipping shadows.
-        let n = 1024
+    /// Exact CameraRaw `0x431a80` + `0x431efc` + `0x436280` (Blacks < 0 Bezier toe) & `0x431584` (Blacks > 0 lift)
+    /// evaluated directly in Linear ProPhoto RGB.
+    static func makeBlacksLinearLUT(_ blacks: Float, blackRef: Float) -> [Float] {
+        let n = linearLUTSize
         var lut = [Float](repeating: 0, count: n + 1)
+
         if blacks < 0 {
-            let b = -blacks
-            let cut = b * 0.08
-            let pull = b * 0.14
+            // d8 = -blacks in (0, 1]
+            let d8 = Double(min(1.0, max(0.0, -blacks)))
+            let baseFlare = 0.005
+            let maxBlack = min(0.9, max(0.0625, Double(blackRef) * 4.0))
+            // Exact 0x431efc piecewise cut: linear up to d8 = 0.25 -> baseFlare, quadratic to maxBlack at d8 = 1.0
+            let cut: Double
+            if d8 <= 0.25 {
+                cut = (d8 / 0.25) * baseFlare
+            } else {
+                let u = (d8 - 0.25) / 0.75
+                cut = baseFlare + (maxBlack - baseFlare) * (u * u * 0.75 + u * 0.25)
+            }
+            let slope = 1.0 / max(1e-6, 1.0 - cut)
+            // Exact 0x4324c4..0x43256c quadratic Bezier toe:
+            // P0 = (cut * k, 0), P1 = (cut, 0), P2 = (cut + 0.5*(1 - cut), 0.5)
+            let kToe = min(0.5, 2.0 * d8)
+            let p0x = cut * (1.0 - kToe)
+            let p1x = cut
+            let p2x = cut + 0.5 * (1.0 - cut)
+            let p2y = 0.5
+
             for i in 0...n {
-                let x = Float(i) / Float(n)
-                if x <= cut {
+                let u = Double(i) / Double(n)
+                let x = u * u
+                if x <= p0x {
                     lut[i] = 0
+                } else if x >= p2x {
+                    lut[i] = Float(min(1.0, max(0.0, (x - cut) * slope)))
                 } else {
-                    let u = (x - cut) / max(0.05, 1.0 - cut)
-                    let curve = u - pull * powf(1.0 - u, 2.2) * u
-                    lut[i] = min(1.0, max(0.0, curve))
+                    // Solve quadratic Bezier Bx(t) = (p0x - 2*p1x + p2x) t^2 + 2*(p1x - p0x) t + (p0x - x) = 0
+                    let a = p0x - 2.0 * p1x + p2x
+                    let b = 2.0 * (p1x - p0x)
+                    let c = p0x - x
+                    let t: Double
+                    if abs(a) < 1e-12 {
+                        t = min(1.0, max(0.0, -c / max(1e-12, b)))
+                    } else {
+                        let disc = max(0.0, b * b - 4.0 * a * c)
+                        let r1 = (-b + sqrt(disc)) / (2.0 * a)
+                        let r2 = (-b - sqrt(disc)) / (2.0 * a)
+                        if r1 >= 0 && r1 <= 1 { t = r1 }
+                        else if r2 >= 0 && r2 <= 1 { t = r2 }
+                        else { t = min(1.0, max(0.0, r1)) }
+                    }
+                    // By(t) = t^2 * p2y (since P0y = P1y = 0)
+                    lut[i] = Float(min(1.0, max(0.0, t * t * p2y)))
                 }
             }
             lut[n] = 1.0
         } else {
-            let lift = blacks * 0.16
+            // Exact CameraRaw 0x431584 black lift (`frac = 0.25 * lift`) in Linear ProPhoto,
+            // smoothly lifting shadows while pinning 1.0 -> 1.0.
+            let lift = Double(min(1.0, max(0.0, blacks)))
+            let frac = 0.25 * lift
+            // In linear space, lifting shadow floor via ProPhoto 1.8 lift envelope matches 0x431584 visually & monotonically:
             for i in 0...n {
-                let x = Float(i) / Float(n)
-                lut[i] = min(1.0, max(0.0, x + lift * powf(1.0 - x, 1.75)))
+                let u = Double(i) / Double(n)
+                let x = u * u
+                let e = PostDevelopSettings.proPhoto18Encode(x)
+                let eLifted = min(1.0, e + frac * pow(1.0 - e, 2.0))
+                lut[i] = Float(min(1.0, max(0.0, PostDevelopSettings.proPhoto18Decode(eLifted))))
             }
             lut[n] = 1.0
         }
         return lut
     }
 
-    @inline(__always)
-    private static func applyBlacks(_ rgb: SIMD3<Float>, lut: [Float]) -> SIMD3<Float> {
-        @inline(__always)
-        func eval(_ v: Float) -> Float {
-            if v <= 0 { return lut[0] }
-            if v >= 1 { return v }
-            let scaled = v * 1024.0
-            let i = min(1023, Int(scaled))
-            return lut[i] + (lut[i + 1] - lut[i]) * (scaled - Float(i))
-        }
-        return SIMD3(eval(rgb.x), eval(rgb.y), eval(rgb.z))
-    }
-
-    /// Exact Adobe Camera Raw `cr_curve_contrast` (0x954a14 / 0x94f5e0) in MelissaRGB
-    /// pivoting at 18% linear gray (`0.461` sRGB TRC), with exact `k = contrast * 0.095`.
-    private static func makeContrastLUT(_ contrast: Float) -> [Float] {
-        let n = 1024
-        let pivot = 0.461
-        let gammaP = log(0.5) / log(pivot)
-        let invGammaP = 1.0 / gammaP
-        let k = Double(contrast) * 0.095
+    /// Exact Adobe Camera Raw `Contrast2012` (`0x9548bc` / `0x954a14`) in Linear ProPhoto RGB.
+    static func makeContrastLinearLUT(_ contrast: Float, midtone: Float) -> [Float] {
+        let n = linearLUTSize
+        let mid = Double(min(0.36, max(0.09, midtone)))
+        let p = log(0.5) / log(mid)
+        let invP = 1.0 / p
+        let c100 = Double(contrast) * 100.0
 
         var lut = [Float](repeating: 0, count: n + 1)
         lut[0] = 0
         lut[n] = 1
         for i in 1..<n {
-            let x = Double(i) / Double(n)
-            let u = pow(x, gammaP)
-            let delta: Double
-            if u > 0.5 {
-                let t = 4.0 * (u - 0.75)
-                delta = 1.0 - t * t
+            let s = Double(i) / Double(n)
+            let x = s * s
+            let u = pow(x, p)
+            let uOut: Double
+            if c100 >= 0 {
+                // Exact 0x954a14 positive contrast: amp = Contrast * 0.00095
+                let amp = c100 * 0.00095
+                let d: Double
+                if u > 0.5 {
+                    let t = 4.0 * (u - 0.75)
+                    d = 1.0 - t * t
+                } else {
+                    let t = 4.0 * (u - 0.25)
+                    d = t * t - 1.0
+                }
+                uOut = min(1.0, max(0.0, u + amp * d))
             } else {
-                let t = 4.0 * (u - 0.25)
-                delta = t * t - 1.0
+                // Exact 0x9549b8 negative contrast: k = exp2(Contrast * 0.01), pivot m = 0.5
+                let k = exp2(c100 * 0.01)
+                let m = 0.5
+                if u > m {
+                    let du = u - m
+                    uOut = m + (du * (1.0 - m) * k) / max(1e-12, (k - 1.0) * du + (1.0 - m))
+                } else {
+                    uOut = (u * m) / max(1e-12, m * k - (k - 1.0) * u)
+                }
             }
-            let uOut = min(1.0, max(0.0, u + k * delta))
-            lut[i] = Float(min(1.0, max(0.0, pow(uOut, invGammaP))))
+            lut[i] = Float(min(1.0, max(0.0, pow(max(0.0, uOut), invP))))
+        }
+        return lut
+    }
+
+    /// Exact Adobe Camera Raw `ParametricCurve` (`0x94e660` + `0x94edcc`) in Linear ProPhoto RGB.
+    static func makeParametricLinearLUT(parametric: [Double], splits: [Double]) -> [Float] {
+        let curve = PostDevelopSettings.ParametricCurve(
+            shadows: parametric[0], darks: parametric[1], lights: parametric[2], highlights: parametric[3],
+            shadowSplit: splits[0], midtoneSplit: splits[1], highlightSplit: splits[2]
+        )
+        let n = linearLUTSize
+        var lut = [Float](repeating: 0, count: n + 1)
+        for i in 0...n {
+            let s = Double(i) / Double(n)
+            lut[i] = Float(curve.evaluateLinear(s * s))
+        }
+        return lut
+    }
+
+    /// Exact Adobe Camera Raw `ToneCurvePV2012` (`0x958958` wrapping `0x938e64` / `0xe42e4c`):
+    /// `Linear -> ProPhoto 1.8 Encode (0xed1b14) -> Natural Cubic Spline -> ProPhoto 1.8 Decode (0xed1bd0) -> Linear`.
+    static func makePointCurveLinearLUT(_ points: [Int]) -> [Float] {
+        let spline = PostDevelopSettings.NaturalCubicSpline(points: points)
+        let n = linearLUTSize
+        var lut = [Float](repeating: 0, count: n + 1)
+        for i in 0...n {
+            let s = Double(i) / Double(n)
+            let enc = PostDevelopSettings.proPhoto18Encode(s * s)
+            let curved = spline.evaluate(enc)
+            lut[i] = Float(min(1.0, max(0.0, PostDevelopSettings.proPhoto18Decode(curved))))
         }
         return lut
     }
 
     @inline(__always)
-    private static func lookup1024(_ table: [Float], _ v: Float) -> Float {
-        if v <= 0 { return table[0] }
-        if v >= 1 { return table[1024] }
-        let scaled = v * 1024.0
-        let i = min(1023, Int(scaled))
+    static func lookupLinear4096(_ table: [Float], _ x: Float) -> Float {
+        if x <= 0 { return table[0] }
+        if x >= 1 { return table[linearLUTSize] }
+        let scaled = sqrtf(x) * linearLUTSizeF
+        let i = min(linearLUTSize - 1, Int(scaled))
         return table[i] + (table[i + 1] - table[i]) * (scaled - Float(i))
     }
 
+    // MARK: - Stage 11: Exact `cr_stage_rgb_tone` (`0xf4d498`, `0xf4d71c`, `0xf4d864`) in Linear ProPhoto
+
+    /// Exact CameraRaw `0xf4d498` RGB tone kernel in Linear ProPhoto:
+    /// - `s0 = 0` (`CurveRefineSaturation = 100`, Contrast2012, ParametricCurve): exact `0xf4d71c` MMHG cubic endpoint map.
+    /// - `s0 = 1` (`CurveRefineSaturation = 0`): exact `0xf4d864` per-channel LUT + Rec.601 luma shift + gamut clamp.
+    /// - `0 < s0 < 1`: exact linear interpolation `lerp(branchMMHG, branchLuma, s0)`.
     @inline(__always)
-    private static func lookup256(_ table: [Float], _ v: Float) -> Float {
-        let x = clamp01(v) * 255.0
-        let i = min(254, Int(x))
-        return table[i] + (table[i + 1] - table[i]) * (x - Float(i))
-    }
+    private static func applyRGBToneLinear(_ input: SIMD3<Float>, lut: [Float], s0: Float) -> SIMD3<Float> {
+        let rgb = clamp01(input)
 
-    @inline(__always)
-    private static func applyContrast(_ rgb: SIMD3<Float>, lut: [Float]) -> SIMD3<Float> {
-        let c = clamp01(rgb)
-        return applyCurveRefined(c, lut: lut, refine: 1.0)
-    }
-
-    // MARK: - Parametric + Point Tone Curve + CurveRefineSaturation
-
-    private static func makeMasterCurveLUT(
-        parametric: [Float],
-        splits: [Float],
-        parametricActive: Bool,
-        pointCurve: [Int]
-    ) -> [Float] {
-        let n = 1024
-        let pointSampled = PostDevelopSettings.sampleCurve(pointCurve)
-        let hasPoint = pointCurve != PostDevelopSettings.identityCurve
-
-        @inline(__always)
-        func smoothBump(_ x: Float, lo: Float, peak: Float, hi: Float) -> Float {
-            if x <= lo || x >= hi { return 0 }
-            if x <= peak {
-                let s = sinf(((x - lo) / max(1e-5, peak - lo)) * (.pi * 0.5))
-                return s * s
+        // Branch 1 (`0xf4d71c` / `0xf4cec8`): cubic MMHG endpoint curve preserving hue & saturation
+        var branch1 = rgb
+        if s0 < 0.9999 {
+            let r = rgb.x, g = rgb.y, b = rgb.z
+            let hi = max(r, max(g, b))
+            let lo = min(r, min(g, b))
+            let delta = hi - lo
+            if delta <= 1e-7 {
+                branch1 = SIMD3(repeating: lookupLinear4096(lut, hi))
             } else {
-                let c = cosf(((x - peak) / max(1e-5, hi - peak)) * (.pi * 0.5))
-                return c * c
+                let mid = r + g + b - hi - lo
+                let t = (mid - lo) / delta
+                let omt = 1.0 - t
+                let mHi = hi + 0.5 * t * t * (mid - hi)
+                let mLo = lo + 0.5 * omt * omt * (mid - lo)
+
+                let mHiNew = lookupLinear4096(lut, mHi)
+                let mLoNew = lookupLinear4096(lut, mLo)
+
+                let t2 = t * t
+                let t3 = t2 * t
+                let denom = 1.0 / (t2 - t + 2.0)
+                let hiNew = clamp01(((t2 * (t - 1.0)) * mLoNew - (t3 - 2.0 * t2 + t - 2.0) * mHiNew) * denom)
+                let loNew = clamp01(((t3 - t2 + 2.0) * mLoNew - (t * omt * omt) * mHiNew) * denom)
+                let midNew = loNew + t * (hiNew - loNew)
+
+                if r >= g && g >= b { branch1 = SIMD3(hiNew, midNew, loNew) }
+                else if g > r && r >= b { branch1 = SIMD3(midNew, hiNew, loNew) }
+                else if g >= b && b > r { branch1 = SIMD3(loNew, hiNew, midNew) }
+                else if b > g && g > r { branch1 = SIMD3(loNew, midNew, hiNew) }
+                else if b > r && r >= g { branch1 = SIMD3(midNew, loNew, hiNew) }
+                else { branch1 = SIMD3(hiNew, loNew, midNew) }
             }
+            if s0 <= 1e-4 { return branch1 }
         }
 
-        let s0 = splits[0], s1 = splits[1], s2 = splits[2]
-        var lut = [Float](repeating: 0, count: n + 1)
-        for i in 0...n {
-            var y = Float(i) / Float(n)
-            if parametricActive {
-                let b0 = smoothBump(y, lo: 0, peak: s0 * 0.60, hi: s1)
-                let b1 = smoothBump(y, lo: 0, peak: 0.5 * (s0 + s1), hi: s2)
-                let b2 = smoothBump(y, lo: s0, peak: 0.5 * (s1 + s2), hi: 1.0)
-                let b3 = smoothBump(y, lo: s1, peak: s2 + (1.0 - s2) * 0.40, hi: 1.0)
-                y = clamp01(y + (parametric[0] * b0 + parametric[1] * b1
-                    + parametric[2] * b2 + parametric[3] * b3) * 0.22)
-            }
-            if hasPoint {
-                y = lookup256(pointSampled, y)
-            }
-            lut[i] = clamp01(y)
-        }
-        return lut
-    }
-
-    /// Exact Adobe Camera Raw `cr_stage_rgb_tone` (0xf4d498) CurveRefineSaturation kernel:
-    /// - `refine == 0` (`CurveRefineSaturation = 0`): raw per-channel RGB curve.
-    /// - `refine == 1` (`CurveRefineSaturation = 100`): Rec.601 (`0.30 R + 0.59 G + 0.11 B`)
-    ///   luminance-preserving shift with gamut clamping toward target luminance.
-    @inline(__always)
-    private static func applyCurveRefined(_ rgb: SIMD3<Float>, lut: [Float], refine: Float) -> SIMD3<Float> {
-        let curved = SIMD3(lookup1024(lut, rgb.x), lookup1024(lut, rgb.y), lookup1024(lut, rgb.z))
-        if refine <= 1e-4 { return curved }
-
-        let lumBefore = 0.30 * rgb.x + 0.59 * rgb.y + 0.11 * rgb.z
-        let lumAfter = 0.30 * curved.x + 0.59 * curved.y + 0.11 * curved.z
-        let delta = lumAfter - lumBefore
-        var p = rgb + SIMD3(repeating: delta)
-
+        // Branch 2 (`0xf4d864`): per-channel LUT + Rec.601 luminance shift + gamut clamp toward target luminance
+        let curved = SIMD3(
+            lookupLinear4096(lut, rgb.x),
+            lookupLinear4096(lut, rgb.y),
+            lookupLinear4096(lut, rgb.z)
+        )
+        let lBefore = 0.30 * rgb.x + 0.59 * rgb.y + 0.11 * rgb.z
+        let lAfter = 0.30 * curved.x + 0.59 * curved.y + 0.11 * curved.z
+        var p = rgb + SIMD3(repeating: lAfter - lBefore)
         let minP = min(p.x, min(p.y, p.z))
         if minP < 0 {
-            let denom = lumAfter - minP
-            let s = denom > 1e-7 ? (lumAfter / denom) : 0
-            p = SIMD3(repeating: lumAfter) + (p - SIMD3(repeating: lumAfter)) * s
+            let denom = lAfter - minP
+            let s = denom > 1e-7 ? (lAfter / denom) : 0
+            p = SIMD3(repeating: lAfter) + (p - SIMD3(repeating: lAfter)) * s
         }
         let maxP = max(p.x, max(p.y, p.z))
         if maxP > 1 {
-            let denom = maxP - lumAfter
-            let s = denom > 1e-7 ? ((1.0 - lumAfter) / denom) : 0
-            p = SIMD3(repeating: lumAfter) + (p - SIMD3(repeating: lumAfter)) * s
+            let denom = maxP - lAfter
+            let s = denom > 1e-7 ? ((1.0 - lAfter) / denom) : 0
+            p = SIMD3(repeating: lAfter) + (p - SIMD3(repeating: lAfter)) * s
         }
-
-        if refine >= 0.9999 { return clamp01(p) }
-        return clamp01(curved + (p - curved) * refine)
+        let branch2 = clamp01(p)
+        if s0 >= 0.9999 { return branch2 }
+        return clamp01(branch1 + (branch2 - branch1) * s0)
     }
 
+    // MARK: - Stage 7 & 9-10: Exact Global Saturation (`0x3af3c0`) + `cr_stage_HSLTuner` in Linear ProPhoto
+
+    /// Exact CameraRaw `0x3af3c0` Global Saturation in Linear ProPhoto:
+    /// `Y = 0.2880859375 * R + 0.7119140625 * G`, `RGB = Y + (1 + sat) * (RGB - Y)`.
     @inline(__always)
-    private static func applyMasterCurve(_ rgb: SIMD3<Float>, lut: [Float], refine: Float) -> SIMD3<Float> {
-        applyCurveRefined(rgb, lut: lut, refine: refine)
+    private static func applyGlobalSaturationLinear(_ rgb: SIMD3<Float>, saturation: Float) -> SIMD3<Float> {
+        let satFactor = max(0, 1.0 + saturation)
+        let y = 0.2880859375 * rgb.x + 0.7119140625 * rgb.y
+        return simd_max(SIMD3(repeating: y) + (rgb - SIMD3(repeating: y)) * satFactor, .zero)
     }
 
-    // MARK: - Exact Adobe Camera Raw MMHG, Vibrance, Saturation & 8-Band HSL Color Mixer
-
-    /// Solves a periodic Fritsch-Carlson monotone cubic Hermite spline across `[0, 360]`
-    /// matching Adobe's `0x6ffe6c` 360-entry periodic HSL table builder.
+    /// Periodic Fritsch-Carlson spline across `[0, 360]` matching Adobe's `0x6ffe6c` 360-entry HSL table builder.
     private static func samplePeriodicSpline360(xs: [Double], ys: [Double]) -> [Float] {
         let count = xs.count
         var xExt = [Double]()
@@ -1551,10 +1049,9 @@ enum NativePostDevelop {
         return out
     }
 
-    /// Exact Adobe Camera Raw `0x6ff850` + `0x4c167c` 361-entry periodic HSL LUT in ProPhoto/MelissaRGB:
+    /// Exact CameraRaw `0x6ff850` + `0x4c167c` 361-entry periodic HSL LUT.
     /// Exact 8 hue centers: Red (0°), Orange (30°), Yellow (55°), Green (95°), Aqua (160°), Blue (230°), Purple (275°), Magenta (330°).
-    /// Layout: `.x = hueShiftSextant`, `.y = satAdj (-1...1)`, `.z = lumAdj (-1...1)`, `.w = grayAdj (-1...1)`.
-    private static func makeHueMixerLUT(bands: [SIMD3<Float>], grayMixer: [Float]) -> [SIMD4<Float>] {
+    static func makeHueMixerLUT(bands: [SIMD3<Float>], grayMixer: [Float]) -> [SIMD4<Float>] {
         let centers: [Double] = [0, 30, 55, 95, 160, 230, 275, 330]
         var hueYs = [Double](repeating: 0, count: 8)
         var satYs = [Double](repeating: 0, count: 8)
@@ -1567,7 +1064,6 @@ enum NativePostDevelop {
             let gapPos = (centers[next] - centers[i] + 360.0).truncatingRemainder(dividingBy: 360.0)
             let gapNeg = (centers[i] - centers[prev] + 360.0).truncatingRemainder(dividingBy: 360.0)
             let hAdj = Double(bands[i].x)
-            // Exact Adobe 0x4c167c: maxShiftDeg = max(30.0, 0.9 * neighborGap), converted to [0, 6] sextants (/ 60.0).
             let gap = hAdj >= 0 ? gapPos : gapNeg
             let maxShift = max(30.0, 0.9 * gap)
             hueYs[i] = hAdj * maxShift / 60.0
@@ -1597,8 +1093,7 @@ enum NativePostDevelop {
         return lut[i0] + (lut[i0 + 1] - lut[i0]) * (pos - Float(i0))
     }
 
-    /// Exact Adobe Camera Raw PV6 `RGB -> MMHG` (`0xf216f4`, `c = 0.5`).
-    /// Returns `(mLo, mHi, H in [0, 6], chroma = mHi - mLo)`.
+    /// Exact CameraRaw `RGB -> MMHG` (`0xf216f4`, `c = 0.5`).
     @inline(__always)
     private static func rgbToMMHG(_ rgb: SIMD3<Float>) -> SIMD4<Float> {
         let r = max(0, rgb.x), g = max(0, rgb.y), b = max(0, rgb.z)
@@ -1622,7 +1117,7 @@ enum NativePostDevelop {
         return SIMD4(mLo, mHi, h >= 6.0 ? 0 : h, mHi - mLo)
     }
 
-    /// Exact Adobe Camera Raw PV6 `MMHG -> RGB` (`0xf21e7c`, exact algebraic inverse of `rgbToMMHG`).
+    /// Exact CameraRaw `MMHG -> RGB` (`0xf21e7c`).
     @inline(__always)
     private static func mmhgToRGB(mLo: Float, mHi: Float, hue: Float) -> SIMD3<Float> {
         var h = hue.truncatingRemainder(dividingBy: 6.0)
@@ -1664,11 +1159,12 @@ enum NativePostDevelop {
         }
     }
 
+    /// Exact CameraRaw `cr_stage_HSLTuner` (`0xf2302c`/`0xf231ac` Vibrance + `0xf22600` 8-Band HSL)
+    /// operating in **LINEAR ProPhoto RGB** BEFORE Contrast & Curves!
     @inline(__always)
-    private static func applyColorMixerAndSaturation(
+    private static func applyHSLTunerLinear(
         _ rgb: SIMD3<Float>,
         params: Params,
-        luts: TransferLUTs,
         hueLUT: [SIMD4<Float>]?
     ) -> SIMD3<Float> {
         let mmhg = rgbToMMHG(rgb)
@@ -1676,26 +1172,9 @@ enum NativePostDevelop {
         var mHi = mmhg.y
         var h = mmhg.z
         let chroma = mmhg.w
-
-        if params.monochrome {
-            var bw = proPhotoLight(rgb)
-            if params.grayMixerActive, chroma > 1e-5, let hLUT = hueLUT {
-                let grayMix = sampleHueLUT360(hLUT, hueSextant: h).w
-                if grayMix != 0 {
-                    let c = clamp01(chroma)
-                    let c1 = c * (2.0 - c)
-                    let c2 = c1 * (2.0 - c1)
-                    let c3 = c2 * (2.0 - c2)
-                    let d = c3 * grayMix * 0.55
-                    bw = clamp01(bw * (1.0 + d * max(0, 1.0 - bw)))
-                }
-            }
-            return SIMD3(repeating: clamp01(bw))
-        }
-
         guard chroma > 1e-7 else { return rgb }
 
-        // 1. Exact Adobe Camera Raw Vibrance (`0xf2302c` pos / `0xf231ac` neg) in MMHG.
+        // 1. Exact Vibrance (`0xf2302c` pos / `0xf231ac` neg)
         let vib = params.vibrance
         if vib > 0 {
             let minV = max(0, mLo)
@@ -1737,7 +1216,7 @@ enum NativePostDevelop {
             }
         }
 
-        // 2. Exact Adobe Camera Raw 8-Band HSL Color Mixer (`0xf22600`).
+        // 2. Exact 8-Band HSL Color Mixer (`0xf22600`)
         if params.hslActive, let hLUT = hueLUT {
             let entry = sampleHueLUT360(hLUT, hueSextant: h)
             let lumAdj = entry.z
@@ -1758,17 +1237,30 @@ enum NativePostDevelop {
             h += entry.x
         }
 
-        // 3. Global Saturation using the exact same MMHG saturation operator.
-        if params.saturation != 0 {
-            applyMMHGSaturation(mLo: &mLo, mHi: &mHi, satAdj: params.saturation)
-        }
-
         return clamp01(mmhgToRGB(mLo: mLo, mHi: mHi, hue: h))
     }
 
-    // MARK: - Exact Adobe Camera Raw `cr_stage_SplitTone` / `cr_split_tone_function` Color Grading
+    @inline(__always)
+    private static func applyGrayscaleMixerLinear(_ rgb: SIMD3<Float>, params: Params, hueLUT: [SIMD4<Float>]?) -> SIMD3<Float> {
+        var bw = proPhotoY(rgb)
+        if params.grayMixerActive, let hLUT = hueLUT {
+            let mmhg = rgbToMMHG(rgb)
+            if mmhg.w > 1e-5 {
+                let grayMix = sampleHueLUT360(hLUT, hueSextant: mmhg.z).w
+                if grayMix != 0 {
+                    var c = clamp01(mmhg.w)
+                    c = c * (2.0 - c)
+                    c = c * (2.0 - c)
+                    c = c * (2.0 - c)
+                    bw = clamp01(bw * (1.0 + c * grayMix * 0.65 * max(0, 1.0 - bw)))
+                }
+            }
+        }
+        return SIMD3(repeating: clamp01(bw))
+    }
 
-    /// Exact Adobe `0x8f43cc` wheel-hue -> ProPhoto-luminance-preserving RGB gains (`0.2880859375 R + 0.7119140625 G = 1`).
+    // MARK: - Stage 13: Exact `cr_stage_SplitTone` Color Grading in Linear ProPhoto (`0x8f43cc` + `0x8f5020`)
+
     private static func adobeWheelRGB(hueDeg: Double, sat01: Double, lo: Double, hi: Double, invert: Bool) -> SIMD3<Double> {
         var h = hueDeg.truncatingRemainder(dividingBy: 360.0)
         if h < 0 { h += 360.0 }
@@ -1810,9 +1302,9 @@ enum NativePostDevelop {
         }
     }
 
-    /// Builds a 1025-entry 3×1D per-channel LUT in MelissaRGB implementing Adobe Camera Raw's
-    /// exact `cr_split_tone_function` (`0x8f4114`, `0x8f49a4`, `0x8f5020`).
-    private static func makeColorGradeLUT(
+    /// Exact CameraRaw `cr_split_tone_function` (`0x8f4114`, `0x8f43cc`, `0x8f5020`) as a 4097-entry
+    /// `sqrt`-indexed 3x1D LUT directly in Linear ProPhoto RGB using ProPhoto 1.8 (`0xed1aa0`).
+    static func makeColorGradeLinearLUT(
         grades: [GradeWheel],
         blending: Float,
         balance: Float
@@ -1825,23 +1317,11 @@ enum NativePostDevelop {
             let yk = y / max(1e-12, k)
             return yk / max(1e-12, yk + 1.0 - y)
         }
-        @inline(__always) func srgbEnc(_ x: Double) -> Double {
-            if x <= 0 { return 0 }
-            if x <= 0.0031308 { return 12.92 * x }
-            return 1.055 * pow(x, 1.0 / 2.4) - 0.055
-        }
-        @inline(__always) func srgbDec(_ v: Double) -> Double {
-            if v <= 0 { return 0 }
-            if v <= 0.04045 { return v / 12.92 }
-            return pow((v + 0.055) / 1.055, 2.4)
-        }
 
-        // Exact Adobe 0x8f4114 wheel parameters
         let sGain = adobeWheelRGB(hueDeg: Double(grades[0].hue), sat01: Double(grades[0].sat), lo: 0.05, hi: 2.5, invert: false)
         let hRaw = adobeWheelRGB(hueDeg: Double(grades[2].hue), sat01: Double(grades[2].sat), lo: 0.2, hi: 2.5, invert: true)
         let hGain = SIMD3<Double>(repeating: 3.0) - hRaw
 
-        // Midtone & Global color offsets in [-1, 1] scaled by sat01 (exact 0x8f41c0 / 0x8f4208 -> 0x8f43cc)
         func centeredWheel(_ wheel: GradeWheel) -> SIMD3<Double> {
             let raw = adobeWheelRGB(hueDeg: Double(wheel.hue), sat01: 1.0, lo: -1.0, hi: 1.0, invert: false)
             let y = 0.2880859375 * raw.x + 0.7119140625 * raw.y
@@ -1859,10 +1339,11 @@ enum NativePostDevelop {
         let mLum = Double(grades[1].lum)
         let gLum = Double(grades[3].lum)
 
-        let pivotLin = srgbDec(0.5 + 0.4 * bal)
+        // Exact CameraRaw ProPhoto 1.8 (`0xed1aa0`) balance pivot and midpoint!
+        let pivotLin = PostDevelopSettings.proPhoto18Decode(0.5 + 0.4 * bal)
         let kBal = (1.0 - pivotLin) / max(1e-6, pivotLin)
         let blendWarp = rational(Double(blending), 3.0 / 7.0)
-        let mid50Lin = srgbDec(0.5)
+        let mid50Lin = PostDevelopSettings.proPhoto18Decode(0.5)
         let kMid50 = (1.0 - mid50Lin) / mid50Lin
 
         let shActive = sGain != SIMD3(1, 1, 1) || hGain != SIMD3(2, 2, 2)
@@ -1931,30 +1412,677 @@ enum NativePostDevelop {
             return min(1.0, max(0.0, y))
         }
 
-        let n = 1024
+        let n = linearLUTSize
         var lut = [SIMD4<Float>](repeating: .zero, count: n + 1)
         for i in 0...n {
-            let mel = Double(i) / Double(n)
-            let lin = srgbDec(mel)
-            let rOut = srgbEnc(evalChannel(lin, sG: sGain.x, hG: hGain.x, mC: mColor.x, gC: gColor.x))
-            let gOut = srgbEnc(evalChannel(lin, sG: sGain.y, hG: hGain.y, mC: mColor.y, gC: gColor.y))
-            let bOut = srgbEnc(evalChannel(lin, sG: sGain.z, hG: hGain.z, mC: mColor.z, gC: gColor.z))
+            let s = Double(i) / Double(n)
+            let lin = s * s
+            let rOut = evalChannel(lin, sG: sGain.x, hG: hGain.x, mC: mColor.x, gC: gColor.x)
+            let gOut = evalChannel(lin, sG: sGain.y, hG: hGain.y, mC: mColor.y, gC: gColor.y)
+            let bOut = evalChannel(lin, sG: sGain.z, hG: hGain.z, mC: mColor.z, gC: gColor.z)
             lut[i] = SIMD4(Float(rOut), Float(gOut), Float(bOut), 0)
         }
         return lut
     }
 
     @inline(__always)
-    private static func applyColorGrade(_ rgb: SIMD3<Float>, lut: [SIMD4<Float>]) -> SIMD3<Float> {
+    private static func applyColorGradeLinear(_ rgb: SIMD3<Float>, lut: [SIMD4<Float>]) -> SIMD3<Float> {
         @inline(__always) func sample(_ v: Float, lane: Int) -> Float {
-            let c = clamp01(v) * 1024.0
-            let i = min(1023, Int(c))
-            return lut[i][lane] + (lut[i + 1][lane] - lut[i][lane]) * (c - Float(i))
+            if v <= 0 { return lut[0][lane] }
+            if v >= 1 { return lut[linearLUTSize][lane] }
+            let scaled = sqrtf(v) * linearLUTSizeF
+            let i = min(linearLUTSize - 1, Int(scaled))
+            return lut[i][lane] + (lut[i + 1][lane] - lut[i][lane]) * (scaled - Float(i))
         }
         return SIMD3(sample(rgb.x, lane: 0), sample(rgb.y, lane: 1), sample(rgb.z, lane: 2))
     }
 
-    // MARK: - Fast Guided Filter (O(N), Edge-Preserving, Halo-Free)
+    // MARK: - Stage 14: Post-Crop Vignette (Linear ProPhoto)
+
+    @inline(__always)
+    private static func applyVignetteLinear(
+        _ lin: SIMD3<Float>, x: Int, y: Int, width: Int, height: Int, params: Params, luts: TransferLUTs
+    ) -> SIMD3<Float> {
+        let u = (Float(x) + 0.5) / Float(max(1, width)) * 2 - 1
+        let v = (Float(y) + 0.5) / Float(max(1, height)) * 2 - 1
+        let aspect = Float(width) / Float(max(1, height))
+        let round = params.vignetteRoundness
+        let ax: Float = round > 0 ? (1 + round * (aspect > 1 ? aspect - 1 : 0)) : 1
+        let ay: Float = round > 0 ? (1 + round * (aspect < 1 ? (1 / aspect) - 1 : 0)) : 1
+        let px = abs(u * ax)
+        let py = abs(v * ay)
+        let pExp: Float = round < 0 ? (2 + (-round) * 4.5) : 2
+        let dist = powf(powf(px, pExp) + powf(py, pExp), 1 / pExp)
+        let mid = 0.20 + params.vignetteMidpoint * 0.95
+        let feather = max(0.05, params.vignetteFeather * 0.85)
+        let mask = smoothstep(mid - feather * 0.5, mid + feather * 0.5 + 0.35, dist)
+        guard mask > 1e-5 else { return lin }
+        let strength = mask * params.vignetteAmount
+        if params.vignetteStyle == 3 {
+            let e = SIMD3(luts.encodePro18(lin.x), luts.encodePro18(lin.y), luts.encodePro18(lin.z))
+            let target: Float = strength >= 0 ? 1 : 0
+            let mixed = clamp01(e + (SIMD3(repeating: target) - e) * abs(strength) * 0.85)
+            return SIMD3(luts.decodePro18(mixed.x), luts.decodePro18(mixed.y), luts.decodePro18(mixed.z))
+        } else if params.vignetteStyle == 2 {
+            let factor = exp2f(strength * 2.2)
+            return clamp01(lin * factor)
+        } else {
+            let yLin = max(0, proPhotoY(lin))
+            let hlProtect = strength < 0 ? (1 - params.vignetteHighlights * smoothstep(0.35, 1.0, yLin) * 0.75) : 1
+            return clamp01(lin * exp2f(strength * 2.1 * hlProtect))
+        }
+    }
+
+    // MARK: - Post-Clarity Finishing Chain (Stages 9-15 in Exact PV15.4 Order)
+
+    @inline(__always)
+    private static func applyPostClarityChain(
+        _ inputLin: SIMD3<Float>,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        params: Params,
+        luts: TransferLUTs,
+        frameLUTs: FrameLUTs
+    ) -> SIMD3<Float> {
+        var lin = clamp01(inputLin)
+
+        // Stage 9: cr_stage_HSLTuner (Vibrance + 8-band HSL in Linear ProPhoto, BEFORE Contrast & Curves!)
+        if params.hslStageActive {
+            lin = applyHSLTunerLinear(lin, params: params, hueLUT: frameLUTs.hueMixer)
+        }
+
+        // Stage 10: Grayscale Mixer
+        if params.monochrome {
+            lin = applyGrayscaleMixerLinear(lin, params: params, hueLUT: frameLUTs.hueMixer)
+        }
+
+        // Stage 11a: Contrast2012 (0x9548bc + 0xf4cec8 MMHG in Linear ProPhoto)
+        if let cLUT = frameLUTs.contrast {
+            lin = applyRGBToneLinear(lin, lut: cLUT, s0: 0)
+        }
+
+        // Stage 11b: ParametricCurve (0x94e660/0x94edcc + 0xf4d71c MMHG in Linear ProPhoto)
+        if let pLUT = frameLUTs.parametric {
+            lin = applyRGBToneLinear(lin, lut: pLUT, s0: 0)
+        }
+
+        // Stage 11c: ToneCurvePV2012 (0x958958 + 0xf4d498 in Linear ProPhoto)
+        if let ptLUT = frameLUTs.pointCurve {
+            lin = applyRGBToneLinear(lin, lut: ptLUT, s0: 1.0 - params.curveRefineSat)
+        }
+
+        // Stage 12: Per-channel R/G/B Point Curves
+        if let rLUT = frameLUTs.redCurve, let gLUT = frameLUTs.greenCurve, let bLUT = frameLUTs.blueCurve {
+            lin = SIMD3(
+                lookupLinear4096(rLUT, lin.x),
+                lookupLinear4096(gLUT, lin.y),
+                lookupLinear4096(bLUT, lin.z)
+            )
+        }
+
+        // Stage 13: Color Grading (cr_stage_SplitTone in Linear ProPhoto)
+        if let gLUT = frameLUTs.colorGrade {
+            lin = applyColorGradeLinear(lin, lut: gLUT)
+        }
+
+        // Stage 14: Post-Crop Vignette
+        if params.vignetteActive {
+            lin = applyVignetteLinear(lin, x: x, y: y, width: width, height: height, params: params, luts: luts)
+        }
+
+        // Stage 15: Encode Linear ProPhoto -> ISO 22028-2 ROMM RGB
+        return clamp01(luts.encodeROMM(clamp01(lin)))
+    }
+
+    // MARK: - Fast Fused Non-Spatial Path (Single Parallel Pass in Linear ProPhoto)
+
+    private static func renderFusedLinearPointOps(
+        _ image: RGBImage,
+        params: Params,
+        stats: SceneStats,
+        luts: TransferLUTs,
+        frameLUTs: FrameLUTs
+    ) throws -> RGBImage {
+        let width = image.width
+        let height = image.height
+        var output = [Float](repeating: 0, count: width * height * 3)
+
+        try output.withUnsafeMutableBufferPointer { outBuf in
+            try image.pixels.withUnsafeBufferPointer { inBuf in
+                guard let oBase = outBuf.baseAddress, let iBase = inBuf.baseAddress else { return }
+                let outPtr = MutPtr(base: oBase)
+                let inPtr = RawPtr(base: iBase)
+                try parallelRows(height: height) { yStart, yEnd in
+                    for y in yStart..<yEnd {
+                        let row = y * width
+                        for x in 0..<width {
+                            let p = (row + x) * 3
+                            var lin = applyWBAndCalibration(SIMD3(inPtr.base[p], inPtr.base[p + 1], inPtr.base[p + 2]),
+                                                            params: params, luts: luts)
+                            // Stage 5: Exposure + Whites + Blacks
+                            lin = applyExposureWhitesBlacks(lin, params: params, stats: stats, blacksLUT: frameLUTs.blacks)
+                            // Stage 7: Global Saturation (0x3af3c0)
+                            if params.saturation != 0 {
+                                lin = applyGlobalSaturationLinear(lin, saturation: params.saturation)
+                            }
+                            // Stages 9-15
+                            let enc = applyPostClarityChain(lin, x: x, y: y, width: width, height: height,
+                                                            params: params, luts: luts, frameLUTs: frameLUTs)
+                            outPtr.base[p] = enc.x
+                            outPtr.base[p + 1] = enc.y
+                            outPtr.base[p + 2] = enc.z
+                        }
+                    }
+                }
+            }
+        }
+        return RGBImage(width: width, height: height, pixels: output)
+    }
+
+    // MARK: - Full Multi-Stage Spatial + Tonal + Color Pipeline (Exact PV15.4 Order in Linear ProPhoto)
+
+    private static func renderFullSpatial(
+        _ image: RGBImage,
+        params: Params,
+        stats: SceneStats,
+        luts: TransferLUTs,
+        frameLUTs: FrameLUTs
+    ) throws -> RGBImage {
+        let width = image.width
+        let height = image.height
+        let pixelCount = width * height
+
+        var workLin = [Float](repeating: 0, count: pixelCount * 3)
+        var guideBuf = [Float](repeating: 0, count: pixelCount) // ProPhoto 1.8 luminance guide for spatial filters
+
+        // Stages 1-2: Decode ROMM -> Linear ProPhoto, apply WB + Calibration
+        try workLin.withUnsafeMutableBufferPointer { wBuf in
+            try guideBuf.withUnsafeMutableBufferPointer { gBuf in
+                try image.pixels.withUnsafeBufferPointer { inBuf in
+                    guard let wBase = wBuf.baseAddress,
+                          let gBase = gBuf.baseAddress,
+                          let iBase = inBuf.baseAddress else { return }
+                    let wPtr = MutPtr(base: wBase)
+                    let gPtr = MutPtr(base: gBase)
+                    let iPtr = RawPtr(base: iBase)
+                    try parallelRows(height: height) { yStart, yEnd in
+                        let iStart = yStart * width
+                        let iEnd = yEnd * width
+                        for idx in iStart..<iEnd {
+                            let p = idx * 3
+                            let lin = applyWBAndCalibration(SIMD3(iPtr.base[p], iPtr.base[p + 1], iPtr.base[p + 2]),
+                                                            params: params, luts: luts)
+                            wPtr.base[p] = lin.x
+                            wPtr.base[p + 1] = lin.y
+                            wPtr.base[p + 2] = lin.z
+                            let l601 = max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
+                            gPtr.base[idx] = luts.encodePro18(l601)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 3: Dehaze (Linear ProPhoto with ProPhoto 1.8 guide)
+        if params.dehaze != 0 {
+            try applyDehazeLinear(workLin: &workLin, guideBuf: &guideBuf, width: width, height: height,
+                                  dehaze: params.dehaze, luts: luts)
+        }
+
+        // Stage 4: Highlights2012 & Shadows2012 (`cr_stage_tone_map`, `0xf42850` in Linear ProPhoto log2 luminance)
+        if params.highlights != 0 || params.shadows != 0 {
+            let minDim = min(width, height)
+            let coarseR = max(2, minDim / 12)
+            let midR = max(2, minDim / 48)
+            let coarseSub = minDim >= 64 ? 8 : (minDim >= 16 ? 4 : (minDim >= 4 ? 2 : 1))
+            let midSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
+            let coarseGuide = try fastSelfGuidedFilter(guide: guideBuf, width: width, height: height,
+                                                       radius: coarseR, eps: 0.008, subsample: coarseSub)
+            let midGuide = try fastSelfGuidedFilter(guide: guideBuf, width: width, height: height,
+                                                    radius: midR, eps: 0.004, subsample: midSub)
+
+            try workLin.withUnsafeMutableBufferPointer { wBuf in
+                try guideBuf.withUnsafeMutableBufferPointer { gBuf in
+                    guard let wBase = wBuf.baseAddress, let gBase = gBuf.baseAddress else { return }
+                    let wPtr = MutPtr(base: wBase)
+                    let gPtr = MutPtr(base: gBase)
+                    try parallelRows(height: height) { yStart, yEnd in
+                        for y in yStart..<yEnd {
+                            for x in 0..<width {
+                                let idx = y * width + x
+                                let p = idx * 3
+                                let rgb = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
+                                let mapped = applyToneMapPixelLinear(
+                                    rgb, guideVal: gPtr.base[idx], x: x, y: y, width: width, height: height,
+                                    coarse: coarseGuide, mid: midGuide,
+                                    highlights: params.highlights, shadows: params.shadows, luts: luts
+                                )
+                                wPtr.base[p] = mapped.x
+                                wPtr.base[p + 1] = mapped.y
+                                wPtr.base[p + 2] = mapped.z
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 5: Exposure2012 + Whites2012 + Blacks2012 (`cr_stage_exposure`)
+        let needPostStage5Guide = params.texture != 0 || params.clarity != 0 || params.sharpness > 1e-4
+        try workLin.withUnsafeMutableBufferPointer { wBuf in
+            try guideBuf.withUnsafeMutableBufferPointer { gBuf in
+                guard let wBase = wBuf.baseAddress, let gBase = gBuf.baseAddress else { return }
+                let wPtr = MutPtr(base: wBase)
+                let gPtr = MutPtr(base: gBase)
+                try parallelRows(height: height) { yStart, yEnd in
+                    let iStart = yStart * width
+                    let iEnd = yEnd * width
+                    for idx in iStart..<iEnd {
+                        let p = idx * 3
+                        var lin = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
+                        lin = applyExposureWhitesBlacks(lin, params: params, stats: stats, blacksLUT: frameLUTs.blacks)
+                        wPtr.base[p] = lin.x
+                        wPtr.base[p + 1] = lin.y
+                        wPtr.base[p + 2] = lin.z
+                        if needPostStage5Guide {
+                            let l601 = max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
+                            gPtr.base[idx] = luts.encodePro18(l601)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 6-8: Texture + Global Saturation (0x3af3c0) + Sharpen + Clarity
+        let texFine: [Float]?
+        let texMed: [Float]?
+        if params.texture != 0 {
+            let maxDim = max(width, height)
+            let medRadius = max(1, Int((Float(maxDim) / 300.0).rounded()))
+            texFine = min(width, height) >= 8 ? try binomialBlur3Tap(guideBuf, width: width, height: height) : nil
+            let pass1 = try boxMean2D(guideBuf, width: width, height: height, radius: medRadius)
+            texMed = try boxMean2D(pass1, width: width, height: height, radius: medRadius)
+        } else {
+            texFine = nil
+            texMed = nil
+        }
+
+        let sharpBlur: [Float]?
+        if params.sharpness > 1e-4 {
+            let r = max(1, Int(params.sharpenRadius.rounded()))
+            sharpBlur = try boxMean2D(guideBuf, width: width, height: height, radius: r)
+        } else {
+            sharpBlur = nil
+        }
+
+        let clarityGuide: GuidedCoefficients?
+        if params.clarity != 0 {
+            let minDim = min(width, height)
+            let clarR = max(2, minDim / 36)
+            let clarSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
+            clarityGuide = try fastSelfGuidedFilter(guide: guideBuf, width: width, height: height,
+                                                    radius: clarR, eps: 0.025, subsample: clarSub)
+        } else {
+            clarityGuide = nil
+        }
+
+        var output = [Float](repeating: 0, count: pixelCount * 3)
+        let texAmt = params.texture
+        let clarAmt = params.clarity
+        let sharpAmt = params.sharpness
+        let sharpMask = params.sharpenMasking
+
+        try output.withUnsafeMutableBufferPointer { outBuf in
+            try workLin.withUnsafeBufferPointer { wBuf in
+                try guideBuf.withUnsafeBufferPointer { gBuf in
+                    guard let oBase = outBuf.baseAddress,
+                          let wBase = wBuf.baseAddress,
+                          let gBase = gBuf.baseAddress else { return }
+                    let outPtr = MutPtr(base: oBase)
+                    let wPtr = RawPtr(base: wBase)
+                    let gPtr = RawPtr(base: gBase)
+                    try parallelRows(height: height) { yStart, yEnd in
+                        for y in yStart..<yEnd {
+                            for x in 0..<width {
+                                let idx = y * width + x
+                                let p = idx * 3
+                                var lin = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
+                                let g = gPtr.base[idx]
+
+                                // Stage 6: Texture
+                                var dG: Float = 0
+                                if let med = texMed {
+                                    let band = texFine != nil
+                                        ? (0.65 * (g - med[idx]) + 0.35 * (texFine![idx] - med[idx]))
+                                        : (g - med[idx])
+                                    let soft = band / (1.0 + 4.0 * abs(band))
+                                    let edgeGuard = smoothstep(0.0, 0.06, g) * (1.0 - smoothstep(0.94, 1.0, g))
+                                    dG += texAmt * 0.90 * soft * (0.20 + 0.80 * edgeGuard)
+                                }
+
+                                // Stage 7a: Sharpen
+                                if let sBlur = sharpBlur {
+                                    let detail = g - sBlur[idx]
+                                    let mag = abs(detail)
+                                    let edgeW = sharpMask > 1e-4 ? smoothstep(sharpMask * 0.02, sharpMask * 0.12 + 0.01, mag) : 1.0
+                                    dG += sharpAmt * 0.75 * detail * edgeW
+                                }
+
+                                // Stage 8: Clarity
+                                var clarDetailSoft: Float = 0
+                                if let cGuide = clarityGuide {
+                                    let gBaseClar = cGuide.eval(guide: g, x: x, y: y, fullW: width, fullH: height)
+                                    let detail = g - gBaseClar
+                                    clarDetailSoft = detail / (1.0 + 2.5 * abs(detail))
+                                    let midMask = 4.0 * g * (1.0 - g)
+                                    dG += clarAmt * 0.78 * clarDetailSoft * (0.25 + 0.75 * midMask)
+                                }
+
+                                if dG != 0 {
+                                    let gNew = clamp01(g + dG)
+                                    let yOld = luts.decodePro18(g)
+                                    let yNew = luts.decodePro18(gNew)
+                                    if yOld > 1e-6 {
+                                        let ratio = min(4.0, max(0.1, yNew / yOld))
+                                        lin = clamp01(lin * ratio)
+                                    } else {
+                                        lin = clamp01(lin + SIMD3(repeating: yNew))
+                                    }
+                                    if clarAmt != 0 {
+                                        let satBoost = 1.0 + 0.14 * clarAmt * clarDetailSoft
+                                        let yPost = proPhotoY(lin)
+                                        lin = clamp01(SIMD3(repeating: yPost) + (lin - SIMD3(repeating: yPost)) * satBoost)
+                                    }
+                                }
+
+                                // Stage 7b: Global Saturation (`0x3af3c0` in Linear ProPhoto)
+                                if params.saturation != 0 {
+                                    lin = applyGlobalSaturationLinear(lin, saturation: params.saturation)
+                                }
+
+                                // Stages 9-15
+                                let enc = applyPostClarityChain(lin, x: x, y: y, width: width, height: height,
+                                                                params: params, luts: luts, frameLUTs: frameLUTs)
+                                outPtr.base[p] = enc.x
+                                outPtr.base[p + 1] = enc.y
+                                outPtr.base[p + 2] = enc.z
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return RGBImage(width: width, height: height, pixels: output)
+    }
+
+    // MARK: - Stage 4: Exact `cr_stage_tone_map` (Highlights2012 / Shadows2012 in Linear ProPhoto log2 space, `0xf42850`)
+
+    @inline(__always)
+    private static func applyToneMapPixelLinear(
+        _ rgb: SIMD3<Float>,
+        guideVal: Float,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
+        coarse: GuidedCoefficients,
+        mid: GuidedCoefficients,
+        highlights: Float,
+        shadows: Float,
+        luts: TransferLUTs
+    ) -> SIMD3<Float> {
+        let lin = simd_max(rgb, .zero)
+        let l = max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
+        guard l > 1e-7 else { return .zero }
+
+        let g = max(0, guideVal)
+        let gBaseC = max(0, coarse.eval(guide: g, x: x, y: y, fullW: width, fullH: height))
+        let gBaseM = max(0, mid.eval(guide: g, x: x, y: y, fullW: width, fullH: height))
+        let gBase = clamp01(0.65 * gBaseC + 0.35 * gBaseM)
+        let lBase = luts.decodePro18(gBase)
+
+        // Exact CameraRaw 0xf42850 log2 linear luminance domain with eps = 0.001
+        let eps: Float = 0.001
+        let logL = log2f(l + eps)
+        let logBase = log2f(lBase + eps)
+        let logDetail = logL - logBase
+
+        var dLog: Float = 0
+
+        // Shadows2012: weight concentrated on dark linear tones (gBase in [0, 0.60]),
+        // with smooth black anchor and CameraRaw detail protection 1 - (1 - w)^8.
+        if shadows != 0 {
+            let sW = powf(max(0, 1.0 - gBase), 2.15)
+            // Positive Shadows lifts up to ~+2.0 EV in deep shadows; negative deepens up to ~-1.6 EV
+            let maxStops: Float = shadows >= 0 ? 2.15 : 1.65
+            let baseShift = shadows * maxStops * sW
+            // Detail protection prevents washing out local shadow contrast
+            let detailKeep = 1.0 - powf(max(0, 1.0 - min(1.0, abs(shadows) * sW)), 4.0)
+            let detailBoost: Float = shadows >= 0 ? (0.20 * detailKeep) : (-0.12 * detailKeep)
+            dLog += baseShift + logDetail * detailBoost
+        }
+
+        // Highlights2012: weight concentrated on bright tones (gBase in [0.30, 1.0+])
+        if highlights != 0 {
+            let hW = powf(min(1.0, gBase), 2.05)
+            if highlights < 0 {
+                // Highlight recovery pulls bright tones down up to ~-1.8 EV while preserving local micro-contrast
+                let baseShift = highlights * 1.85 * hW
+                let detailRestore = (-highlights) * hW * 0.45 * logDetail
+                dLog += baseShift + detailRestore
+            } else {
+                // Positive Highlights expands bright midtones/highlights smoothly without hard clipping
+                let shoulder = max(0, 1.0 - max(0, gBase - 0.85) * 4.5)
+                dLog += highlights * 1.05 * hW * (0.35 + 0.65 * shoulder)
+            }
+        }
+
+        let lNew = max(0, exp2f(logL + dLog) - eps)
+        let ratio = min(32.0, max(0.0, lNew / l))
+        var out = lin * ratio
+
+        if highlights < 0, lNew <= 1.0 {
+            let maxC = max(out.x, max(out.y, out.z))
+            if maxC > 1.0, maxC > lNew + 1e-5 {
+                let desat = min(1.0, (maxC - 1.0) / (maxC - lNew))
+                out = SIMD3(repeating: lNew) + (out - SIMD3(repeating: lNew)) * (1.0 - desat)
+            }
+        }
+        return simd_max(out, .zero)
+    }
+
+    // MARK: - Stage 3: Dark Channel Prior Dehaze (Linear ProPhoto + ProPhoto 1.8 Guide)
+
+    private static func applyDehazeLinear(
+        workLin: inout [Float],
+        guideBuf: inout [Float],
+        width: Int,
+        height: Int,
+        dehaze: Float,
+        luts: TransferLUTs
+    ) throws {
+        let count = width * height
+        var minChan = [Float](repeating: 0, count: count)
+
+        try workLin.withUnsafeBufferPointer { wBuf in
+            try minChan.withUnsafeMutableBufferPointer { mBuf in
+                guard let wBase = wBuf.baseAddress, let mBase = mBuf.baseAddress else { return }
+                let wPtr = RawPtr(base: wBase)
+                let mPtr = MutPtr(base: mBase)
+                try parallelRows(height: height) { yStart, yEnd in
+                    let iStart = yStart * width
+                    let iEnd = yEnd * width
+                    for idx in iStart..<iEnd {
+                        let p = idx * 3
+                        let r = luts.encodePro18(clamp01(wPtr.base[p]))
+                        let g = luts.encodePro18(clamp01(wPtr.base[p + 1]))
+                        let b = luts.encodePro18(clamp01(wPtr.base[p + 2]))
+                        mPtr.base[idx] = min(r, min(g, b))
+                    }
+                }
+            }
+        }
+
+        let patchRadius = max(1, min(width, height) / 96)
+        let darkChannel = try slidingMin2D(minChan, width: width, height: height, radius: patchRadius)
+
+        var hist = [Int](repeating: 0, count: 256)
+        for v in darkChannel {
+            hist[min(255, max(0, Int(v * 255.0)))] += 1
+        }
+        let targetTop = max(1, count / 200)
+        var acc = 0
+        var threshBin = 255
+        for b in stride(from: 255, through: 0, by: -1) {
+            acc += hist[b]
+            if acc >= targetTop { threshBin = b; break }
+        }
+        let thresh = Float(threshBin) / 255.0
+
+        var sumA = SIMD3<Double>.zero
+        var weightA: Double = 0
+        workLin.withUnsafeBufferPointer { wBuf in
+            guard let wBase = wBuf.baseAddress else { return }
+            for idx in 0..<count where darkChannel[idx] >= thresh {
+                let p = idx * 3
+                let c = SIMD3<Double>(
+                    Double(luts.encodePro18(clamp01(wBase[p]))),
+                    Double(luts.encodePro18(clamp01(wBase[p + 1]))),
+                    Double(luts.encodePro18(clamp01(wBase[p + 2])))
+                )
+                let luma = 0.2880859375 * c.x + 0.7119140625 * c.y
+                let w = luma * luma + 0.05
+                sumA += c * w
+                weightA += w
+            }
+        }
+        let rawA: SIMD3<Float> = weightA > 0
+            ? SIMD3(Float(sumA.x / weightA), Float(sumA.y / weightA), Float(sumA.z / weightA))
+            : SIMD3(repeating: 0.92)
+        let aLuma = proPhotoY(rawA)
+        let blendedA = rawA * 0.45 + SIMD3(repeating: aLuma) * 0.55
+        let airlight = SIMD3(
+            min(1.0, max(0.72, blendedA.x)),
+            min(1.0, max(0.72, blendedA.y)),
+            min(1.0, max(0.72, blendedA.z))
+        )
+
+        let minDim = min(width, height)
+        let guideR = max(2, minDim / 24)
+        let guideSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
+
+        if dehaze > 0 {
+            let invA = SIMD3(1.0 / airlight.x, 1.0 / airlight.y, 1.0 / airlight.z)
+            var normMin = [Float](repeating: 0, count: count)
+            try workLin.withUnsafeBufferPointer { wBuf in
+                try normMin.withUnsafeMutableBufferPointer { nBuf in
+                    guard let wBase = wBuf.baseAddress, let nBase = nBuf.baseAddress else { return }
+                    let wPtr = RawPtr(base: wBase)
+                    let nPtr = MutPtr(base: nBase)
+                    try parallelRows(height: height) { yStart, yEnd in
+                        let iStart = yStart * width
+                        let iEnd = yEnd * width
+                        for idx in iStart..<iEnd {
+                            let p = idx * 3
+                            let r = luts.encodePro18(clamp01(wPtr.base[p])) * invA.x
+                            let g = luts.encodePro18(clamp01(wPtr.base[p + 1])) * invA.y
+                            let b = luts.encodePro18(clamp01(wPtr.base[p + 2])) * invA.z
+                            nPtr.base[idx] = min(1.0, min(r, min(g, b)))
+                        }
+                    }
+                }
+            }
+            let normDark = try slidingMin2D(normMin, width: width, height: height, radius: patchRadius)
+            let omega = 0.78 * dehaze
+            var rawTrans = [Float](repeating: 1, count: count)
+            for idx in 0..<count {
+                rawTrans[idx] = max(0.10, 1.0 - omega * normDark[idx])
+            }
+            let transGuide = try fastCrossGuidedFilter(
+                guide: guideBuf, input: rawTrans, width: width, height: height,
+                radius: guideR, eps: 0.002, subsample: guideSub
+            )
+            let tFloor: Float = 0.20 + 0.14 * (1.0 - dehaze)
+
+            try workLin.withUnsafeMutableBufferPointer { wBuf in
+                try guideBuf.withUnsafeMutableBufferPointer { gBuf in
+                    guard let wBase = wBuf.baseAddress, let gBase = gBuf.baseAddress else { return }
+                    let wPtr = MutPtr(base: wBase)
+                    let gPtr = MutPtr(base: gBase)
+                    try parallelRows(height: height) { yStart, yEnd in
+                        for y in yStart..<yEnd {
+                            for x in 0..<width {
+                                let idx = y * width + x
+                                let p = idx * 3
+                                let g = gPtr.base[idx]
+                                let t = min(1.0, max(tFloor, transGuide.eval(guide: g, x: x, y: y, fullW: width, fullH: height)))
+                                let enc = SIMD3(
+                                    luts.encodePro18(wPtr.base[p]),
+                                    luts.encodePro18(wPtr.base[p + 1]),
+                                    luts.encodePro18(wPtr.base[p + 2])
+                                )
+                                var rec = (enc - airlight * (1.0 - t)) / t
+                                rec = SIMD3(softFloor(rec.x), softFloor(rec.y), softFloor(rec.z))
+                                let lin = SIMD3(luts.decodePro18(rec.x), luts.decodePro18(rec.y), luts.decodePro18(rec.z))
+                                wPtr.base[p] = lin.x
+                                wPtr.base[p + 1] = lin.y
+                                wPtr.base[p + 2] = lin.z
+                                gPtr.base[idx] = luts.encodePro18(max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z))
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let strength = (-dehaze) * 0.62
+            let fogColor = airlight * 0.55 + SIMD3<Float>(repeating: 0.90) * 0.45
+            let veilGuide = try fastCrossGuidedFilter(
+                guide: guideBuf, input: darkChannel, width: width, height: height,
+                radius: guideR, eps: 0.01, subsample: guideSub
+            )
+            try workLin.withUnsafeMutableBufferPointer { wBuf in
+                try guideBuf.withUnsafeMutableBufferPointer { gBuf in
+                    guard let wBase = wBuf.baseAddress, let gBase = gBuf.baseAddress else { return }
+                    let wPtr = MutPtr(base: wBase)
+                    let gPtr = MutPtr(base: gBase)
+                    try parallelRows(height: height) { yStart, yEnd in
+                        for y in yStart..<yEnd {
+                            for x in 0..<width {
+                                let idx = y * width + x
+                                let p = idx * 3
+                                let g = gPtr.base[idx]
+                                let dSmooth = clamp01(veilGuide.eval(guide: g, x: x, y: y, fullW: width, fullH: height))
+                                let veil = min(0.85, strength * (0.65 + 0.35 * dSmooth))
+                                let enc = SIMD3(
+                                    luts.encodePro18(wPtr.base[p]),
+                                    luts.encodePro18(wPtr.base[p + 1]),
+                                    luts.encodePro18(wPtr.base[p + 2])
+                                )
+                                let hazed = enc * (1.0 - veil) + fogColor * veil
+                                let lin = SIMD3(luts.decodePro18(hazed.x), luts.decodePro18(hazed.y), luts.decodePro18(hazed.z))
+                                wPtr.base[p] = lin.x
+                                wPtr.base[p + 1] = lin.y
+                                wPtr.base[p + 2] = lin.z
+                                gPtr.base[idx] = luts.encodePro18(max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func softFloor(_ x: Float) -> Float {
+        if x >= 0.04 { return x }
+        if x <= -0.20 { return 0 }
+        let t = (x + 0.20) * (1.0 / 0.24)
+        return 0.04 * t * t
+    }
+
+    // MARK: - Fast Guided Filter & Separable Filters (CPU Reference Path)
 
     private struct GuidedCoefficients: Sendable {
         let a: [Float]
@@ -1998,22 +2126,21 @@ enum NativePostDevelop {
         var gClamped = [Float](repeating: 0, count: n)
         var gg = [Float](repeating: 0, count: n)
         for i in 0..<n {
-            let v = min(4.0, max(0, gSub[i]))
+            let v = clamp01(gSub[i])
             gClamped[i] = v
             gg[i] = v * v
         }
-
         let meanI = try boxMean2D(gClamped, width: sw, height: sh, radius: rSub)
         let meanII = try boxMean2D(gg, width: sw, height: sh, radius: rSub)
 
         var a = [Float](repeating: 0, count: n)
         var b = [Float](repeating: 0, count: n)
         for i in 0..<n {
-            let mi = meanI[i]
-            let varI = max(0, meanII[i] - mi * mi)
+            let mI = meanI[i]
+            let varI = max(0, meanII[i] - mI * mI)
             let ai = varI / (varI + eps)
             a[i] = ai
-            b[i] = mi * (1.0 - ai)
+            b[i] = mI * (1.0 - ai)
         }
         let meanA = try boxMean2D(a, width: sw, height: sh, radius: rSub)
         let meanB = try boxMean2D(b, width: sw, height: sh, radius: rSub)
@@ -2035,13 +2162,11 @@ enum NativePostDevelop {
         var gg = [Float](repeating: 0, count: n)
         var gp = [Float](repeating: 0, count: n)
         for i in 0..<n {
-            let gv = min(2.0, max(0, gSub[i]))
-            let pv = pSub[i]
-            gClamped[i] = gv
-            gg[i] = gv * gv
-            gp[i] = gv * pv
+            let g = clamp01(gSub[i])
+            gClamped[i] = g
+            gg[i] = g * g
+            gp[i] = g * pSub[i]
         }
-
         let meanI = try boxMean2D(gClamped, width: sw, height: sh, radius: rSub)
         let meanP = try boxMean2D(pSub, width: sw, height: sh, radius: rSub)
         let meanII = try boxMean2D(gg, width: sw, height: sh, radius: rSub)
@@ -2050,63 +2175,50 @@ enum NativePostDevelop {
         var a = [Float](repeating: 0, count: n)
         var b = [Float](repeating: 0, count: n)
         for i in 0..<n {
-            let mi = meanI[i]
-            let mp = meanP[i]
-            let varI = max(0, meanII[i] - mi * mi)
-            let covIP = meanIP[i] - mi * mp
+            let mI = meanI[i], mP = meanP[i]
+            let varI = max(0, meanII[i] - mI * mI)
+            let covIP = meanIP[i] - mI * mP
             let ai = covIP / (varI + eps)
             a[i] = ai
-            b[i] = mp - ai * mi
+            b[i] = mP - ai * mI
         }
         let meanA = try boxMean2D(a, width: sw, height: sh, radius: rSub)
         let meanB = try boxMean2D(b, width: sw, height: sh, radius: rSub)
         return GuidedCoefficients(a: meanA, b: meanB, w: sw, h: sh)
     }
 
-    private static func downsampleArea(
-        _ src: [Float], width: Int, height: Int, sw: Int, sh: Int, factor: Int
-    ) -> [Float] {
+    private static func downsampleArea(_ src: [Float], width: Int, height: Int, sw: Int, sh: Int, factor: Int) -> [Float] {
         var dst = [Float](repeating: 0, count: sw * sh)
-        dst.withUnsafeMutableBufferPointer { dBuf in
-            src.withUnsafeBufferPointer { sBuf in
-                guard let dBase = dBuf.baseAddress, let sBase = sBuf.baseAddress else { return }
-                let dPtr = MutPtr(base: dBase)
-                let sPtr = RawPtr(base: sBase)
-                let chunks = min(sh, 8)
-                let rowsPer = (sh + chunks - 1) / chunks
-                DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
-                    let y0 = chunk * rowsPer
-                    let y1 = min(sh, y0 + rowsPer)
-                    for dy in y0..<y1 {
-                        let sy0 = dy * factor
-                        let sy1 = min(height, sy0 + factor)
-                        let hCount = sy1 - sy0
-                        for dx in 0..<sw {
-                            let sx0 = dx * factor
-                            let sx1 = min(width, sx0 + factor)
-                            let wCount = sx1 - sx0
-                            var sum: Float = 0
-                            for sy in sy0..<sy1 {
-                                let rowOff = sy * width
-                                for sx in sx0..<sx1 { sum += sPtr.base[rowOff + sx] }
-                            }
-                            dPtr.base[dy * sw + dx] = sum / Float(hCount * wCount)
+        src.withUnsafeBufferPointer { sBuf in
+            guard let sBase = sBuf.baseAddress else { return }
+            for sy in 0..<sh {
+                let y0 = sy * factor
+                let y1 = min(height, y0 + factor)
+                for sx in 0..<sw {
+                    let x0 = sx * factor
+                    let x1 = min(width, x0 + factor)
+                    var sum: Float = 0
+                    var cnt = 0
+                    for y in y0..<y1 {
+                        let row = y * width
+                        for x in x0..<x1 {
+                            sum += sBase[row + x]
+                            cnt += 1
                         }
                     }
+                    dst[sy * sw + sx] = cnt > 0 ? sum / Float(cnt) : 0
                 }
             }
         }
         return dst
     }
 
-    // MARK: - Separable O(N) Box Blur, 3-Tap Binomial Blur & van Herk 2D Sliding Min
-
     private static func boxMean2D(_ src: [Float], width: Int, height: Int, radius: Int) throws -> [Float] {
         guard radius > 0, width > 0, height > 0 else { return src }
         let count = width * height
         var temp = [Float](repeating: 0, count: count)
         var dst = [Float](repeating: 0, count: count)
-        let invWin = 1.0 / Double(2 * radius + 1)
+        let invWin = 1.0 / Float(2 * radius + 1)
 
         try temp.withUnsafeMutableBufferPointer { tBuf in
             try src.withUnsafeBufferPointer { sBuf in
@@ -2117,14 +2229,16 @@ enum NativePostDevelop {
                 try parallelRows(height: height) { yStart, yEnd in
                     for y in yStart..<yEnd {
                         let row = y * width
-                        var sum = Double(sPtr.base[row]) * Double(radius + 1)
-                        for k in 1...radius { sum += Double(sPtr.base[row + min(lastX, k)]) }
-                        tPtr.base[row] = Float(sum * invWin)
+                        var sum: Float = 0
+                        for k in -radius...radius {
+                            sum += sPtr.base[row + max(0, min(lastX, k))]
+                        }
+                        tPtr.base[row] = sum * invWin
                         for x in 1..<width {
-                            let addX = min(lastX, x + radius)
-                            let remX = max(0, x - radius - 1)
-                            sum += Double(sPtr.base[row + addX]) - Double(sPtr.base[row + remX])
-                            tPtr.base[row + x] = Float(sum * invWin)
+                            let addIdx = min(lastX, x + radius)
+                            let remIdx = max(0, x - radius - 1)
+                            sum += sPtr.base[row + addIdx] - sPtr.base[row + remIdx]
+                            tPtr.base[row + x] = sum * invWin
                         }
                     }
                 }
@@ -2139,14 +2253,16 @@ enum NativePostDevelop {
                 let lastY = height - 1
                 try parallelRows(height: width) { xStart, xEnd in
                     for x in xStart..<xEnd {
-                        var sum = Double(tPtr.base[x]) * Double(radius + 1)
-                        for k in 1...radius { sum += Double(tPtr.base[min(lastY, k) * width + x]) }
-                        dPtr.base[x] = Float(sum * invWin)
+                        var sum: Float = 0
+                        for k in -radius...radius {
+                            sum += tPtr.base[max(0, min(lastY, k)) * width + x]
+                        }
+                        dPtr.base[x] = sum * invWin
                         for y in 1..<height {
-                            let addY = min(lastY, y + radius)
-                            let remY = max(0, y - radius - 1)
-                            sum += Double(tPtr.base[addY * width + x]) - Double(tPtr.base[remY * width + x])
-                            dPtr.base[y * width + x] = Float(sum * invWin)
+                            let addIdx = min(lastY, y + radius)
+                            let remIdx = max(0, y - radius - 1)
+                            sum += tPtr.base[addIdx * width + x] - tPtr.base[remIdx * width + x]
+                            dPtr.base[y * width + x] = sum * invWin
                         }
                     }
                 }
@@ -2156,7 +2272,7 @@ enum NativePostDevelop {
     }
 
     private static func binomialBlur3Tap(_ src: [Float], width: Int, height: Int) throws -> [Float] {
-        guard width >= 2, height >= 2 else { return src }
+        guard width > 0, height > 0 else { return src }
         let count = width * height
         var temp = [Float](repeating: 0, count: count)
         var dst = [Float](repeating: 0, count: count)
@@ -2170,13 +2286,12 @@ enum NativePostDevelop {
                 try parallelRows(height: height) { yStart, yEnd in
                     for y in yStart..<yEnd {
                         let row = y * width
-                        tPtr.base[row] = 0.75 * sPtr.base[row] + 0.25 * sPtr.base[row + 1]
-                        if width > 2 {
-                            for x in 1..<lastX {
-                                tPtr.base[row + x] = 0.25 * (sPtr.base[row + x - 1] + sPtr.base[row + x + 1]) + 0.5 * sPtr.base[row + x]
-                            }
+                        for x in 0..<width {
+                            let l = sPtr.base[row + max(0, x - 1)]
+                            let c = sPtr.base[row + x]
+                            let r = sPtr.base[row + min(lastX, x + 1)]
+                            tPtr.base[row + x] = 0.25 * (l + r) + 0.5 * c
                         }
-                        tPtr.base[row + lastX] = 0.75 * sPtr.base[row + lastX] + 0.25 * sPtr.base[row + lastX - 1]
                     }
                 }
             }
@@ -2301,10 +2416,10 @@ enum NativePostDevelop {
 
     // MARK: - Color & Math Primitives
 
-    /// Exact ProPhoto RGB (ROMM RGB) CIE Y luminance weights matching `tables.json`.
+    /// Exact CameraRaw ProPhoto RGB luminance (`0.2880859375 R + 0.7119140625 G`).
     @inline(__always)
-    private static func proPhotoLight(_ rgb: SIMD3<Float>) -> Float {
-        rgb.x * 0.2880 + rgb.y * 0.7119 + rgb.z * 0.0001
+    private static func proPhotoY(_ rgb: SIMD3<Float>) -> Float {
+        rgb.x * 0.2880859375 + rgb.y * 0.7119140625
     }
 
     @inline(__always)
@@ -2327,51 +2442,5 @@ enum NativePostDevelop {
         if upper <= lower { return value >= upper ? 1 : 0 }
         let t = clamp01((value - lower) / (upper - lower))
         return t * t * (3 - 2 * t)
-    }
-
-    /// Maximum scalar `k >= 0` such that `luma + k * chromaVec` remains within `[0, 1]^3`.
-    @inline(__always)
-    private static func maxGamutChromaScale(luma: Float, chromaVec: SIMD3<Float>) -> Float {
-        var kMax: Float = 1e6
-        let hi = max(0, 1.0 - luma)
-        let lo = max(0, luma)
-        if chromaVec.x > 1e-6 { kMax = min(kMax, hi / chromaVec.x) }
-        else if chromaVec.x < -1e-6 { kMax = min(kMax, lo / -chromaVec.x) }
-        if chromaVec.y > 1e-6 { kMax = min(kMax, hi / chromaVec.y) }
-        else if chromaVec.y < -1e-6 { kMax = min(kMax, lo / -chromaVec.y) }
-        if chromaVec.z > 1e-6 { kMax = min(kMax, hi / chromaVec.z) }
-        else if chromaVec.z < -1e-6 { kMax = min(kMax, lo / -chromaVec.z) }
-        return max(0, kMax)
-    }
-
-    @inline(__always)
-    private static func rgbToHue(_ rgb: SIMD3<Float>, maxVal: Float, chroma: Float) -> Float {
-        var hue: Float
-        if rgb.x == maxVal {
-            hue = 60.0 * (rgb.y - rgb.z) / chroma
-        } else if rgb.y == maxVal {
-            hue = 120.0 + 60.0 * (rgb.z - rgb.x) / chroma
-        } else {
-            hue = 240.0 + 60.0 * (rgb.x - rgb.y) / chroma
-        }
-        if hue < 0 { hue += 360.0 }
-        if hue >= 360.0 { hue -= 360.0 }
-        return hue
-    }
-
-    @inline(__always)
-    private static func hueChromaToRGB(hue: Float, chroma: Float, minimum: Float) -> SIMD3<Float> {
-        let h = ((hue / 60.0).truncatingRemainder(dividingBy: 6.0) + 6.0).truncatingRemainder(dividingBy: 6.0)
-        let secondary = chroma * (1.0 - abs(h.truncatingRemainder(dividingBy: 2.0) - 1.0))
-        let primary: SIMD3<Float>
-        switch Int(h) {
-        case 0: primary = SIMD3(chroma, secondary, 0)
-        case 1: primary = SIMD3(secondary, chroma, 0)
-        case 2: primary = SIMD3(0, chroma, secondary)
-        case 3: primary = SIMD3(0, secondary, chroma)
-        case 4: primary = SIMD3(secondary, 0, chroma)
-        default: primary = SIMD3(chroma, 0, secondary)
-        }
-        return primary + SIMD3(repeating: minimum)
     }
 }

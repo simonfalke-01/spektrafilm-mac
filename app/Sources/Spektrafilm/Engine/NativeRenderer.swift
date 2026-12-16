@@ -44,6 +44,7 @@ actor NativeRenderer {
     private var postPreview: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var postFullCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var postActualCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
+    private var cropPostCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var nextCacheID = 1
 
     private func selected(_ look: Look) throws -> FilmPipeline {
@@ -77,7 +78,7 @@ actor NativeRenderer {
         // Keep full 40MP float buffer lazy until Export so RAW open / WB / lens changes never stall for 1s+.
         let settledImg = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 2560))
         let proxy = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1280))
-        let uncroppedSmall = RGBImage(rendering: RGBImage.scaledDown(decoded, maxPixels: 1440))
+        let uncroppedSmall = RGBImage(rendering: RGBImage.scaledDown(decoded, maxPixels: 2560))
         let thumb = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 256))
         // Reserve a Metal heap sized to the Retina settled canvas so intermediate textures reuse
         // resident Apple Silicon memory without per-frame kernel page-fault zeroing.
@@ -108,6 +109,7 @@ actor NativeRenderer {
         postPreview = nil
         postFullCache = nil
         postActualCache = nil
+        cropPostCache = nil
         small = thumb
         settings = source
         openedURL = url
@@ -171,6 +173,7 @@ actor NativeRenderer {
         postPreview = nil
         postFullCache = nil
         postActualCache = nil
+        cropPostCache = nil
         settings = source
         return OpenedSource(original: original, uncropped: uncropped, fullSize: fullExtent,
                             uncroppedSize: cachedUncroppedSize,
@@ -320,8 +323,27 @@ actor NativeRenderer {
         return try pipe.picture(converted, bits: 16)
     }
 
-    /// Renders the full uncropped proxy through the active film, print, and post-develop pipeline
-    /// so interactive Crop & Straighten shows the actual look instead of raw un-developed pixels.
+    func hasActualPixelsCache(for look: Look, source: SourceSettings, exact: Bool) -> Bool {
+        if look.post.isActive {
+            var baseLook = look
+            baseLook.post = PostDevelopSettings()
+            let key = PostPreviewKey(look: baseLook, source: source, exact: exact)
+            return postActualCache?.key == key
+        }
+        return full != nil && fullTex != nil
+    }
+
+    /// Pre-materializes the full sensor resolution buffer in VRAM off the initial open path so
+    /// full-resolution preview upgrades run immediately without CPU decode latency.
+    func prewarmFull(source: SourceSettings) throws {
+        try Task.checkCancellation()
+        guard full == nil else { return }
+        let pipe = try selected(Look())
+        _ = try ensureFull(pipe: pipe, source: source)
+    }
+
+    /// Renders the full uncropped image through the complete film, grain, halation, and post-develop
+    /// pipeline so Crop & Straighten always displays the exact rendered look (never raw/un-grained pixels).
     func renderUncroppedPreview(_ look: Look, source: SourceSettings, exact: Bool) throws -> CGImage {
         try Task.checkCancellation()
         let pipe = try selected(look)
@@ -329,11 +351,32 @@ actor NativeRenderer {
         var uncroppedSource = source
         uncroppedSource.transform = SourceSettings.Transform()
         uncroppedSource.quarterTurns = 0
-        var p = try look.parameters(for: pipe, exact: exact, preview: true,
+        var p = try look.parameters(for: pipe, exact: exact, preview: false,
                                     output: look.post.isActive ? .proPhoto : .displayP3,
                                     linear: false, source: uncroppedSource)
         p.camera.filmFormatMm = look.camera.formatMM
-        let scanned = try pipe.process(uncroppedProxy, parameters: p, fast: true, digested: true)
+        let scanned: RGBImage
+        var postCacheID = 0
+        if look.post.isActive {
+            var baseLook = look
+            baseLook.post = PostDevelopSettings()
+            let key = PostPreviewKey(look: baseLook, source: uncroppedSource, exact: exact)
+            if let cropPostCache, cropPostCache.key == key {
+                scanned = cropPostCache.image
+                postCacheID = cropPostCache.cacheID
+            } else {
+                scanned = try pipe.process(uncroppedProxy, parameters: p, fast: false, digested: true)
+                postCacheID = nextCacheID; nextCacheID += 1
+                cropPostCache = (key, scanned, postCacheID)
+            }
+            if let metal = NativePostDevelopMetal.shared,
+               let cg = metal.renderDisplayP3CGImage(scanned, settings: look.post, bits: 8, cacheKey: postCacheID) {
+                try Task.checkCancellation()
+                return cg
+            }
+        } else {
+            scanned = try pipe.process(uncroppedProxy, parameters: p, fast: false, digested: true)
+        }
         let out = try finishPost(scanned, settings: look.post, output: .displayP3, linear: false,
                                  pipeline: pipe, draft: true)
         try Task.checkCancellation()

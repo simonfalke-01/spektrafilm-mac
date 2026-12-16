@@ -139,6 +139,7 @@ final class RenderPipeline {
                     try await Task.sleep(for: .milliseconds(130))
                 }
                 let frame: CGImage
+                var settledIsActual = false
                 if wantsLightroom && LightroomPostRenderer.isReady {
                     // Wait for Lightroom outside the actor so subsequent drags never stall instant preview.
                     let job = try await renderer.submitLightroomFull(look, source: source, exact: quality)
@@ -147,7 +148,10 @@ final class RenderPipeline {
                     frame = try await renderer.finishLightroomPicture(lrImage, look: look)
                     session?.lightroomNotice = nil
                 } else {
-                    frame = try await renderer.render(look, source: source, pass: .full, exact: quality)
+                    // If the full sensor resolution film scan is already cached, render directly at true 1:1 full res on Metal GPU.
+                    let directActual = await renderer.hasActualPixelsCache(for: look, source: source, exact: quality)
+                    frame = try await renderer.render(look, source: source, pass: directActual ? .actualPixels : .full, exact: quality)
+                    settledIsActual = directActual
                     session?.lightroomNotice = (wantsLightroom && !LightroomPostRenderer.isReady)
                         ? "Lightroom Classic render catalog is not connected. Showing Native preview. Open the Spektrafilm Render catalog in Lightroom Classic, or set Renderer to Automatic in Settings."
                         : nil
@@ -155,6 +159,7 @@ final class RenderPipeline {
                 guard !Task.isCancelled, let self, let session, currentGeneration == id else { return }
                 cancelDraft()
                 currentFrame = frame
+                currentFrameIsActualPixels = settledIsActual
                 session.show(frame, refined: true)
                 session.renderStatus = .idle
                 session.engineError = nil
@@ -168,6 +173,10 @@ final class RenderPipeline {
                     scheduleThumbnails(look)
                 }
                 upgradeToActualPixelsIfNeeded()
+                // Pre-warm rendered uncropped preview when photo is cropped/rotated so entering Crop never shows raw pixels.
+                if !source.transform.isIdentity || source.quarterTurns != 0 {
+                    prepareCropPreview()
+                }
             } catch is CancellationError {
                 return
             } catch {
@@ -210,13 +219,10 @@ final class RenderPipeline {
         upgradeToActualPixelsIfNeeded()
     }
 
-    /// Lazily upgrades the displayed canvas to true 1:1 full sensor resolution whenever zoomed in
-    /// or inspecting full-resolution Grain/Halation loupes, keeping Fit-to-Window instant.
+    /// Always upgrades every settled preview frame to true 1:1 full sensor resolution on Metal GPU
+    /// so the displayed canvas is razor-sharp at Fit-to-Window as well as zoomed-in views.
     private func upgradeToActualPixelsIfNeeded() {
         guard ready, let session = owner, currentFrame != nil, !currentFrameIsActualPixels else { return }
-        let needsFull = (!session.isFitting && session.zoomPercent >= 50)
-            || session.wantsLoupe || session.wantsHalationLoupe
-        guard needsFull else { return }
         guard actualPixelsTask == nil else { return }
         let id = currentGeneration
         var look = session.adjustments.look

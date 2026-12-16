@@ -308,8 +308,9 @@ import SpektraEngine
     let small = RGBImage(width: 48, height: 32, pixels: Array(pixels.prefix(48 * 32 * 3)))
     let cpuOut = try NativePostDevelop.render(small, settings: portra)
     let params = NativePostDevelop.Params(portra)
-    let frameLUTs = NativePostDevelop.FrameLUTs(params: params)
-    let gpuOut = try #require(NativePostDevelopMetal.shared?.renderROMM(small, params: params, frameLUTs: frameLUTs))
+    let stats = NativePostDevelop.analyzeScene(small, params: params)
+    let frameLUTs = NativePostDevelop.FrameLUTs(params: params, stats: stats)
+    let gpuOut = try #require(NativePostDevelopMetal.shared?.renderROMM(small, params: params, stats: stats, frameLUTs: frameLUTs))
 
     var maxDiff: Float = 0
     var sumDiff: Double = 0
@@ -325,4 +326,76 @@ import SpektraEngine
     #expect(gpuFinite)
     #expect(maxDiff < 0.004)
     #expect(meanDiff < 0.0008)
+}
+
+@Test func proPhoto18SmoothTRCRoundTripAndParametricCurve() throws {
+    // Verify exact ProPhoto 1.8 smooth TRC round-trip across linear toe and power segment.
+    for x in [0.0, 1e-6, 0.0001, 0.0004, 0.00082118790552, 0.002, 0.05, 0.18, 0.5, 0.9, 1.0] {
+        let enc = PostDevelopSettings.proPhoto18Encode(x)
+        let dec = PostDevelopSettings.proPhoto18Decode(enc)
+        #expect(abs(dec - x) < 1e-11)
+    }
+
+    // Verify ParametricCurve identity, monotonicity, and directional effect on all 4 bands.
+    let id = PostDevelopSettings.ParametricCurve(shadows: 0, darks: 0, lights: 0, highlights: 0)
+    #expect(id.isIdentity)
+    #expect(abs(id.evaluateLinear(0.18) - 0.18) < 1e-12)
+
+    let sCurve = PostDevelopSettings.ParametricCurve(shadows: -35, darks: -20, lights: 25, highlights: 40,
+                                                     shadowSplit: 25, midtoneSplit: 50, highlightSplit: 75)
+    #expect(!sCurve.isIdentity)
+    var prev = -1.0
+    for i in 0...100 {
+        let x = Double(i) / 100.0
+        let y = sCurve.evaluateEncoded(x)
+        #expect(y >= prev - 1e-9)
+        prev = y
+    }
+    #expect(sCurve.evaluateEncoded(0.15) < 0.15)
+    #expect(sCurve.evaluateEncoded(0.85) > 0.85)
+
+    // Verify NaturalCubicSpline exact knot interpolation.
+    let knots = [0, 20, 77, 67, 170, 174, 255, 255]
+    let spline = PostDevelopSettings.NaturalCubicSpline(points: knots)
+    for i in stride(from: 0, to: knots.count, by: 2) {
+        let x = Double(knots[i]) / 255.0
+        let y = Double(knots[i + 1]) / 255.0
+        #expect(abs(spline.evaluate(x) - y) < 1e-9)
+    }
+}
+
+@Test func dualOutputMetalClippingOverlay16BitAnd8Bit() throws {
+    let metal = try #require(NativePostDevelopMetal.shared)
+    let w = 16, h = 4
+    // Build a 16-bit RGBA16 Display P3 CGImage with: col 0 = black (shadow clip), col 1 = midgray, col 2 = white (highlight clip)
+    var rgba16 = [UInt16](repeating: 32768, count: w * h * 4)
+    for y in 0..<h {
+        let b = (y * w + 0) * 4
+        rgba16[b] = 0; rgba16[b + 1] = 0; rgba16[b + 2] = 0; rgba16[b + 3] = 65535
+        let hi = (y * w + 2) * 4
+        rgba16[hi] = 65535; rgba16[hi + 1] = 65535; rgba16[hi + 2] = 65535; rgba16[hi + 3] = 65535
+    }
+    let data = rgba16.withUnsafeBytes { Data($0) }
+    let provider = try #require(CGDataProvider(data: data as CFData))
+    let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+    let cg16 = try #require(CGImage(width: w, height: h, bitsPerComponent: 16, bitsPerPixel: 64,
+                                    bytesPerRow: w * 8, space: ColorSpaceOption.displayP3.space,
+                                    bitmapInfo: bitmapInfo, provider: provider, decode: nil,
+                                    shouldInterpolate: true, intent: .defaultIntent))
+
+    let both = try #require(metal.renderClippingOverlays(cg16))
+    #expect(both.shadows.width == w && both.shadows.height == h)
+    #expect(both.highlights.width == w && both.highlights.height == h)
+
+    func alphaAt(_ img: CGImage, x: Int, y: Int) -> UInt8 {
+        guard let d = img.dataProvider?.data, let ptr = CFDataGetBytePtr(d) else { return 0 }
+        return ptr[(y * w + x) * 4 + 3]
+    }
+    // Shadow mask flags col 0 only; highlight mask flags col 2 only.
+    #expect(alphaAt(both.shadows, x: 0, y: 0) > 200)
+    #expect(alphaAt(both.shadows, x: 1, y: 0) == 0)
+    #expect(alphaAt(both.shadows, x: 2, y: 0) == 0)
+    #expect(alphaAt(both.highlights, x: 0, y: 0) == 0)
+    #expect(alphaAt(both.highlights, x: 1, y: 0) == 0)
+    #expect(alphaAt(both.highlights, x: 2, y: 0) > 200)
 }

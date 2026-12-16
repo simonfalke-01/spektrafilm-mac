@@ -57,6 +57,7 @@ struct PhotoWindowRoot: View {
         .task {
             if file == nil, let launch = PhotoDocument.takeLaunchPhoto() { file = launch }
         }
+        .background(WindowMaximizer())
         .focusedSceneValue(\.openPhotos, OpenPhotosAction(perform: open))
     }
 
@@ -510,5 +511,30 @@ extension URL {
     var isRawImage: Bool {
         ["3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "iiq", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf",
          "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f"].contains(pathExtension.lowercased())
+    }
+}
+
+/// Maximizes each newly spawned photo window once to fill the screen's visible frame
+/// (maximized desktop window, NOT native macOS fullscreen Space), preserving manual user resizes afterward.
+private struct WindowMaximizer: NSViewRepresentable {
+    func makeNSView(context: Context) -> MaximizerView { MaximizerView() }
+    func updateNSView(_ nsView: MaximizerView, context: Context) {}
+
+    final class MaximizerView: NSView {
+        @MainActor private static var maximizedWindows = Set<ObjectIdentifier>()
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            let id = ObjectIdentifier(window)
+            guard !Self.maximizedWindows.contains(id) else { return }
+            Self.maximizedWindows.insert(id)
+            DispatchQueue.main.async { [weak window] in
+                guard let window,
+                      !window.styleMask.contains(.fullScreen),
+                      let frame = (window.screen ?? NSScreen.main)?.visibleFrame else { return }
+                window.setFrame(frame, display: true, animate: false)
+            }
+        }
     }
 }

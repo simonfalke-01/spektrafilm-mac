@@ -6,7 +6,7 @@ struct PostDevelopPanel: View {
     @Bindable var session: PhotoSession
     @State private var presets: [LightroomPreset] = []
     @State private var presetError: String?
-    @State private var curveChannel = ChannelChoice.all
+    @State private var curveMode = ToneCurveMode.pointRGB
     @State private var mixerMode = MixerMode.all
     @State private var gradeRange = GradeRange.all
 
@@ -63,40 +63,64 @@ struct PostDevelopPanel: View {
                 CardResetButton { resetAllCurves() }
             }
         } content: {
-            ChannelSelector(title: "Channel", selection: $curveChannel, modified: modifiedCurveChannels)
-            let key = "ToneCurvePV2012" + (curveChannel == .all ? "" : curveChannel.label)
-            PostCurveEditor(points: Binding {
-                session.postDevelop.curve(key)
-            } set: {
-                session.postDevelop.setCurve($0, for: key)
-            }, histogram: curveHistogram,
-            siblingCurves: siblingCurves(excluding: curveChannel),
-            tint: curveChannel == .all ? Color.scopeText : curveChannel.color,
-            channelName: curveChannel == .all ? "Tone" : curveChannel.label,
-            resetAll: resetAllCurves)
-            .id(curveChannel)
-            if curveChannel == .all {
+            ToneCurveModeSelector(selection: $curveMode, modified: modifiedCurveModes)
+            if curveMode == .parametric {
+                ParametricCurveEditor(
+                    shadows: numberBinding("ParametricShadows"),
+                    darks: numberBinding("ParametricDarks"),
+                    lights: numberBinding("ParametricLights"),
+                    highlights: numberBinding("ParametricHighlights"),
+                    shadowSplit: numberBinding("ParametricShadowSplit", fallback: 25),
+                    midtoneSplit: numberBinding("ParametricMidtoneSplit", fallback: 50),
+                    highlightSplit: numberBinding("ParametricHighlightSplit", fallback: 75),
+                    histogram: curveHistogram,
+                    resetParametric: {
+                        session.postDevelop.resetParametricCurve()
+                        session.commitNow(named: "Reset Parametric Curve")
+                    },
+                    resetAll: resetAllCurves
+                )
                 Rectangle().fill(Color.panelBorder).frame(height: 0.5).padding(.vertical, 2)
-                control("Refine Sat.", "CurveRefineSaturation", range: 0...100, fallback: 100, format: .with(0))
-                HStack(spacing: Space.xs) {
-                    Text("Point Curve").font(TypeStyle.label).frame(width: Compact.label, alignment: .leading)
-                    let activePreset = PointCurvePreset.matching(session.postDevelop.curve("ToneCurvePV2012"))
-                    NativeActionPopUp(
-                        title: activePreset.rawValue,
-                        entries: PointCurvePreset.selectable.map { preset in
-                            .item(preset.rawValue, checked: activePreset == preset) {
-                                if let points = preset.points {
-                                    session.postDevelop.setCurve(points, for: "ToneCurvePV2012")
-                                    session.postDevelop.values["ToneCurveName2012"] = .text(preset.rawValue)
-                                    session.commitNow(named: "Set Point Curve")
+                control("Highlights", "ParametricHighlights")
+                control("Lights", "ParametricLights")
+                control("Darks", "ParametricDarks")
+                control("Shadows", "ParametricShadows")
+            } else {
+                let channel = curveMode.channel ?? .all
+                let key = "ToneCurvePV2012" + (channel == .all ? "" : channel.label)
+                PostCurveEditor(points: Binding {
+                    session.postDevelop.curve(key)
+                } set: {
+                    session.postDevelop.setCurve($0, for: key)
+                }, histogram: curveHistogram,
+                siblingCurves: siblingCurves(excluding: channel),
+                tint: channel == .all ? Color.scopeText : channel.color,
+                channelName: channel == .all ? "Tone" : channel.label,
+                resetAll: resetAllCurves)
+                .id(curveMode)
+                if channel == .all {
+                    Rectangle().fill(Color.panelBorder).frame(height: 0.5).padding(.vertical, 2)
+                    control("Refine Sat.", "CurveRefineSaturation", range: 0...100, fallback: 100, format: .with(0))
+                    HStack(spacing: Space.xs) {
+                        Text("Point Curve").font(TypeStyle.label).frame(width: Compact.label, alignment: .leading)
+                        let activePreset = PointCurvePreset.matching(session.postDevelop.curve("ToneCurvePV2012"))
+                        NativeActionPopUp(
+                            title: activePreset.rawValue,
+                            entries: PointCurvePreset.selectable.map { preset in
+                                .item(preset.rawValue, checked: activePreset == preset) {
+                                    if let points = preset.points {
+                                        session.postDevelop.setCurve(points, for: "ToneCurvePV2012")
+                                        session.postDevelop.values["ToneCurveName2012"] = .text(preset.rawValue)
+                                        session.commitNow(named: "Set Point Curve")
+                                    }
                                 }
-                            }
-                        },
-                        pullsDown: false
-                    )
-                    .frame(maxWidth: .infinity)
+                            },
+                            pullsDown: false
+                        )
+                        .frame(maxWidth: .infinity)
+                    }
+                    .frame(minHeight: Compact.rowHeight)
                 }
-                .frame(minHeight: Compact.rowHeight)
             }
         }
         AdjustmentCard(title: "Color Mixer", isExpanded: session.cardExpanded("develop.post.mixer", default: hasMixerEdits)) {
@@ -244,18 +268,31 @@ struct PostDevelopPanel: View {
     }
 
     private var hasCurveEdits: Bool {
-        !modifiedCurveChannels.isEmpty || session.postDevelop.number("CurveRefineSaturation", default: 100) != 100
+        !modifiedCurveModes.isEmpty || session.postDevelop.number("CurveRefineSaturation", default: 100) != 100
     }
 
-    private var modifiedCurveChannels: Set<ChannelChoice> {
-        var result = Set<ChannelChoice>()
-        for ch in ChannelChoice.allCases {
-            let key = "ToneCurvePV2012" + (ch == .all ? "" : ch.label)
-            if session.postDevelop.curve(key) != PostDevelopSettings.identityCurve {
-                result.insert(ch)
+    private var modifiedCurveModes: Set<ToneCurveMode> {
+        var result = Set<ToneCurveMode>()
+        if session.postDevelop.hasParametricCurveEdits {
+            result.insert(.parametric)
+        }
+        for mode in [ToneCurveMode.pointRGB, .red, .green, .blue] {
+            if let ch = mode.channel {
+                let key = "ToneCurvePV2012" + (ch == .all ? "" : ch.label)
+                if session.postDevelop.curve(key) != PostDevelopSettings.identityCurve {
+                    result.insert(mode)
+                }
             }
         }
         return result
+    }
+
+    private func numberBinding(_ key: String, fallback: Double = 0) -> Binding<Double> {
+        Binding {
+            session.postDevelop.number(key, default: fallback)
+        } set: {
+            session.postDevelop.setNumber($0, for: key)
+        }
     }
 
     private func siblingCurves(excluding active: ChannelChoice) -> [(color: Color, points: [Int])] {
@@ -318,6 +355,7 @@ struct PostDevelopPanel: View {
     }
 
     private func resetAllCurves() {
+        session.postDevelop.resetParametricCurve()
         for suffix in ["", "Red", "Green", "Blue"] {
             session.postDevelop.values.removeValue(forKey: "ToneCurvePV2012" + suffix)
         }
@@ -368,8 +406,8 @@ struct PostDevelopPanel: View {
 
     private var curveHistogram: [Double] {
         guard let histogram = session.histogram else { return [] }
-        switch curveChannel {
-        case .all: return histogram.luminance
+        switch curveMode {
+        case .parametric, .pointRGB: return histogram.luminance
         case .red: return histogram.red
         case .green: return histogram.green
         case .blue: return histogram.blue
@@ -1463,3 +1501,425 @@ private struct PostCurveEditor: View {
         addTrigger += 1
     }
 }
+
+// MARK: - Tone Curve Mode Switcher & Exact Lightroom Classic Parametric Curve Editor
+
+private enum ToneCurveMode: String, CaseIterable, Hashable {
+    case parametric = "Parametric"
+    case pointRGB = "Point RGB"
+    case red = "Red"
+    case green = "Green"
+    case blue = "Blue"
+
+    var channel: ChannelChoice? {
+        switch self {
+        case .parametric: nil
+        case .pointRGB: .all
+        case .red: .red
+        case .green: .green
+        case .blue: .blue
+        }
+    }
+}
+
+private struct ToneCurveModeSelector: View {
+    @Binding var selection: ToneCurveMode
+    var modified: Set<ToneCurveMode> = []
+
+    var body: some View {
+        HStack(alignment: .top, spacing: Space.xs) {
+            Text("Adjust")
+                .font(TypeStyle.captionStrong)
+                .foregroundStyle(Color.textMuted)
+                .padding(.top, 4)
+            Spacer()
+            HStack(alignment: .top, spacing: 3) {
+                modeButton(.parametric)
+                Rectangle()
+                    .fill(Color.panelBorder)
+                    .frame(width: 0.5, height: 12)
+                    .padding(.horizontal, 3)
+                    .padding(.top, 4)
+                modeButton(.pointRGB)
+                modeButton(.red)
+                modeButton(.green)
+                modeButton(.blue)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func modeButton(_ mode: ToneCurveMode) -> some View {
+        let isSelected = selection == mode
+        let isModified = modified.contains(mode)
+        Button {
+            selection = mode
+        } label: {
+            VStack(spacing: 2) {
+                ZStack {
+                    if mode == .parametric {
+                        Image(systemName: "point.topleft.down.to.point.bottomright.curvepath")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isSelected ? Color.textPrimary : Color.textSecondary)
+                            .frame(width: 20, height: 18)
+                            .background(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(isSelected ? Color.white.opacity(0.14) : .clear)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .strokeBorder(isSelected ? Color.white.opacity(0.28) : .clear, lineWidth: 0.75)
+                            )
+                    } else if mode == .pointRGB {
+                        Circle()
+                            .fill(AngularGradient(colors: [.red, .yellow, .green, .cyan, .blue, .purple, .red], center: .center))
+                            .frame(width: 11, height: 11)
+                            .overlay(Circle().strokeBorder(Color.black.opacity(0.35), lineWidth: 0.5))
+                            .padding(3)
+                            .overlay(Circle().strokeBorder(isSelected ? Color.textPrimary : .clear, lineWidth: 1.25))
+                            .frame(width: 18, height: 18)
+                    } else {
+                        let dotColor: Color = mode == .red ? ChannelChoice.red.color
+                            : (mode == .green ? ChannelChoice.green.color : ChannelChoice.blue.color)
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 10, height: 10)
+                            .padding(3.5)
+                            .overlay(Circle().strokeBorder(isSelected ? Color.textPrimary : .clear, lineWidth: 1.25))
+                            .frame(width: 18, height: 18)
+                    }
+                }
+                Circle()
+                    .fill(isModified ? Color.textSecondary : .clear)
+                    .frame(width: 3, height: 3)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(mode.rawValue + " Curve")
+        .accessibilityLabel(mode.rawValue + " Curve")
+    }
+}
+
+private struct ParametricCurveEditor: View {
+    @Binding var shadows: Double
+    @Binding var darks: Double
+    @Binding var lights: Double
+    @Binding var highlights: Double
+    @Binding var shadowSplit: Double
+    @Binding var midtoneSplit: Double
+    @Binding var highlightSplit: Double
+    let histogram: [Double]
+    let resetParametric: () -> Void
+    let resetAll: () -> Void
+
+    @Environment(\.commitEdit) private var commitEdit
+    @State private var hoverLocation: CGPoint?
+    @State private var draggingRegion: Int? = nil       // 0=Shadows, 1=Darks, 2=Lights, 3=Highlights
+    @State private var dragRegionAnchor: (y: CGFloat, value: Double)?
+    @State private var draggingSplit: Int? = nil        // 0=ShadowSplit, 1=MidtoneSplit, 2=HighlightSplit
+    @State private var resetTrigger = 0
+
+    private let inset: CGFloat = 10
+    private let splitBarHeight: CGFloat = 16
+
+    private var isIdentity: Bool {
+        abs(shadows) < 0.001 && abs(darks) < 0.001 && abs(lights) < 0.001 && abs(highlights) < 0.001
+            && abs(shadowSplit - 25) < 0.001 && abs(midtoneSplit - 50) < 0.001 && abs(highlightSplit - 75) < 0.001
+    }
+
+    private func regionFor(_ xNorm: Double) -> Int {
+        let s0 = shadowSplit / 100.0
+        let s1 = midtoneSplit / 100.0
+        let s2 = highlightSplit / 100.0
+        if xNorm < s0 { return 0 }
+        if xNorm < s1 { return 1 }
+        if xNorm < s2 { return 2 }
+        return 3
+    }
+
+    private func regionBounds(_ region: Int) -> (Double, Double) {
+        let s0 = shadowSplit / 100.0
+        let s1 = midtoneSplit / 100.0
+        let s2 = highlightSplit / 100.0
+        switch region {
+        case 0: return (0, s0)
+        case 1: return (s0, s1)
+        case 2: return (s1, s2)
+        default: return (s2, 1)
+        }
+    }
+
+    private func regionName(_ region: Int) -> String {
+        switch region {
+        case 0: "Shadows"
+        case 1: "Darks"
+        case 2: "Lights"
+        default: "Highlights"
+        }
+    }
+
+    private func regionValue(_ region: Int) -> Double {
+        switch region {
+        case 0: shadows
+        case 1: darks
+        case 2: lights
+        default: highlights
+        }
+    }
+
+    private func setRegionValue(_ region: Int, _ val: Double) {
+        let clamped = min(100, max(-100, val.rounded()))
+        switch region {
+        case 0: shadows = clamped
+        case 1: darks = clamped
+        case 2: lights = clamped
+        default: highlights = clamped
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: Space.xs) {
+            ResponsiveWidthContainer { availW in
+                let side = min(320, max(180, floor(availW)))
+                VStack(spacing: 0) {
+                    GeometryReader { geometry in
+                        let plot = CGRect(x: inset, y: inset,
+                                          width: max(1, geometry.size.width - inset * 2),
+                                          height: max(1, geometry.size.height - inset * 2))
+                        let activeRegion: Int? = {
+                            if let r = draggingRegion { return r }
+                            guard let hover = hoverLocation, plot.contains(hover) else { return nil }
+                            return regionFor(Double((hover.x - plot.minX) / plot.width))
+                        }()
+
+                        Canvas { context, _ in
+                            context.fill(Path(plot), with: .color(Color.black.opacity(0.24)))
+
+                            // Histogram backdrop
+                            if !histogram.isEmpty {
+                                let peak = max(histogram.max() ?? 1, 1e-6)
+                                var fill = Path()
+                                fill.move(to: CGPoint(x: plot.minX, y: plot.maxY))
+                                for (i, v) in histogram.enumerated() {
+                                    let x = plot.minX + plot.width * Double(i) / Double(max(1, histogram.count - 1))
+                                    let y = plot.maxY - plot.height * min(1, v / peak) * 0.85
+                                    fill.addLine(to: CGPoint(x: x, y: y))
+                                }
+                                fill.addLine(to: CGPoint(x: plot.maxX, y: plot.maxY))
+                                fill.closeSubpath()
+                                context.fill(fill, with: .color(Color.white.opacity(0.09)))
+                            }
+
+                            // 8x8 subtle grid
+                            var grid = Path()
+                            for step in 1..<8 {
+                                let frac = Double(step) / 8.0
+                                grid.move(to: CGPoint(x: plot.minX + plot.width * frac, y: plot.minY))
+                                grid.addLine(to: CGPoint(x: plot.minX + plot.width * frac, y: plot.maxY))
+                                grid.move(to: CGPoint(x: plot.minX, y: plot.minY + plot.height * frac))
+                                grid.addLine(to: CGPoint(x: plot.maxX, y: plot.minY + plot.height * frac))
+                            }
+                            context.stroke(grid, with: .color(Color.white.opacity(0.06)), lineWidth: 0.75)
+
+                            // Hovered / dragged tonal region shading
+                            if let region = activeRegion {
+                                let (lo, hi) = regionBounds(region)
+                                let bandRect = CGRect(
+                                    x: plot.minX + plot.width * lo,
+                                    y: plot.minY,
+                                    width: plot.width * max(0, hi - lo),
+                                    height: plot.height
+                                )
+                                context.fill(Path(bandRect), with: .color(Color.white.opacity(draggingRegion != nil ? 0.08 : 0.045)))
+                            }
+
+                            // Vertical dashed region split lines
+                            for split in [shadowSplit, midtoneSplit, highlightSplit] {
+                                let sx = plot.minX + plot.width * (split / 100.0)
+                                var line = Path()
+                                line.move(to: CGPoint(x: sx, y: plot.minY))
+                                line.addLine(to: CGPoint(x: sx, y: plot.maxY))
+                                context.stroke(line, with: .color(Color.white.opacity(0.18)),
+                                               style: StrokeStyle(lineWidth: 0.75, dash: [2, 3]))
+                            }
+
+                            // Plot border + identity diagonal
+                            context.stroke(Path(plot), with: .color(Color.white.opacity(0.18)), lineWidth: 1)
+                            var ref = Path()
+                            ref.move(to: CGPoint(x: plot.minX, y: plot.maxY))
+                            ref.addLine(to: CGPoint(x: plot.maxX, y: plot.minY))
+                            context.stroke(ref, with: .color(Color.white.opacity(0.22)), lineWidth: 1)
+
+                            // Exact CameraRaw 0x94e660 / 0x94edcc Parametric Curve
+                            let samples = PostDevelopSettings.sampleParametricCurve(
+                                shadows: shadows, darks: darks, lights: lights, highlights: highlights,
+                                shadowSplit: shadowSplit, midtoneSplit: midtoneSplit, highlightSplit: highlightSplit
+                            )
+                            var curve = Path()
+                            for (i, v) in samples.enumerated() {
+                                let pt = CGPoint(x: plot.minX + plot.width * Double(i) / 255.0,
+                                                 y: plot.maxY - plot.height * Double(v))
+                                if i == 0 { curve.move(to: pt) } else { curve.addLine(to: pt) }
+                            }
+                            context.stroke(curve, with: .color(Color.scopeText),
+                                           style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+                        }
+                        .contentShape(Rectangle())
+                        .onContinuousHover { phase in
+                            switch phase {
+                            case let .active(loc): hoverLocation = loc
+                            case .ended: hoverLocation = nil
+                            }
+                        }
+                        .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                            guard plot.width > 0, plot.height > 0 else { return }
+                            if draggingRegion == nil {
+                                let xNorm = min(1, max(0, Double((drag.startLocation.x - plot.minX) / plot.width)))
+                                let region = regionFor(xNorm)
+                                if NSApp.currentEvent?.clickCount == 2 {
+                                    setRegionValue(region, 0)
+                                    resetTrigger += 1
+                                    commitEdit()
+                                    return
+                                }
+                                draggingRegion = region
+                                dragRegionAnchor = (drag.startLocation.y, regionValue(region))
+                            }
+                            guard let region = draggingRegion, let anchor = dragRegionAnchor else { return }
+                            let fine: Double = NSEvent.modifierFlags.contains(.option) ? 0.25 : 1.0
+                            let delta = Double((anchor.y - drag.location.y) / plot.height) * 200.0 * fine
+                            setRegionValue(region, anchor.value + delta)
+                        }.onEnded { _ in
+                            if draggingRegion != nil {
+                                draggingRegion = nil
+                                dragRegionAnchor = nil
+                                commitEdit()
+                            }
+                        })
+                        .overlay(alignment: .topLeading) {
+                            if let region = activeRegion {
+                                let val = Int(regionValue(region).rounded())
+                                Text("\(regionName(region)) \(val > 0 ? "+\(val)" : "\(val)")")
+                                    .font(TypeStyle.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(Color.textSecondary)
+                                    .padding(.leading, inset + 6)
+                                    .padding(.top, inset + 4)
+                                    .allowsHitTesting(false)
+                            }
+                        }
+                        .contextMenu {
+                            Button("Reset Parametric Curve", action: resetParametric)
+                                .disabled(isIdentity)
+                            Button("Reset All Curves", action: resetAll)
+                        }
+                    }
+                    .frame(width: side, height: side)
+
+                    // 3 draggable split-point triangle handles on the bottom axis (matching Lightroom Classic)
+                    GeometryReader { geo in
+                        let plotW = max(1, geo.size.width - inset * 2)
+                        ZStack(alignment: .topLeading) {
+                            splitHandle(index: 0, value: $shadowSplit, minVal: 10, maxVal: min(70, midtoneSplit - 10),
+                                        defaultVal: 25, label: "Shadow Split", plotW: plotW)
+                            splitHandle(index: 1, value: $midtoneSplit, minVal: max(20, shadowSplit + 10),
+                                        maxVal: min(80, highlightSplit - 10),
+                                        defaultVal: 50, label: "Midtone Split", plotW: plotW)
+                            splitHandle(index: 2, value: $highlightSplit, minVal: max(30, midtoneSplit + 10), maxVal: 90,
+                                        defaultVal: 75, label: "Highlight Split", plotW: plotW)
+                        }
+                        .coordinateSpace(name: "paramSplitTrack")
+                    }
+                    .frame(width: side, height: splitBarHeight)
+                }
+            }
+
+            HStack(spacing: Space.m) {
+                if let idx = draggingSplit {
+                    let labels = ["Shadow Split", "Midtone Split", "Highlight Split"]
+                    let vals = [shadowSplit, midtoneSplit, highlightSplit]
+                    Text("\(labels[idx]): \(Int(vals[idx].rounded()))")
+                        .font(TypeStyle.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(Color.textSecondary)
+                } else {
+                    Text("Splits \(Int(shadowSplit.rounded())) · \(Int(midtoneSplit.rounded())) · \(Int(highlightSplit.rounded()))")
+                        .font(TypeStyle.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(Color.textMuted)
+                }
+                Spacer(minLength: 0)
+                Button {
+                    resetParametric()
+                    resetTrigger += 1
+                } label: {
+                    Image(systemName: "arrow.counterclockwise")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(isIdentity ? Color.textSubtle : Color.textSecondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PressFeedbackStyle())
+                .disabled(isIdentity)
+                .help("Reset Parametric Curve")
+                .accessibilityLabel("Reset Parametric Curve")
+            }
+            .padding(.horizontal, inset)
+        }
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
+    }
+
+    @ViewBuilder
+    private func splitHandle(
+        index: Int,
+        value: Binding<Double>,
+        minVal: Double,
+        maxVal: Double,
+        defaultVal: Double,
+        label: String,
+        plotW: CGFloat
+    ) -> some View {
+        let xPos = inset + plotW * (value.wrappedValue / 100.0)
+        let active = draggingSplit == index
+        Path { p in
+            p.move(to: CGPoint(x: 6, y: 1))
+            p.addLine(to: CGPoint(x: 11, y: 10))
+            p.addLine(to: CGPoint(x: 1, y: 10))
+            p.closeSubpath()
+        }
+        .fill(active ? Color.textPrimary : Color.textSecondary.opacity(0.85))
+        .overlay {
+            Path { p in
+                p.move(to: CGPoint(x: 6, y: 1))
+                p.addLine(to: CGPoint(x: 11, y: 10))
+                p.addLine(to: CGPoint(x: 1, y: 10))
+                p.closeSubpath()
+            }
+            .stroke(Color.black.opacity(0.55), lineWidth: 0.75)
+        }
+        .frame(width: 12, height: 12)
+        .contentShape(Rectangle().inset(by: -4))
+        .position(x: xPos, y: 7)
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .named("paramSplitTrack")).onChanged { drag in
+            if draggingSplit == nil {
+                if NSApp.currentEvent?.clickCount == 2 {
+                    value.wrappedValue = defaultVal
+                    resetTrigger += 1
+                    commitEdit()
+                    return
+                }
+                draggingSplit = index
+            }
+            let pct = Double((drag.location.x - inset) / plotW) * 100.0
+            value.wrappedValue = min(maxVal, max(minVal, pct.rounded()))
+        }.onEnded { _ in
+            if draggingSplit != nil {
+                draggingSplit = nil
+                commitEdit()
+            }
+        })
+        .help("\(label): \(Int(value.wrappedValue.rounded())) (double-click to reset)")
+    }
+}
+

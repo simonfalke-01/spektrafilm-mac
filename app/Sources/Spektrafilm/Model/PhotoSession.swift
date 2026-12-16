@@ -485,10 +485,16 @@ final class PhotoSession {
         cropDraft = sourceSettings.transform
         cropDraftQuarterTurns = sourceSettings.quarterTurns
         isStraightening = false
-        if sourceSettings.transform.isIdentity && sourceSettings.quarterTurns == 0, let rendered {
-            cropPreview = rendered
+        if sourceSettings.transform.isIdentity && sourceSettings.quarterTurns == 0 {
+            if let rendered {
+                cropPreview = rendered
+            }
+            if !isShowingRefined {
+                pipeline?.prepareCropPreview()
+            }
         } else {
-            cropPreview = nil
+            // Keep any already-rendered uncropped preview visible while refreshing in background
+            // so Crop mode never flashes raw un-developed pixels.
             pipeline?.prepareCropPreview()
         }
         isCropping = true

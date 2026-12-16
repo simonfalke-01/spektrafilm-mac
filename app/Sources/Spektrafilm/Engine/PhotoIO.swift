@@ -101,7 +101,8 @@ extension RGBImage {
             var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString:Any] ?? [:]
             tiff[kCGImagePropertyTIFFOrientation] = 1
             tiff[kCGImagePropertyTIFFSoftware] = "Spektrafilm Swift"
-            if type == .tiff { tiff[kCGImagePropertyTIFFCompression] = 1 }
+            // Lossless Adobe Deflate (ZIP = 8) compression: bit-identical 16-bit/8-bit output at a fraction of uncompressed size.
+            if type == .tiff { tiff[kCGImagePropertyTIFFCompression] = 8 }
             properties[kCGImagePropertyTIFFDictionary] = tiff
             properties[kCGImagePropertyOrientation] = 1
             properties[kCGImageDestinationLossyCompressionQuality] = 0.98

@@ -20,6 +20,7 @@ struct CropOverlayView: View {
     @State private var hoverHandle: Handle?
     @State private var rotateCursorBucket: Int = 0
     @State private var rotateSnapTrigger = 0
+    @State private var photoPanOffset: CGSize = .zero
 
     private static let sidePadding: CGFloat = 32
     private static let topPadding: CGFloat = 28
@@ -34,22 +35,24 @@ struct CropOverlayView: View {
     var body: some View {
         GeometryReader { geometry in
             let surroundColor = session.surround == .gray18 ? Color.surround18 : Color.canvas
-            if let image = session.cropPreview ?? session.uncroppedOriginal ?? session.original {
+            if let image = session.cropPreview ?? ((session.sourceSettings.transform.isIdentity && session.sourceSettings.quarterTurns == 0) ? session.rendered : nil) ?? session.uncroppedOriginal ?? session.original {
                 let layout = computeLayout(canvas: geometry.size, imageSize: image.size)
-                let cropRect = cropScreenRect(in: layout.validRect)
+                let shiftedValidRect = layout.validRect.offsetBy(dx: photoPanOffset.width, dy: photoPanOffset.height)
+                let shiftedCenter = CGPoint(x: layout.center.x + photoPanOffset.width, y: layout.center.y + photoPanOffset.height)
+                let cropRect = cropScreenRect(in: shiftedValidRect)
                 let showFineGrid = session.isStraightening || activeHandle == .rotate
 
                 ZStack {
                     surroundColor.ignoresSafeArea()
 
-                    // Full uncropped image rotated & flipped live at 60fps
+                    // Full uncropped image rotated, flipped, and panned live at 60fps (LrC behavior: pan moves the photo under the stationary crop frame)
                     Image(nsImage: image)
                         .resizable()
                         .interpolation(.high)
                         .frame(width: layout.sourceRect.width, height: layout.sourceRect.height)
                         .scaleEffect(x: draft.flipHorizontal ? -1 : 1, y: draft.flipVertical ? -1 : 1)
                         .rotationEffect(.degrees(Double(turns) * 90 - draft.straighten))
-                        .position(layout.center)
+                        .position(shiftedCenter)
                         .allowsHitTesting(false)
 
                     // Dimmed surround mask, guides, border, and corner/edge handles
@@ -61,7 +64,7 @@ struct CropOverlayView: View {
 
                         // Subtle valid inscribed bounds cue while straightening
                         if showFineGrid {
-                            context.stroke(Path(layout.validRect),
+                            context.stroke(Path(shiftedValidRect),
                                            with: .color(.white.opacity(0.22)),
                                            style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
                         }
@@ -102,6 +105,11 @@ struct CropOverlayView: View {
                         }.onEnded { _ in
                             activeHandle = nil
                             session.isStraightening = false
+                            if photoPanOffset != .zero {
+                                withAnimation(Motion.enter) {
+                                    photoPanOffset = .zero
+                                }
+                            }
                         })
                         .simultaneousGesture(SpatialTapGesture(count: 2).onEnded { tap in
                             if hitTest(tap.location, cropRect: cropRect) == .move {
@@ -557,10 +565,16 @@ struct CropOverlayView: View {
         let minSize: CGFloat = 0.05
 
         if handle == .move {
-            let nx = min(max(startRect.minX + dx, 0), 1 - startRect.width)
-            let ny = min(max(startRect.minY + dy, 0), 1 - startRect.height)
+            // Lightroom Classic behavior: dragging inside the crop frame pans the photo 1:1
+            // beneath a stationary crop frame, clamping cleanly at the valid photo boundaries.
+            let nx = min(max(startRect.minX - dx, 0), 1 - startRect.width)
+            let ny = min(max(startRect.minY - dy, 0), 1 - startRect.height)
             let next = CGRect(x: nx, y: ny, width: startRect.width, height: startRect.height)
             SourceSettings.setDisplayCropRect(next, on: &session.cropDraft, quarterTurns: turns)
+            photoPanOffset = CGSize(
+                width: (startRect.minX - nx) * valid.width,
+                height: (startRect.minY - ny) * valid.height
+            )
             return
         }
 
