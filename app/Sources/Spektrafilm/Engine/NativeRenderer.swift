@@ -6,6 +6,7 @@ import SpektraEngine
 struct OpenedSource: Sendable {
     let original: CGImage
     let uncropped: CGImage
+    let fullSize: CGSize
     let uncroppedSize: CGSize
     let highlights: [CGPoint]
     let lens: LensInfo?
@@ -17,7 +18,8 @@ actor NativeRenderer {
     private var stocks: [String: Profile] = [:]
     private var selection: [String] = []
     private var full: RGBImage?
-    /// Screen-resolution Retina settled proxy (2560px long edge) so interactive canvas never blocks on 40MP.
+    private var fullTex: (any MTLTexture)?
+    /// Screen-resolution Retina settled proxy (2560px long edge) so interactive Fit-to-Window never blocks on 40MP.
     private var settled: RGBImage?
     private var settledTex: (any MTLTexture)?
     private var preview: RGBImage?
@@ -41,6 +43,7 @@ actor NativeRenderer {
     }
     private var postPreview: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var postFullCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
+    private var postActualCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var nextCacheID = 1
 
     private func selected(_ look: Look) throws -> FilmPipeline {
@@ -91,6 +94,7 @@ actor NativeRenderer {
         else { throw PipelineError.invalid("Could not prepare the uncropped photo.") }
         try Task.checkCancellation()
         full = nil
+        fullTex = nil
         settled = settledImg
         settledTex = pipe.uploadInput(settledImg)
         preview = proxy
@@ -103,11 +107,13 @@ actor NativeRenderer {
         cachedUncroppedSize = decoded.extent.size
         postPreview = nil
         postFullCache = nil
+        postActualCache = nil
         small = thumb
         settings = source
         openedURL = url
         frameFraction = max(image.extent.width, image.extent.height) / max(decoded.extent.width, decoded.extent.height)
-        return OpenedSource(original: original, uncropped: uncropped, uncroppedSize: decoded.extent.size, highlights: thumb.brightSpots, lens: lens)
+        return OpenedSource(original: original, uncropped: uncropped, fullSize: image.extent.size,
+                            uncroppedSize: decoded.extent.size, highlights: thumb.brightSpots, lens: lens)
     }
 
     /// Fast geometric re-framing (rotate, flip, crop, straighten) reusing the already-decoded RAW image.
@@ -122,8 +128,17 @@ actor NativeRenderer {
         let deltaTurns = pureQuarterTurn ? (((source.quarterTurns - (old?.quarterTurns ?? 0)) % 4) + 4) % 4 : 0
 
         let pipe = try selected(Look())
+        let fullExtent: CGSize
         if pureQuarterTurn, let existingSettled = settled, let existingPreview = preview, let existingSmall = small {
-            full = full?.rotated(quarterTurns: deltaTurns)
+            if let existingFull = full {
+                let rotFull = existingFull.rotated(quarterTurns: deltaTurns)
+                full = rotFull
+                fullTex = pipe.uploadInput(rotFull)
+                fullExtent = CGSize(width: rotFull.width, height: rotFull.height)
+            } else {
+                fullTex = nil
+                fullExtent = source.framed(decoded).extent.size
+            }
             let rotSettled = existingSettled.rotated(quarterTurns: deltaTurns)
             let rotPreview = existingPreview.rotated(quarterTurns: deltaTurns)
             settled = rotSettled
@@ -133,11 +148,13 @@ actor NativeRenderer {
             small = existingSmall.rotated(quarterTurns: deltaTurns)
         } else {
             let image = source.framed(decoded)
+            fullExtent = image.extent.size
             try Task.checkCancellation()
             let nextSettled = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 2560))
             let nextPreview = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1280))
             pipe.gpu.heap = pipe.gpu.reservedMemory(width: nextSettled.width, height: nextSettled.height, keeping: pipe.gpu.heap)
             full = nil
+            fullTex = nil
             settled = nextSettled
             settledTex = pipe.uploadInput(nextSettled)
             preview = nextPreview
@@ -153,12 +170,24 @@ actor NativeRenderer {
 
         postPreview = nil
         postFullCache = nil
+        postActualCache = nil
         settings = source
-        return OpenedSource(original: original, uncropped: uncropped, uncroppedSize: cachedUncroppedSize,
+        return OpenedSource(original: original, uncropped: uncropped, fullSize: fullExtent,
+                            uncroppedSize: cachedUncroppedSize,
                             highlights: small?.brightSpots ?? [], lens: cachedLens)
     }
 
-    enum Pass { case live, full, thumbnail }
+    enum Pass { case live, full, actualPixels, thumbnail }
+
+    private func ensureFull(pipe: FilmPipeline, source: SourceSettings) throws -> RGBImage {
+        if let full { return full }
+        guard let decodedLinear else { throw PipelineError.invalid("Open a photo first.") }
+        let materialized = RGBImage(rendering: source.framed(decodedLinear))
+        pipe.gpu.heap = pipe.gpu.reservedMemory(width: materialized.width, height: materialized.height, keeping: pipe.gpu.heap)
+        full = materialized
+        fullTex = pipe.uploadInput(materialized)
+        return materialized
+    }
 
     /// The engine's parameters for `look` on the open photo, as `source` has it now.
     private func parameters(_ look: Look, _ pipe: FilmPipeline, source: SourceSettings?, exact: Bool, preview: Bool = false,
@@ -172,9 +201,15 @@ actor NativeRenderer {
     func render(_ look: Look, source: SourceSettings? = nil, pass: Pass, exact: Bool) throws -> CGImage {
         try Task.checkCancellation()
         let pipe = try selected(look)
-        let input = switch pass { case .live: preview; case .full: settled ?? full; case .thumbnail: small }
+        let activeSource = source ?? settings ?? SourceSettings()
+        let input: RGBImage? = switch pass {
+        case .live: preview
+        case .full: settled ?? full
+        case .actualPixels: try ensureFull(pipe: pipe, source: activeSource)
+        case .thumbnail: small
+        }
         guard let input else { throw PipelineError.invalid("Open a photo first.") }
-        let quick = pass != .full
+        let quick = pass == .live || pass == .thumbnail
         // Keep Lightroom passes on the canvas; thumbnails show the film and paper stocks.
         let post = pass == .thumbnail ? PostDevelopSettings() : look.post
         let p = try parameters(look, pipe, source: source, exact: exact, preview: quick,
@@ -182,27 +217,34 @@ actor NativeRenderer {
 
         // Direct GPU-to-CGImage zero-round-trip path when Post-Develop is inactive:
         // uses pre-uploaded VRAM input texture and packs straight to CGImage on GPU!
-        if !post.isActive, pass != .thumbnail,
-           let uploaded = (pass == .live ? previewTex : settledTex) {
-            let cg = try pipe.processToCGImage(
-                uploaded: uploaded,
-                autoExposureSource: input,
-                parameters: p,
-                fast: quick,
-                digested: true,
-                bits: quick ? 8 : 16,
-                colorSpace: ColorSpaceOption.displayP3.space
-            )
-            try Task.checkCancellation()
-            return cg
+        if !post.isActive, pass != .thumbnail {
+            let uploaded: (any MTLTexture)? = switch pass {
+            case .live: previewTex
+            case .full: settledTex
+            case .actualPixels: fullTex
+            case .thumbnail: nil
+            }
+            if let uploaded {
+                let cg = try pipe.processToCGImage(
+                    uploaded: uploaded,
+                    autoExposureSource: input,
+                    parameters: p,
+                    fast: quick,
+                    digested: true,
+                    bits: quick ? 8 : 16,
+                    colorSpace: ColorSpaceOption.displayP3.space
+                )
+                try Task.checkCancellation()
+                return cg
+            }
         }
 
         let scanned: RGBImage
         var postCacheID = 0
-        if post.isActive && (pass == .live || pass == .full) {
+        if post.isActive && pass != .thumbnail {
             var baseLook = look
             baseLook.post = PostDevelopSettings()
-            let key = PostPreviewKey(look: baseLook, source: source ?? settings ?? SourceSettings(), exact: exact)
+            let key = PostPreviewKey(look: baseLook, source: activeSource, exact: exact)
             if pass == .live {
                 if let postPreview, postPreview.key == key {
                     scanned = postPreview.image
@@ -212,12 +254,21 @@ actor NativeRenderer {
                     postCacheID = nextCacheID; nextCacheID += 1
                     postPreview = (key, scanned, postCacheID)
                 }
+            } else if pass == .actualPixels {
+                if let postActualCache, postActualCache.key == key {
+                    scanned = postActualCache.image
+                    postCacheID = postActualCache.cacheID
+                } else {
+                    scanned = try pipe.process(input, parameters: p, fast: false, digested: true)
+                    postCacheID = nextCacheID; nextCacheID += 1
+                    postActualCache = (key, scanned, postCacheID)
+                }
             } else {
                 if let postFullCache, postFullCache.key == key {
                     scanned = postFullCache.image
                     postCacheID = postFullCache.cacheID
                 } else {
-                    scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
+                    scanned = try pipe.process(input, parameters: p, fast: false, digested: true)
                     postCacheID = nextCacheID; nextCacheID += 1
                     postFullCache = (key, scanned, postCacheID)
                 }

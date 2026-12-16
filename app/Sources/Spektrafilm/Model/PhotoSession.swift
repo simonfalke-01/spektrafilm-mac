@@ -104,8 +104,8 @@ final class PhotoSession {
     var isCropping = false
     var cropDraft = SourceSettings.Transform()
     var cropDraftQuarterTurns = 0
-    var cropAspect = CropAspect.original
-    var cropAspectLocked = true
+    var cropAspect = CropAspect.free
+    var cropAspectLocked = false
     var cropAspectPortrait = false
     var cropGrid = CropGrid.thirds
     var isStraightening = false
@@ -281,6 +281,8 @@ final class PhotoSession {
     var original: NSImage?
     /// Full uncropped display frame in source orientation, for interactive non-destructive cropping.
     var uncroppedOriginal: NSImage?
+    /// Decoded full-resolution framed pixel dimensions (used by ZoomableCanvas so 100% zoom is always true 1:1 sensor pixels).
+    var fullFrameSize: CGSize?
     /// Decoded size before cropping or turning, for crop aspect presets.
     var uncroppedSize: CGSize?
     var filmThumbnails: [String: NSImage] = [:]
@@ -533,11 +535,13 @@ final class PhotoSession {
         isStraightening = false
         if isCropping {
             cropDraft = fresh
-            cropAspect = .original
+            cropAspect = .free
+            cropAspectLocked = false
             cropAspectPortrait = false
         } else if sourceSettings.transform != fresh {
             sourceSettings.transform = fresh
-            cropAspect = .original
+            cropAspect = .free
+            cropAspectLocked = false
             cropAspectPortrait = false
             commitNow(named: "Reset Crop & Transform")
         }
@@ -546,7 +550,8 @@ final class PhotoSession {
     func resetCropAndOrientation() {
         let fresh = SourceSettings.Transform()
         isStraightening = false
-        cropAspect = .original
+        cropAspect = .free
+        cropAspectLocked = false
         cropAspectPortrait = false
         if isCropping {
             cropDraft = fresh

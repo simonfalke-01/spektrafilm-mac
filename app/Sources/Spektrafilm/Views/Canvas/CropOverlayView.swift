@@ -54,10 +54,10 @@ struct CropOverlayView: View {
 
                     // Dimmed surround mask, guides, border, and corner/edge handles
                     Canvas { context, size in
-                        // Dim everything outside the crop rectangle
+                        // Dim cropped-out photo area toward the exact canvas surround color (keeps background color unchanged)
                         var mask = Path(CGRect(origin: .zero, size: size))
                         mask.addRect(cropRect)
-                        context.fill(mask, with: .color(.black.opacity(0.62)), style: FillStyle(eoFill: true))
+                        context.fill(mask, with: .color(surroundColor.opacity(0.76)), style: FillStyle(eoFill: true))
 
                         // Subtle valid inscribed bounds cue while straightening
                         if showFineGrid {
@@ -564,8 +564,10 @@ struct CropOverlayView: View {
             return
         }
 
-        // Aspect lock (Shift temporarily toggles lock, even when currently unlocked)
-        let shiftHeld = NSEvent.modifierFlags.contains(.shift)
+        // Aspect lock (free by default; hold Shift to constrain aspect ratio, Option to resize symmetrically from center)
+        let modifiers = NSEvent.modifierFlags
+        let shiftHeld = modifiers.contains(.shift)
+        let optionHeld = modifiers.contains(.option)
         let lockedRatio: Double? = {
             if session.cropAspect == .free {
                 return shiftHeld ? Double((startRect.width * valid.width) / max(1, startRect.height * valid.height)) : nil
@@ -593,93 +595,150 @@ struct CropOverlayView: View {
         var top = startRect.minY
         var bottom = startRect.maxY
 
-        switch handle {
-        case .left:
-            left = min(max(startRect.minX + dx, 0), right - minSize)
-            if let r = normRatio {
-                let w = right - left
-                let h = w / r
-                let midY = startRect.midY
-                if h <= 1 {
-                    top = min(max(midY - h / 2, 0), 1 - h)
-                    bottom = top + h
-                } else {
-                    top = 0; bottom = 1
-                    left = max(0, right - r)
+        if optionHeld {
+            let cx = startRect.midX
+            let cy = startRect.midY
+            let maxW = max(minSize, min(cx, 1 - cx) * 2)
+            let maxH = max(minSize, min(cy, 1 - cy) * 2)
+            var w = startRect.width
+            var h = startRect.height
+            switch handle {
+            case .left:
+                w = min(max((cx - (startRect.minX + dx)) * 2, minSize), maxW)
+                if let r = normRatio {
+                    let cappedW = min(max(w, max(minSize, minSize * r)), min(maxW, maxH * r))
+                    w = cappedW; h = cappedW / r
                 }
-            }
-        case .right:
-            right = max(min(startRect.maxX + dx, 1), left + minSize)
-            if let r = normRatio {
-                let w = right - left
-                let h = w / r
-                let midY = startRect.midY
-                if h <= 1 {
-                    top = min(max(midY - h / 2, 0), 1 - h)
-                    bottom = top + h
-                } else {
-                    top = 0; bottom = 1
-                    right = min(1, left + r)
+            case .right:
+                w = min(max(((startRect.maxX + dx) - cx) * 2, minSize), maxW)
+                if let r = normRatio {
+                    let cappedW = min(max(w, max(minSize, minSize * r)), min(maxW, maxH * r))
+                    w = cappedW; h = cappedW / r
                 }
-            }
-        case .top:
-            top = min(max(startRect.minY + dy, 0), bottom - minSize)
-            if let r = normRatio {
-                let h = bottom - top
-                let w = h * r
-                let midX = startRect.midX
-                if w <= 1 {
-                    left = min(max(midX - w / 2, 0), 1 - w)
-                    right = left + w
-                } else {
-                    left = 0; right = 1
-                    top = max(0, bottom - 1 / r)
+            case .top:
+                h = min(max((cy - (startRect.minY + dy)) * 2, minSize), maxH)
+                if let r = normRatio {
+                    let cappedH = min(max(h, max(minSize, minSize / r)), min(maxH, maxW / r))
+                    h = cappedH; w = cappedH * r
                 }
-            }
-        case .bottom:
-            bottom = max(min(startRect.maxY + dy, 1), top + minSize)
-            if let r = normRatio {
-                let h = bottom - top
-                let w = h * r
-                let midX = startRect.midX
-                if w <= 1 {
-                    left = min(max(midX - w / 2, 0), 1 - w)
-                    right = left + w
-                } else {
-                    left = 0; right = 1
-                    bottom = min(1, top + 1 / r)
+            case .bottom:
+                h = min(max(((startRect.maxY + dy) - cy) * 2, minSize), maxH)
+                if let r = normRatio {
+                    let cappedH = min(max(h, max(minSize, minSize / r)), min(maxH, maxW / r))
+                    h = cappedH; w = cappedH * r
                 }
+            case .topLeft:
+                w = min(max((cx - (startRect.minX + dx)) * 2, minSize), maxW)
+                h = min(max((cy - (startRect.minY + dy)) * 2, minSize), maxH)
+                if let r = normRatio { (w, h) = clampedCorner(w, h, maxW: maxW, maxH: maxH, r: r) }
+            case .topRight:
+                w = min(max(((startRect.maxX + dx) - cx) * 2, minSize), maxW)
+                h = min(max((cy - (startRect.minY + dy)) * 2, minSize), maxH)
+                if let r = normRatio { (w, h) = clampedCorner(w, h, maxW: maxW, maxH: maxH, r: r) }
+            case .bottomLeft:
+                w = min(max((cx - (startRect.minX + dx)) * 2, minSize), maxW)
+                h = min(max(((startRect.maxY + dy) - cy) * 2, minSize), maxH)
+                if let r = normRatio { (w, h) = clampedCorner(w, h, maxW: maxW, maxH: maxH, r: r) }
+            case .bottomRight:
+                w = min(max(((startRect.maxX + dx) - cx) * 2, minSize), maxW)
+                h = min(max(((startRect.maxY + dy) - cy) * 2, minSize), maxH)
+                if let r = normRatio { (w, h) = clampedCorner(w, h, maxW: maxW, maxH: maxH, r: r) }
+            case .move, .rotate:
+                break
             }
-        case .topLeft:
-            left = min(max(startRect.minX + dx, 0), right - minSize)
-            top = min(max(startRect.minY + dy, 0), bottom - minSize)
-            if let r = normRatio {
-                let (w, h) = clampedCorner(right - left, bottom - top, maxW: right, maxH: bottom, r: r)
-                left = right - w; top = bottom - h
+            left = cx - w / 2
+            right = cx + w / 2
+            top = cy - h / 2
+            bottom = cy + h / 2
+        } else {
+            switch handle {
+            case .left:
+                left = min(max(startRect.minX + dx, 0), right - minSize)
+                if let r = normRatio {
+                    let w = right - left
+                    let h = w / r
+                    let midY = startRect.midY
+                    if h <= 1 {
+                        top = min(max(midY - h / 2, 0), 1 - h)
+                        bottom = top + h
+                    } else {
+                        top = 0; bottom = 1
+                        left = max(0, right - r)
+                    }
+                }
+            case .right:
+                right = max(min(startRect.maxX + dx, 1), left + minSize)
+                if let r = normRatio {
+                    let w = right - left
+                    let h = w / r
+                    let midY = startRect.midY
+                    if h <= 1 {
+                        top = min(max(midY - h / 2, 0), 1 - h)
+                        bottom = top + h
+                    } else {
+                        top = 0; bottom = 1
+                        right = min(1, left + r)
+                    }
+                }
+            case .top:
+                top = min(max(startRect.minY + dy, 0), bottom - minSize)
+                if let r = normRatio {
+                    let h = bottom - top
+                    let w = h * r
+                    let midX = startRect.midX
+                    if w <= 1 {
+                        left = min(max(midX - w / 2, 0), 1 - w)
+                        right = left + w
+                    } else {
+                        left = 0; right = 1
+                        top = max(0, bottom - 1 / r)
+                    }
+                }
+            case .bottom:
+                bottom = max(min(startRect.maxY + dy, 1), top + minSize)
+                if let r = normRatio {
+                    let h = bottom - top
+                    let w = h * r
+                    let midX = startRect.midX
+                    if w <= 1 {
+                        left = min(max(midX - w / 2, 0), 1 - w)
+                        right = left + w
+                    } else {
+                        left = 0; right = 1
+                        bottom = min(1, top + 1 / r)
+                    }
+                }
+            case .topLeft:
+                left = min(max(startRect.minX + dx, 0), right - minSize)
+                top = min(max(startRect.minY + dy, 0), bottom - minSize)
+                if let r = normRatio {
+                    let (w, h) = clampedCorner(right - left, bottom - top, maxW: right, maxH: bottom, r: r)
+                    left = right - w; top = bottom - h
+                }
+            case .topRight:
+                right = max(min(startRect.maxX + dx, 1), left + minSize)
+                top = min(max(startRect.minY + dy, 0), bottom - minSize)
+                if let r = normRatio {
+                    let (w, h) = clampedCorner(right - left, bottom - top, maxW: 1 - left, maxH: bottom, r: r)
+                    right = left + w; top = bottom - h
+                }
+            case .bottomLeft:
+                left = min(max(startRect.minX + dx, 0), right - minSize)
+                bottom = max(min(startRect.maxY + dy, 1), top + minSize)
+                if let r = normRatio {
+                    let (w, h) = clampedCorner(right - left, bottom - top, maxW: right, maxH: 1 - top, r: r)
+                    left = right - w; bottom = top + h
+                }
+            case .bottomRight:
+                right = max(min(startRect.maxX + dx, 1), left + minSize)
+                bottom = max(min(startRect.maxY + dy, 1), top + minSize)
+                if let r = normRatio {
+                    let (w, h) = clampedCorner(right - left, bottom - top, maxW: 1 - left, maxH: 1 - top, r: r)
+                    right = left + w; bottom = top + h
+                }
+            case .move, .rotate:
+                break
             }
-        case .topRight:
-            right = max(min(startRect.maxX + dx, 1), left + minSize)
-            top = min(max(startRect.minY + dy, 0), bottom - minSize)
-            if let r = normRatio {
-                let (w, h) = clampedCorner(right - left, bottom - top, maxW: 1 - left, maxH: bottom, r: r)
-                right = left + w; top = bottom - h
-            }
-        case .bottomLeft:
-            left = min(max(startRect.minX + dx, 0), right - minSize)
-            bottom = max(min(startRect.maxY + dy, 1), top + minSize)
-            if let r = normRatio {
-                let (w, h) = clampedCorner(right - left, bottom - top, maxW: right, maxH: 1 - top, r: r)
-                left = right - w; bottom = top + h
-            }
-        case .bottomRight:
-            right = max(min(startRect.maxX + dx, 1), left + minSize)
-            bottom = max(min(startRect.maxY + dy, 1), top + minSize)
-            if let r = normRatio {
-                let (w, h) = clampedCorner(right - left, bottom - top, maxW: 1 - left, maxH: 1 - top, r: r)
-                right = left + w; bottom = top + h
-            }
-        case .move, .rotate:
-            break
         }
 
         let next = CGRect(x: left, y: top, width: max(minSize, right - left), height: max(minSize, bottom - top))

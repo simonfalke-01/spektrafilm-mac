@@ -151,8 +151,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
               let contrastBuf = device.makeBuffer(length: 1025 * MemoryLayout<Float>.stride, options: .storageModeShared),
               let masterCurveBuf = device.makeBuffer(length: 1025 * MemoryLayout<Float>.stride, options: .storageModeShared),
               let rgbCurvesBuf = device.makeBuffer(length: 256 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared),
-              let hueMixerBuf = device.makeBuffer(length: 512 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared),
-              let colorGradeBuf = device.makeBuffer(length: 256 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)
+              let hueMixerBuf = device.makeBuffer(length: 361 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared),
+              let colorGradeBuf = device.makeBuffer(length: 1025 * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared)
         else { return nil }
 
         let dRG = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rg32Float, width: 1, height: 1, mipmapped: false)
@@ -672,6 +672,19 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float3(-0.2528093f, -0.0130039f,  1.0524165f)
     );
 
+    // Exact ProPhoto (D50) <-> sRGB (D65) linear matrices for perceptual HSL/Vibrance hue matching
+    constant float3x3 kProPhotoToSRGB = float3x3(
+        float3( 2.0340762f, -0.2288134f, -0.0085698f),
+        float3(-0.7273343f,  1.2317302f, -0.1532866f),
+        float3(-0.3067417f, -0.0029169f,  1.1618564f)
+    );
+
+    constant float3x3 kSRGBToProPhoto = float3x3(
+        float3(0.5293459f, 0.0983744f, 0.0168832f),
+        float3(0.3300728f, 0.8734611f, 0.1176725f),
+        float3(0.1405813f, 0.0281647f, 0.8654443f)
+    );
+
     inline float proPhotoLight(float3 rgb) {
         return dot(rgb, kProPhotoY);
     }
@@ -820,15 +833,118 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         }
     }
 
-    inline float whitesCurve(float x, float whites) {
+    inline float3 lookupRGB1024(device const float4* lut, float3 v) {
+        float3 s = clamp(v, 0.0f, 1.0f) * 1024.0f;
+        int rx = min(1023, int(s.x));
+        int gx = min(1023, int(s.y));
+        int bx = min(1023, int(s.z));
+        return float3(
+            mix(lut[rx].x, lut[rx + 1].x, s.x - float(rx)),
+            mix(lut[gx].y, lut[gx + 1].y, s.y - float(gx)),
+            mix(lut[bx].z, lut[bx + 1].z, s.z - float(bx))
+        );
+    }
+
+    /// Exact Adobe Camera Raw `cr_stage_rgb_tone` (0xf4d498) CurveRefineSaturation kernel.
+    inline float3 applyCurveRefined(float3 rgb, device const float* lut, float refine) {
+        float3 curved = float3(lookup1024(lut, rgb.x), lookup1024(lut, rgb.y), lookup1024(lut, rgb.z));
+        if (refine <= 1e-4f) return curved;
+        float lumBefore = 0.30f * rgb.x + 0.59f * rgb.y + 0.11f * rgb.z;
+        float lumAfter = 0.30f * curved.x + 0.59f * curved.y + 0.11f * curved.z;
+        float3 p = rgb + float3(lumAfter - lumBefore);
+        float minP = min(p.x, min(p.y, p.z));
+        if (minP < 0.0f) {
+            float denom = lumAfter - minP;
+            float s = denom > 1e-7f ? (lumAfter / denom) : 0.0f;
+            p = float3(lumAfter) + (p - float3(lumAfter)) * s;
+        }
+        float maxP = max(p.x, max(p.y, p.z));
+        if (maxP > 1.0f) {
+            float denom = maxP - lumAfter;
+            float s = denom > 1e-7f ? ((1.0f - lumAfter) / denom) : 0.0f;
+            p = float3(lumAfter) + (p - float3(lumAfter)) * s;
+        }
+        if (refine >= 0.9999f) return clamp(p, 0.0f, 1.0f);
+        return clamp(mix(curved, p, refine), 0.0f, 1.0f);
+    }
+
+    /// Exact Adobe Camera Raw PV6 `RGB -> MMHG` (0xf216f4, c = 0.5).
+    inline float4 rgbToMMHG(float3 rgb) {
+        float r = max(0.0f, rgb.x), g = max(0.0f, rgb.y), b = max(0.0f, rgb.z);
+        float hi = max(r, max(g, b));
+        float lo = min(r, min(g, b));
+        float delta = hi - lo;
+        if (delta <= 1e-7f) return float4(lo, hi, 0.0f, 0.0f);
+        float mid = r + g + b - hi - lo;
+        float t = (mid - lo) / delta;
+        float h;
+        if (r >= g && g >= b) h = t;
+        else if (g > r && r >= b) h = 2.0f - t;
+        else if (g >= b && b > r) h = 2.0f + t;
+        else if (b > g && g > r) h = 4.0f - t;
+        else if (b > r && r >= g) h = 4.0f + t;
+        else h = 6.0f - t;
+        float mHi = hi + 0.5f * t * t * (mid - hi);
+        float mLo = lo + 0.5f * (1.0f - t) * (1.0f - t) * (mid - lo);
+        return float4(mLo, mHi, h >= 6.0f ? 0.0f : h, mHi - mLo);
+    }
+
+    /// Exact Adobe Camera Raw PV6 `MMHG -> RGB` (0xf21e7c).
+    inline float3 mmhgToRGB(float mLo, float mHi, float hue) {
+        float h = fmod(hue, 6.0f);
+        if (h < 0.0f) h += 6.0f;
+        int sextant = clamp(int(h), 0, 5);
+        float frac = h - float(sextant);
+        float t = (sextant & 1) == 0 ? frac : (1.0f - frac);
+        float t2 = t * t;
+        float t3 = t2 * t;
+        float denom = 1.0f / (t2 - t + 2.0f);
+        float hi = clamp(((t2 * (t - 1.0f)) * mLo - (t3 - 2.0f * t2 + t - 2.0f) * mHi) * denom, 0.0f, 1.0f);
+        float lo = clamp(((t3 - t2 + 2.0f) * mLo - (t * (t - 1.0f) * (t - 1.0f)) * mHi) * denom, 0.0f, 1.0f);
+        float mid = lo + t * (hi - lo);
+        switch (sextant) {
+            case 0: return float3(hi, mid, lo);
+            case 1: return float3(mid, hi, lo);
+            case 2: return float3(lo, hi, mid);
+            case 3: return float3(lo, mid, hi);
+            case 4: return float3(mid, lo, hi);
+            default: return float3(hi, lo, mid);
+        }
+    }
+
+    inline void applyMMHGSaturation(thread float& mLo, thread float& mHi, float satAdj) {
+        if (satAdj < 0.0f) {
+            float mid = 0.5f * (mLo + mHi);
+            mLo += satAdj * (mLo - mid);
+            mHi += satAdj * (mHi - mid);
+        } else if (satAdj > 0.0f && mHi > 1e-7f) {
+            float sat = max(0.0f, (mHi - mLo) / mHi);
+            float hProt = max(0.0f, 1.0f - mLo);
+            float sh0 = min(1.0f, 16.0f * mHi);
+            float sh = sh0 * (2.0f - sh0);
+            float denom = max(0.05f, 1.0f - (5.0f / 6.0f) * satAdj * hProt * sh * (1.0f - sat));
+            mLo = max(0.0f, mHi * (1.0f - sat / denom));
+        }
+    }
+
+    inline float4 sampleHueLUT360(device const float4* lut, float hueSextant) {
+        float h = fmod(hueSextant, 6.0f);
+        if (h < 0.0f) h += 6.0f;
+        float pos = h * 60.0f;
+        int i0 = clamp(int(pos), 0, 359);
+        return mix(lut[i0], lut[i0 + 1], pos - float(i0));
+    }
+
+    inline float whitesCurveLinear(float x, float whites) {
         if (x <= 0.0f) return 0.0f;
-        float u = min(x, 1.0f);
-        float w = 0.22f + 0.78f * (u * u * (3.0f - 2.0f * u));
-        if (whites >= 0.0f) {
-            float sc = 1.0f / (1.0f - 0.38f * whites);
-            return x * (1.0f + (sc - 1.0f) * w);
+        if (whites < 0.0f) {
+            float g = pow(1.7320508f, -whites);
+            float p = pow(min(x, 4.0f), g);
+            return x + x * (p - x);
         } else {
-            return x * (1.0f + 0.28f * whites * w);
+            float wClip = max(0.35f, 1.0f - 0.45f * whites);
+            float w2 = wClip * wClip;
+            return min(1.0f, (x / (x + 1.0f)) * (1.0f + x / w2));
         }
     }
 
@@ -1026,9 +1142,13 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
         if (u.tone1.x != 0.0f) {
             float whites = u.tone1.x;
-            float3 perChan = float3(whitesCurve(rgb.x, whites), whitesCurve(rgb.y, whites), whitesCurve(rgb.z, whites));
-            float l = max(0.0f, proPhotoLight(rgb));
-            rgb = (l > 1e-5f) ? (perChan * 0.5f + rgb * (whitesCurve(l, whites) / l) * 0.5f) : perChan;
+            float3 lin = max(decodeMelissa(rgb), 0.0f);
+            float3 wOut = float3(
+                whitesCurveLinear(lin.x, whites),
+                whitesCurveLinear(lin.y, whites),
+                whitesCurveLinear(lin.z, whites)
+            );
+            rgb = encodeMelissa(max(wOut, 0.0f));
         }
 
         if (u.flags1.x != 0) {
@@ -1040,10 +1160,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         }
 
         if (u.flags1.y != 0) {
-            float3 c = clamp(rgb, 0.0f, 1.0f);
-            float3 perChan = float3(lookup1024(contrastLUT, c.x), lookup1024(contrastLUT, c.y), lookup1024(contrastLUT, c.z));
-            float l = proPhotoLight(c);
-            rgb = (l > 1e-5f) ? (perChan * 0.65f + clamp(c * (lookup1024(contrastLUT, l) / l), 0.0f, 1.0f) * 0.35f) : perChan;
+            rgb = applyCurveRefined(clamp(rgb, 0.0f, 1.0f), contrastLUT, 1.0f);
         }
 
         rgb = clamp(rgb, 0.0f, 1.0f);
@@ -1107,33 +1224,9 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             }
         }
 
-        // Master Tone Curve (Parametric + Point + CurveRefineSaturation)
+        // Master Tone Curve (Exact Adobe `cr_stage_rgb_tone` 0xf4d498 + CurveRefineSaturation)
         if (u.flags1.z != 0) {
-            float3 curved = float3(
-                lookup1024(masterCurveLUT, rgb.x),
-                lookup1024(masterCurveLUT, rgb.y),
-                lookup1024(masterCurveLUT, rgb.z)
-            );
-            float refine = u.tone2.y;
-            if (refine >= 0.9999f) {
-                rgb = curved;
-            } else {
-                float lm = proPhotoLight(rgb);
-                float lTarget = lookup1024(masterCurveLUT, lm);
-                float3 cv = rgb - float3(lm);
-                float3 preserved;
-                if (lTarget <= 1e-5f) preserved = float3(0.0f);
-                else if (lTarget >= 1.0f - 1e-5f) preserved = float3(1.0f);
-                else if (lm <= 1e-5f || lm >= 1.0f - 1e-5f) preserved = float3(lTarget);
-                else {
-                    float kSat = (lTarget <= lm)
-                        ? (lTarget / lm)
-                        : min(lTarget / lm, (lTarget * (1.0f - lTarget)) / max(1e-5f, lm * (1.0f - lm)));
-                    float kClamped = min(kSat, maxGamutChromaScale(lTarget, cv));
-                    preserved = clamp(float3(lTarget) + cv * kClamped, 0.0f, 1.0f);
-                }
-                rgb = mix(preserved, curved, refine);
-            }
+            rgb = applyCurveRefined(rgb, masterCurveLUT, u.tone2.y);
         }
 
         // Per-channel R / G / B Point Curves
@@ -1141,106 +1234,96 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             rgb = lookupRGB256(rgbCurvesLUT, rgb);
         }
 
-        // 8-Band HSL Color Mixer, B&W GrayMixer, Vibrance & Saturation
+        // Exact Adobe Camera Raw MMHG: Vibrance, 8-Band HSL Color Mixer, B&W GrayMixer & Global Saturation
         if (u.color0.w != 0) {
-            float lm = proPhotoLight(rgb);
-            float maxVal = max(rgb.x, max(rgb.y, rgb.z));
-            float minVal = min(rgb.x, min(rgb.y, rgb.z));
-            float chroma = maxVal - minVal;
+            float4 mmhg = rgbToMMHG(rgb);
+            float mLo = mmhg.x, mHi = mmhg.y, h = mmhg.z, chroma = mmhg.w;
 
             if (u.flags0.w != 0) {
-                float bw = lm;
+                float bw = proPhotoLight(rgb);
                 if (u.color0.y != 0 && chroma > 1e-5f && u.flags2.x != 0) {
-                    float hue = rgbToHue(rgb, maxVal, chroma);
-                    float pos = hue * (512.0f / 360.0f);
-                    int i0 = int(pos) & 511;
-                    float grayMix = mix(hueMixerLUT[i0].w, hueMixerLUT[(i0 + 1) & 511].w, pos - floor(pos));
+                    float grayMix = sampleHueLUT360(hueMixerLUT, h).w;
                     if (grayMix != 0.0f) {
-                        float satW = smoothstepC(0.0f, 0.30f, chroma / max(maxVal, 1e-5f));
-                        float dG = grayMix * satW * 0.50f;
-                        bw = dG >= 0.0f
-                            ? clamp(bw + dG * (1.0f - bw) * smoothstepC(0.0f, 0.12f, bw), 0.0f, 1.0f)
-                            : clamp(bw * (1.0f + dG * 0.85f), 0.0f, 1.0f);
+                        float c = clamp(chroma, 0.0f, 1.0f);
+                        c = c * (2.0f - c);
+                        c = c * (2.0f - c);
+                        c = c * (2.0f - c);
+                        bw = clamp(bw * (1.0f + c * grayMix * 0.55f * max(0.0f, 1.0f - bw)), 0.0f, 1.0f);
                     }
                 }
                 rgb = float3(clamp(bw, 0.0f, 1.0f));
-            } else if (chroma > 1e-5f) {
-                float hue = rgbToHue(rgb, maxVal, chroma);
-                float satHSV = clamp(chroma / max(maxVal, 1e-5f), 0.0f, 1.0f);
-                float hueShift = 0.0f;
-                float hslSatScale = 1.0f;
-                float lTarget = lm;
-
-                if (u.color0.x != 0 && u.flags2.x != 0) {
-                    float pos = hue * (512.0f / 360.0f);
-                    int i0 = int(pos) & 511;
-                    float4 entry = mix(hueMixerLUT[i0], hueMixerLUT[(i0 + 1) & 511], pos - floor(pos));
-                    float satW = smoothstepC(0.0f, 0.15f, satHSV);
-                    hueShift = entry.x * satW;
-                    hslSatScale = entry.y;
-                    if (entry.z != 0.0f) {
-                        float gain = exp2(entry.z * satW * 0.85f);
-                        if (gain >= 1.0f) {
-                            float lifted = lm * gain;
-                            lTarget = clamp(lm + (lifted - lm) * (1.0f - lm * 0.55f), 0.0f, 1.0f);
-                        } else {
-                            lTarget = clamp(lm * gain, 0.0f, 1.0f);
-                        }
-                    }
-                }
-
-                float vibScale = 1.0f;
+            } else if (chroma > 1e-7f) {
+                // 1. Exact Adobe Vibrance (0xf2302c pos / 0xf231ac neg)
                 float vib = u.tone2.z;
-                if (vib != 0.0f) {
-                    if (vib > 0.0f) {
-                        float skinDist = min(abs(hue - 25.0f), 360.0f - abs(hue - 25.0f));
-                        float skinProtect = 1.0f - 0.60f * (1.0f - smoothstepC(0.0f, 32.0f, skinDist));
-                        vibScale = 1.0f + vib * 0.95f * pow(1.0f - satHSV, 1.35f) * skinProtect;
-                    } else {
-                        vibScale = 1.0f + vib * (0.55f + 0.20f * satHSV);
+                if (vib > 0.0f) {
+                    float minV = max(0.0f, mLo), maxV = max(0.0f, mHi);
+                    float diff = maxV - minV;
+                    if (diff > 1e-7f && maxV > 1e-7f) {
+                        float sat = diff / maxV;
+                        float hr = h + 1.0f;
+                        if (hr >= 6.0f) hr -= 6.0f;
+                        float skin = min(clamp(hr, 0.0f, 1.0f), clamp(1.0f - 4.0f * (hr - 1.5f), 0.0f, 1.0f)) * (1.0f - sat * sat);
+                        float vEff = vib * (1.0f - skin + vib * skin);
+                        float k = (5.0f / 6.0f) - 0.404762f * skin;
+                        float hProt = max(0.0f, 1.0f - minV);
+                        float sh0 = min(1.0f, 16.0f * maxV);
+                        float sh = sh0 * (2.0f - sh0);
+                        float s1 = sat * (1.0f - sat);
+                        float s2 = s1 * (2.0f - s1);
+                        float newMax = maxV * (1.0f + 0.25f * s2 * sh * vEff * max(0.0f, 1.0f - maxV));
+                        float denom = max(0.05f, 1.0f - k * vEff * hProt * sh * (1.0f - sat));
+                        mHi = newMax;
+                        mLo = max(0.0f, newMax * (1.0f - sat / denom));
+                    }
+                } else if (vib < 0.0f) {
+                    float minV = max(0.0f, mLo), maxV = max(0.0f, mHi);
+                    float diff = maxV - minV;
+                    if (diff > 1e-7f && maxV > 1e-7f) {
+                        float sat = diff / maxV;
+                        float sh0 = min(1.0f, 16.0f * maxV);
+                        float sh = sh0 * (2.0f - sh0);
+                        float s1 = sat * (1.0f - sat);
+                        float s2 = s1 * (2.0f - s1);
+                        float satMult = (1.0f + vib) + (-vib * sat * (0.5f * sat + 0.5f)) * sh;
+                        float newMax = maxV * (1.0f + sh * vib * s2 * max(0.0f, 1.0f - maxV));
+                        mHi = newMax;
+                        mLo = max(0.0f, newMax * (1.0f - (1.0f + 0.25f * vib) * sat * satMult));
                     }
                 }
 
-                float sat = u.tone2.w;
-                float globSatScale = sat >= 0.0f ? (1.0f + sat * 0.90f) : max(0.0f, 1.0f + sat);
-                float totalSat = max(0.0f, hslSatScale * vibScale * globSatScale);
-                if (totalSat <= 1e-5f) {
-                    rgb = float3(lTarget);
-                } else {
-                    float3 baseRGB = hueShift != 0.0f ? hueChromaToRGB(hue + hueShift, chroma, minVal) : rgb;
-                    float3 cv = baseRGB - float3(proPhotoLight(baseRGB));
-                    float kEff = min(totalSat, maxGamutChromaScale(lTarget, cv));
-                    rgb = clamp(float3(lTarget) + cv * kEff, 0.0f, 1.0f);
+                // 2. Exact Adobe 8-Band HSL Color Mixer (0xf22600)
+                if (u.color0.x != 0 && u.flags2.x != 0) {
+                    float4 entry = sampleHueLUT360(hueMixerLUT, h);
+                    float lumAdj = entry.z;
+                    if (lumAdj != 0.0f) {
+                        float c = clamp(mHi - mLo, 0.0f, 1.0f);
+                        c = c * (2.0f - c);
+                        c = c * (2.0f - c);
+                        c = c * (2.0f - c);
+                        float d = c * lumAdj;
+                        mLo = max(0.0f, mLo * (1.0f + d * max(0.0f, 1.0f - mLo)));
+                        mHi = max(0.0f, mHi * (1.0f + d * max(0.0f, 1.0f - mHi)));
+                        mLo = max(0.0f, mLo * (1.0f + d * (1.0f - clamp(mLo, 0.0f, 1.0f))));
+                        mHi = max(0.0f, mHi * (1.0f + d * (1.0f - clamp(mHi, 0.0f, 1.0f))));
+                    }
+                    if (entry.y != 0.0f) {
+                        applyMMHGSaturation(mLo, mHi, entry.y);
+                    }
+                    h += entry.x;
                 }
+
+                // 3. Global Saturation
+                if (u.tone2.w != 0.0f) {
+                    applyMMHGSaturation(mLo, mHi, u.tone2.w);
+                }
+
+                rgb = clamp(mmhgToRGB(mLo, mHi, h), 0.0f, 1.0f);
             }
         }
 
-        // 3-Way + Global Color Grading
+        // Exact Adobe `cr_stage_SplitTone` 3-Way + Global Color Grading (3x1D rational-remap LUTs)
         if (u.flags2.y != 0) {
-            float lg = clamp(proPhotoLight(rgb), 0.0f, 1.0f);
-            float pos = lg * 255.0f;
-            int i = min(254, int(pos));
-            float4 entry = mix(colorGradeLUT[i], colorGradeLUT[i + 1], pos - float(i));
-            float3 shift = entry.xyz;
-            float targetL = entry.w;
-            float3 graded;
-            if (abs(targetL - lg) > 1e-5f) {
-                if (lg > 1e-4f) {
-                    float3 cv = rgb - float3(lg);
-                    float kSat = (targetL <= lg)
-                        ? (targetL / lg)
-                        : min(targetL / lg, (targetL * (1.0f - targetL)) / max(1e-5f, lg * (1.0f - lg)));
-                    float kClamped = min(kSat, maxGamutChromaScale(targetL, cv));
-                    graded = float3(targetL) + cv * kClamped;
-                } else {
-                    graded = float3(targetL);
-                }
-            } else {
-                graded = rgb;
-            }
-            float3 combined = (graded - float3(targetL)) + shift;
-            float kMax = maxGamutChromaScale(targetL, combined);
-            rgb = clamp(float3(targetL) + combined * min(1.0f, kMax), 0.0f, 1.0f);
+            rgb = clamp(lookupRGB1024(colorGradeLUT, rgb), 0.0f, 1.0f);
         }
 
         // Post-Crop Vignette

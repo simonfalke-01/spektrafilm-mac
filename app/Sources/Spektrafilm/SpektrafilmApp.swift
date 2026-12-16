@@ -264,6 +264,8 @@ struct AppCommands: Commands {
 }
 
 struct SettingsView: View {
+    @Environment(\.dismiss) private var dismiss
+
     var body: some View {
         TabView {
             Tab("General", systemImage: "gearshape") {
@@ -276,6 +278,11 @@ struct SettingsView: View {
                     .frame(width: 500)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+        .background {
+            Button("") { dismiss() }
+                .keyboardShortcut(.cancelAction)
+                .hidden()
         }
     }
 }

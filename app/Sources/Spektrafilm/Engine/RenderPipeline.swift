@@ -8,10 +8,12 @@ final class RenderPipeline {
     private var opening: Task<Void,Never>?
     private var rendering: Task<Void,Never>?
     private var draft: Task<Void, Never>?
+    private var actualPixelsTask: Task<Void, Never>?
     private var cropPreviewTask: Task<Void, Never>?
     private var pendingDraft: (Look, SourceSettings, Bool)?
     private var thumbs: Task<Void,Never>?
     private var currentFrame: CGImage?
+    private var currentFrameIsActualPixels = false
     private var ready = false
     private var thumbnailsReady = false
     private(set) var currentGeneration = 0
@@ -23,12 +25,15 @@ final class RenderPipeline {
         guard let session = owner else { return }
         opening?.cancel()
         rendering?.cancel()
+        actualPixelsTask?.cancel()
+        actualPixelsTask = nil
         cancelDraft()
         cropPreviewTask?.cancel()
         thumbs?.cancel()
         ready = false
         thumbnailsReady = false
         currentFrame = nil
+        currentFrameIsActualPixels = false
         currentGeneration += 1
         session.renderStatus = .developing
         let source = session.sourceSettings, url = session.fileURL
@@ -36,6 +41,7 @@ final class RenderPipeline {
             do {
                 let result = try await renderer.open(url, source: source)
                 guard !Task.isCancelled, let self, let session else { return }
+                session.fullFrameSize = result.fullSize
                 session.original = NSImage(frameImage: result.original)
                 session.uncroppedOriginal = NSImage(frameImage: result.uncropped)
                 session.uncroppedSize = result.uncroppedSize
@@ -59,16 +65,20 @@ final class RenderPipeline {
         guard ready, let session = owner else { open(); return }
         opening?.cancel()
         rendering?.cancel()
+        actualPixelsTask?.cancel()
+        actualPixelsTask = nil
         cancelDraft()
         cropPreviewTask?.cancel()
         thumbs?.cancel()
         currentFrame = nil
+        currentFrameIsActualPixels = false
         currentGeneration += 1
         let source = session.sourceSettings
         opening = Task { [weak self, weak session, renderer] in
             do {
                 let result = try await renderer.reframe(source)
                 guard !Task.isCancelled, let self, let session else { return }
+                session.fullFrameSize = result.fullSize
                 session.original = NSImage(frameImage: result.original)
                 session.loupe = nil
                 session.halationLoupe = nil
@@ -93,10 +103,13 @@ final class RenderPipeline {
         }
         guard ready, let session = owner else { return }
         rendering?.cancel()
+        actualPixelsTask?.cancel()
+        actualPixelsTask = nil
         thumbs?.cancel()
         currentGeneration += 1
         let id = currentGeneration
         currentFrame = nil
+        currentFrameIsActualPixels = false
         session.detailTiles = [:]
         session.renderStatus = .refining
         var look = session.adjustments.look
@@ -154,6 +167,7 @@ final class RenderPipeline {
                     thumbnailsReady = true
                     scheduleThumbnails(look)
                 }
+                upgradeToActualPixelsIfNeeded()
             } catch is CancellationError {
                 return
             } catch {
@@ -187,8 +201,49 @@ final class RenderPipeline {
     }
 
     func liveExposureChanged() { adjustmentsChanged() }
-    func viewportChanged() { if owner?.loupeCenter == nil { loupeChanged() } }
-    func loupeChanged() { refreshLoupesNow() }
+    func viewportChanged() {
+        if owner?.loupeCenter == nil { loupeChanged() }
+        upgradeToActualPixelsIfNeeded()
+    }
+    func loupeChanged() {
+        refreshLoupesNow()
+        upgradeToActualPixelsIfNeeded()
+    }
+
+    /// Lazily upgrades the displayed canvas to true 1:1 full sensor resolution whenever zoomed in
+    /// or inspecting full-resolution Grain/Halation loupes, keeping Fit-to-Window instant.
+    private func upgradeToActualPixelsIfNeeded() {
+        guard ready, let session = owner, currentFrame != nil, !currentFrameIsActualPixels else { return }
+        let needsFull = (!session.isFitting && session.zoomPercent >= 50)
+            || session.wantsLoupe || session.wantsHalationLoupe
+        guard needsFull else { return }
+        guard actualPixelsTask == nil else { return }
+        let id = currentGeneration
+        var look = session.adjustments.look
+        look.camera.compensationEV = session.displayedExposure
+        if !session.bypassedPostKeys.isEmpty {
+            for key in session.bypassedPostKeys {
+                look.post.values.removeValue(forKey: key)
+            }
+        }
+        let source = session.sourceSettings
+        let quality = exact
+        actualPixelsTask = Task { [weak self, weak session, renderer] in
+            defer { if self?.currentGeneration == id { self?.actualPixelsTask = nil } }
+            do {
+                let frame = try await renderer.render(look, source: source, pass: .actualPixels, exact: quality)
+                guard !Task.isCancelled, let self, let session, currentGeneration == id else { return }
+                currentFrame = frame
+                currentFrameIsActualPixels = true
+                session.show(frame, refined: true)
+                refreshLoupesNow()
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
+        }
+    }
 
     func prepareCropPreview() {
         guard ready, let session = owner else { return }

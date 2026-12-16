@@ -283,7 +283,7 @@ final class CanvasHostView: NSView {
     }
 
     private func imageSize() -> CGSize {
-        session.original?.size ?? session.rendered?.size ?? session.previewSize ?? CGSize(width: 3000, height: 2000)
+        session.fullFrameSize ?? session.original?.size ?? session.rendered?.size ?? session.previewSize ?? CGSize(width: 3000, height: 2000)
     }
 
     private func cgImage(_ image: NSImage?) -> CGImage? {

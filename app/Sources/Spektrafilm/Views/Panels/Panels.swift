@@ -242,9 +242,9 @@ private struct BaseSliders: View {
     var body: some View {
         SliderRow(title: "Density", value: $base.scale, range: 0...2, defaultValue: 1, format: .percent,
                   help: film ? "Scales film base orange-mask density." : "Scales paper base density.")
-        SliderRow(title: "Cyan", value: $base.cyan, range: 0...2, defaultValue: 1, format: .percent, style: .channel(ChannelChoice.red.color))
-        SliderRow(title: "Magenta", value: $base.magenta, range: 0...2, defaultValue: 1, format: .percent, style: .channel(ChannelChoice.green.color))
-        SliderRow(title: "Yellow", value: $base.yellow, range: 0...2, defaultValue: 1, format: .percent, style: .channel(ChannelChoice.blue.color))
+        SliderRow(title: "Cyan", value: $base.cyan, range: 0...2, defaultValue: 1, format: .percent, style: .channel(ChannelChoice.red.dyeColor))
+        SliderRow(title: "Magenta", value: $base.magenta, range: 0...2, defaultValue: 1, format: .percent, style: .channel(ChannelChoice.green.dyeColor))
+        SliderRow(title: "Yellow", value: $base.yellow, range: 0...2, defaultValue: 1, format: .percent, style: .channel(ChannelChoice.blue.dyeColor))
         if film {
             SliderRow(title: "Tilt", value: $base.tilt, range: -1...1, defaultValue: 0, format: .with(2, signed: true),
                       help: "Shifts spectral base density balance between blue and red wavelengths.")

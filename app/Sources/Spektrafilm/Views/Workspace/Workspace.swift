@@ -142,16 +142,12 @@ struct ToolPanel: View {
                     if !modules.isEmpty {
                         Menu {
                             ForEach(modules, id: \.id) { mod in
-                                let visible = session.showsModule(mod.id, active: mod.active)
-                                Button {
-                                    withAnimation(Motion.tactile) { session.toggleModule(mod.id) }
-                                } label: {
-                                    if visible {
-                                        Label(mod.title, systemImage: "checkmark")
-                                    } else {
-                                        Text(mod.title)
+                                Toggle(mod.title, isOn: Binding(
+                                    get: { session.showsModule(mod.id, active: mod.active) },
+                                    set: { _ in
+                                        withAnimation(Motion.tactile) { session.toggleModule(mod.id) }
                                     }
-                                }
+                                ))
                                 .disabled(mod.active && !session.shownModules.contains(mod.id))
                             }
                         } label: {

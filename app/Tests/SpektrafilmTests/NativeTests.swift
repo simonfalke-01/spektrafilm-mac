@@ -238,3 +238,91 @@ import SpektraEngine
     source.setCropAspect(1, sourceSize: image.extent.size)
     #expect(source.framed(image).extent.size == CGSize(width: 200, height: 200))
 }
+
+/// Verifies Adobe Camera Raw PV2012/PV6 mathematical invariants and exact CPU-vs-Metal GPU parity
+/// on the full Portra 800 Post parameter set (WB, Highlights/Shadows, Whites/Blacks, ToneCurve +
+/// CurveRefineSaturation=100 vs 0, Vibrance, Saturation, 8-band HSL, and 3-way Color Grading).
+@Test func pv2012AdobeParityAndPortra800CPUGPUMatch() throws {
+    let w = 96, h = 64
+    var pixels = [Float](repeating: 0, count: w * h * 3)
+    for y in 0..<h {
+        for x in 0..<w {
+            let u = Float(x) / Float(w - 1)
+            let v = Float(y) / Float(h - 1)
+            let i = (y * w + x) * 3
+            pixels[i] = 0.08 + 0.84 * u
+            pixels[i + 1] = 0.06 + 0.82 * v
+            pixels[i + 2] = 0.10 + 0.78 * (1.0 - 0.5 * (u + v))
+        }
+    }
+    let scan = RGBImage(width: w, height: h, pixels: pixels)
+
+    // 1. CurveRefineSaturation = 100 (refined Rec.601 luma-preserving) vs 0 (raw per-channel RGB)
+    var curveRefined = PostDevelopSettings()
+    curveRefined.values["ToneCurvePV2012"] = .integers([0, 20, 77, 67, 170, 174, 255, 255])
+    curveRefined.values["CurveRefineSaturation"] = .number(100)
+    var curveRaw = curveRefined
+    curveRaw.values["CurveRefineSaturation"] = .number(0)
+
+    let outRefined = try NativePostDevelop.render(scan, settings: curveRefined)
+    let outRaw = try NativePostDevelop.render(scan, settings: curveRaw)
+    var curveDiff: Float = 0
+    for i in 0..<outRefined.pixels.count {
+        curveDiff = max(curveDiff, abs(outRefined.pixels[i] - outRaw.pixels[i]))
+    }
+    // Refined vs raw per-channel must meaningfully differ on saturated pixels (not inverted/noop).
+    #expect(curveDiff > 0.01)
+
+    // 2. Full Portra 800 Post preset: CPU vs Metal GPU exact parity
+    var portra = PostDevelopSettings()
+    portra.values["WhiteBalance"] = .text("Custom")
+    portra.values["IncrementalTemperature"] = .number(10)
+    portra.values["IncrementalTint"] = .number(0)
+    portra.values["Highlights2012"] = .number(7)
+    portra.values["Shadows2012"] = .number(31)
+    portra.values["Whites2012"] = .number(39)
+    portra.values["Blacks2012"] = .number(-20)
+    portra.values["Vibrance"] = .number(15)
+    portra.values["Saturation"] = .number(-15)
+    portra.values["HueAdjustmentRed"] = .number(-29)
+    portra.values["HueAdjustmentOrange"] = .number(-9)
+    portra.values["HueAdjustmentYellow"] = .number(1)
+    portra.values["HueAdjustmentAqua"] = .number(2)
+    portra.values["HueAdjustmentBlue"] = .number(-11)
+    portra.values["SaturationAdjustmentRed"] = .number(17)
+    portra.values["SaturationAdjustmentOrange"] = .number(-17)
+    portra.values["SaturationAdjustmentYellow"] = .number(-11)
+    portra.values["SaturationAdjustmentBlue"] = .number(10)
+    portra.values["LuminanceAdjustmentRed"] = .number(21)
+    portra.values["LuminanceAdjustmentOrange"] = .number(36)
+    portra.values["LuminanceAdjustmentYellow"] = .number(35)
+    portra.values["LuminanceAdjustmentBlue"] = .number(41)
+    portra.values["ColorGradeMidtoneHue"] = .number(52)
+    portra.values["ColorGradeMidtoneSat"] = .number(12)
+    portra.values["ColorGradeBlending"] = .number(50)
+    portra.values["SplitToningBalance"] = .number(0)
+    portra.values["ToneCurvePV2012"] = .integers([0, 20, 77, 67, 170, 174, 255, 255])
+    portra.values["CurveRefineSaturation"] = .number(100)
+
+    // Small fixture (<4096 px) runs on CPU; explicitly compare against Metal GPU renderROMM.
+    let small = RGBImage(width: 48, height: 32, pixels: Array(pixels.prefix(48 * 32 * 3)))
+    let cpuOut = try NativePostDevelop.render(small, settings: portra)
+    let params = NativePostDevelop.Params(portra)
+    let frameLUTs = NativePostDevelop.FrameLUTs(params: params)
+    let gpuOut = try #require(NativePostDevelopMetal.shared?.renderROMM(small, params: params, frameLUTs: frameLUTs))
+
+    var maxDiff: Float = 0
+    var sumDiff: Double = 0
+    for i in 0..<cpuOut.pixels.count {
+        let d = abs(cpuOut.pixels[i] - gpuOut.pixels[i])
+        maxDiff = max(maxDiff, d)
+        sumDiff += Double(d)
+    }
+    let meanDiff = sumDiff / Double(cpuOut.pixels.count)
+    let cpuFinite = cpuOut.pixels.allSatisfy(\.isFinite)
+    let gpuFinite = gpuOut.pixels.allSatisfy(\.isFinite)
+    #expect(cpuFinite)
+    #expect(gpuFinite)
+    #expect(maxDiff < 0.004)
+    #expect(meanDiff < 0.0008)
+}

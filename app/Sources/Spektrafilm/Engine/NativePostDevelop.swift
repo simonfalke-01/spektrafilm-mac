@@ -191,8 +191,11 @@ enum NativePostDevelop {
 
             let deltaMired: Double
             if settings.values["IncrementalTemperature"] != nil {
-                let inc = min(100.0, max(-100.0, finiteNumber("IncrementalTemperature")))
-                deltaMired = (inc / 100.0) * 115.0
+                // Exact Adobe Camera Raw (0x916b44) IncrementalTemperature -> Kelvin mapping:
+                // u = clamp(inc / 100, -1, 1), K = 50000 / (10 - 12u + 3u^2) (0 -> 5000K, +100 -> 50000K, -100 -> 2000K).
+                let u = min(1.0, max(-1.0, finiteNumber("IncrementalTemperature") / 100.0))
+                let kelvin = 50_000.0 / (10.0 - 12.0 * u + 3.0 * u * u)
+                deltaMired = (1_000_000.0 / 5000.0) - (1_000_000.0 / kelvin)
             } else if !isAsShot, wbMode.caseInsensitiveCompare("Custom") == .orderedSame,
                       settings.values["Temperature"] != nil {
                 let kelvin = min(50_000.0, max(2_000.0, finiteNumber("Temperature", 5500)))
@@ -201,20 +204,24 @@ enum NativePostDevelop {
                 deltaMired = 0
             }
 
-            let tintNorm: Double
+            let tintDuv: Double
             if settings.values["IncrementalTint"] != nil {
-                tintNorm = min(100.0, max(-100.0, finiteNumber("IncrementalTint"))) / 100.0
+                // Exact Adobe Camera Raw (0x917af0) IncrementalTint quadratic curve -> DNG Duv (150 / 3000 = 0.05).
+                let t = min(1.0, max(-1.0, finiteNumber("IncrementalTint") / 100.0))
+                let u = 0.5 * t * (1.0 + abs(t))
+                tintDuv = u * 0.05
             } else if !isAsShot, wbMode.caseInsensitiveCompare("Custom") == .orderedSame,
                       settings.values["Tint"] != nil {
-                tintNorm = min(150.0, max(-150.0, finiteNumber("Tint"))) / 100.0
+                let rawTint = min(150.0, max(-150.0, finiteNumber("Tint")))
+                tintDuv = rawTint / 3000.0
             } else {
-                tintNorm = 0
+                tintDuv = 0
             }
 
-            let wbOn = abs(deltaMired) > 1e-6 || abs(tintNorm) > 1e-6
+            let wbOn = abs(deltaMired) > 1e-6 || abs(tintDuv) > 1e-7
             self.wbActive = wbOn
             self.wbMatrix = wbOn
-                ? NativePostDevelop.bradfordWhiteBalanceMatrix(deltaMired: deltaMired, tintNorm: tintNorm)
+                ? NativePostDevelop.bradfordWhiteBalanceMatrix(deltaMired: deltaMired, tintDuv: tintDuv)
                 : matrix_identity_float3x3
 
             // Camera Calibration primary shifts (linear ProPhoto RGB, preserving D50 neutral axis).
@@ -466,7 +473,7 @@ enum NativePostDevelop {
 
     // MARK: - Bradford Chromatic Adaptation (ProPhoto RGB D50)
 
-    private static func bradfordWhiteBalanceMatrix(deltaMired: Double, tintNorm: Double) -> simd_float3x3 {
+    private static func bradfordWhiteBalanceMatrix(deltaMired: Double, tintDuv: Double) -> simd_float3x3 {
         // Exact ProPhoto RGB (ROMM RGB) D50 matrices matching SpektraEngine tables.json.
         let rgbToXYZ = simd_double3x3(rows: [
             SIMD3(0.7977, 0.1352, 0.0313),
@@ -509,7 +516,7 @@ enum NativePostDevelop {
         let nV = -du / normLen
 
         // Positive tint -> more magenta -> assumed source illuminant shifted toward green (+Duv).
-        let duv = tintNorm * 0.032
+        let duv = tintDuv
         let uSrc = uP + (u50 - u0) + duv * nU
         let vSrc = vP + (v50 - v0) + duv * nV
 
@@ -700,7 +707,7 @@ enum NativePostDevelop {
                                 rgb = luts.rommToMelissaFast(raw)
                             }
 
-                            if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites) }
+                            if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites, luts: luts) }
                             if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
                             if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
                             let enc = applyFinishingPixel(clamp01(rgb), x: x, y: y, width: width, height: height,
@@ -819,7 +826,7 @@ enum NativePostDevelop {
                                             highlights: params.highlights, shadows: params.shadows, luts: luts
                                         )
                                     }
-                                    if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites) }
+                                    if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites, luts: luts) }
                                     if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
                                     if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
                                     let enc = applyFinishingPixel(clamp01(rgb), x: x, y: y, width: width, height: height,
@@ -858,7 +865,7 @@ enum NativePostDevelop {
                                         highlights: params.highlights, shadows: params.shadows, luts: luts
                                     )
                                 }
-                                if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites) }
+                                if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites, luts: luts) }
                                 if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
                                 if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
                                 rgb = clamp01(rgb)
@@ -1004,7 +1011,7 @@ enum NativePostDevelop {
             rgb = SIMD3(lookup256(rLUT, rgb.x), lookup256(gLUT, rgb.y), lookup256(bLUT, rgb.z))
         }
         if params.colorActive {
-            rgb = applyColorMixerAndSaturation(rgb, params: params, hueLUT: frameLUTs.hueMixer)
+            rgb = applyColorMixerAndSaturation(rgb, params: params, luts: luts, hueLUT: frameLUTs.hueMixer)
         }
         if let gLUT = frameLUTs.colorGrade {
             rgb = applyColorGrade(rgb, lut: gLUT)
@@ -1289,29 +1296,31 @@ enum NativePostDevelop {
         return luts.encodeMelissa(simd_max(lin, .zero))
     }
 
+    /// Exact Adobe Camera Raw `cr_white_reduce_curve` (0x435e50/0x435f80) and
+    /// `cr_white_expand_pinned_curve` (0x436010) evaluated in linear ProPhoto RGB.
     @inline(__always)
-    private static func whitesCurve(_ x: Float, whites: Float) -> Float {
+    private static func whitesCurveLinear(_ x: Float, whites: Float) -> Float {
         if x <= 0 { return 0 }
-        let u = min(x, 1.0)
-        // Calibrated to Adobe cr_white_expand_curve / cr_white_reduce_curve in MelissaRGB.
-        let w = 0.22 + 0.78 * (u * u * (3.0 - 2.0 * u))
-        if whites >= 0 {
-            let scale = 1.0 / (1.0 - 0.38 * whites)
-            return x * (1.0 + (scale - 1.0) * w)
+        if whites < 0 {
+            let g = powf(1.7320508075688772, -whites)
+            let p = powf(min(x, 4.0), g)
+            return x + x * (p - x)
         } else {
-            return x * (1.0 + 0.28 * whites * w)
+            let wClip = max(0.35, 1.0 - 0.45 * whites)
+            let w2 = wClip * wClip
+            return min(1.0, (x / (x + 1.0)) * (1.0 + x / w2))
         }
     }
 
     @inline(__always)
-    private static func applyWhites(_ rgb: SIMD3<Float>, whites: Float) -> SIMD3<Float> {
-        let perChan = SIMD3(whitesCurve(rgb.x, whites: whites),
-                            whitesCurve(rgb.y, whites: whites),
-                            whitesCurve(rgb.z, whites: whites))
-        let l = max(0, proPhotoLight(rgb))
-        guard l > 1e-5 else { return perChan }
-        let lumScaled = rgb * (whitesCurve(l, whites: whites) / l)
-        return perChan * 0.5 + lumScaled * 0.5
+    private static func applyWhites(_ rgb: SIMD3<Float>, whites: Float, luts: TransferLUTs) -> SIMD3<Float> {
+        let lin = simd_max(luts.decodeMelissa(rgb), .zero)
+        let out = SIMD3(
+            whitesCurveLinear(lin.x, whites: whites),
+            whitesCurveLinear(lin.y, whites: whites),
+            whitesCurveLinear(lin.z, whites: whites)
+        )
+        return luts.encodeMelissa(simd_max(out, .zero))
     }
 
     private static func makeBlacksLUT(_ blacks: Float) -> [Float] {
@@ -1358,14 +1367,14 @@ enum NativePostDevelop {
         return SIMD3(eval(rgb.x), eval(rgb.y), eval(rgb.z))
     }
 
-    /// PV2012 S-curve in MelissaRGB pivoting at 18% linear gray (`0.461` MelissaRGB),
-    /// strictly monotonic and anchored at 0 and 1.
+    /// Exact Adobe Camera Raw `cr_curve_contrast` (0x954a14 / 0x94f5e0) in MelissaRGB
+    /// pivoting at 18% linear gray (`0.461` sRGB TRC), with exact `k = contrast * 0.095`.
     private static func makeContrastLUT(_ contrast: Float) -> [Float] {
         let n = 1024
         let pivot = 0.461
         let gammaP = log(0.5) / log(pivot)
         let invGammaP = 1.0 / gammaP
-        let k = exp2(Double(contrast) * 0.80)
+        let k = Double(contrast) * 0.095
 
         var lut = [Float](repeating: 0, count: n + 1)
         lut[0] = 0
@@ -1373,9 +1382,15 @@ enum NativePostDevelop {
         for i in 1..<n {
             let x = Double(i) / Double(n)
             let u = pow(x, gammaP)
-            let uOut = u <= 0.5
-                ? 0.5 * pow(2.0 * u, k)
-                : 1.0 - 0.5 * pow(2.0 * (1.0 - u), k)
+            let delta: Double
+            if u > 0.5 {
+                let t = 4.0 * (u - 0.75)
+                delta = 1.0 - t * t
+            } else {
+                let t = 4.0 * (u - 0.25)
+                delta = t * t - 1.0
+            }
+            let uOut = min(1.0, max(0.0, u + k * delta))
             lut[i] = Float(min(1.0, max(0.0, pow(uOut, invGammaP))))
         }
         return lut
@@ -1400,11 +1415,7 @@ enum NativePostDevelop {
     @inline(__always)
     private static func applyContrast(_ rgb: SIMD3<Float>, lut: [Float]) -> SIMD3<Float> {
         let c = clamp01(rgb)
-        let perChan = SIMD3(lookup1024(lut, c.x), lookup1024(lut, c.y), lookup1024(lut, c.z))
-        let l = proPhotoLight(c)
-        guard l > 1e-5 else { return perChan }
-        let lumScaled = clamp01(c * (lookup1024(lut, l) / l))
-        return perChan * 0.65 + lumScaled * 0.35
+        return applyCurveRefined(c, lut: lut, refine: 1.0)
     }
 
     // MARK: - Parametric + Point Tone Curve + CurveRefineSaturation
@@ -1451,248 +1462,496 @@ enum NativePostDevelop {
         return lut
     }
 
+    /// Exact Adobe Camera Raw `cr_stage_rgb_tone` (0xf4d498) CurveRefineSaturation kernel:
+    /// - `refine == 0` (`CurveRefineSaturation = 0`): raw per-channel RGB curve.
+    /// - `refine == 1` (`CurveRefineSaturation = 100`): Rec.601 (`0.30 R + 0.59 G + 0.11 B`)
+    ///   luminance-preserving shift with gamut clamping toward target luminance.
     @inline(__always)
-    private static func applyMasterCurve(_ rgb: SIMD3<Float>, lut: [Float], refine: Float) -> SIMD3<Float> {
+    private static func applyCurveRefined(_ rgb: SIMD3<Float>, lut: [Float], refine: Float) -> SIMD3<Float> {
         let curved = SIMD3(lookup1024(lut, rgb.x), lookup1024(lut, rgb.y), lookup1024(lut, rgb.z))
-        if refine >= 0.9999 { return curved }
+        if refine <= 1e-4 { return curved }
 
-        let l = proPhotoLight(rgb)
-        let lTarget = lookup1024(lut, l)
-        let chromaVec = rgb - SIMD3(repeating: l)
-        let preserved: SIMD3<Float>
+        let lumBefore = 0.30 * rgb.x + 0.59 * rgb.y + 0.11 * rgb.z
+        let lumAfter = 0.30 * curved.x + 0.59 * curved.y + 0.11 * curved.z
+        let delta = lumAfter - lumBefore
+        var p = rgb + SIMD3(repeating: delta)
 
-        if lTarget <= 1e-5 {
-            preserved = .zero
-        } else if lTarget >= 1.0 - 1e-5 {
-            preserved = SIMD3(repeating: 1.0)
-        } else if l <= 1e-5 || l >= 1.0 - 1e-5 {
-            preserved = SIMD3(repeating: lTarget)
-        } else {
-            let kSat: Float = lTarget <= l
-                ? (lTarget / l)
-                : min(lTarget / l, (lTarget * (1.0 - lTarget)) / max(1e-5, l * (1.0 - l)))
-            let kClamped = min(kSat, maxGamutChromaScale(luma: lTarget, chromaVec: chromaVec))
-            preserved = clamp01(SIMD3(repeating: lTarget) + chromaVec * kClamped)
+        let minP = min(p.x, min(p.y, p.z))
+        if minP < 0 {
+            let denom = lumAfter - minP
+            let s = denom > 1e-7 ? (lumAfter / denom) : 0
+            p = SIMD3(repeating: lumAfter) + (p - SIMD3(repeating: lumAfter)) * s
+        }
+        let maxP = max(p.x, max(p.y, p.z))
+        if maxP > 1 {
+            let denom = maxP - lumAfter
+            let s = denom > 1e-7 ? ((1.0 - lumAfter) / denom) : 0
+            p = SIMD3(repeating: lumAfter) + (p - SIMD3(repeating: lumAfter)) * s
         }
 
-        return preserved + (curved - preserved) * refine
+        if refine >= 0.9999 { return clamp01(p) }
+        return clamp01(curved + (p - curved) * refine)
     }
 
-    // MARK: - 8-Band HSL Color Mixer, B&W GrayMixer, Vibrance & Saturation
+    @inline(__always)
+    private static func applyMasterCurve(_ rgb: SIMD3<Float>, lut: [Float], refine: Float) -> SIMD3<Float> {
+        applyCurveRefined(rgb, lut: lut, refine: refine)
+    }
 
-    /// Builds a 512-entry hue LUT with exact Partition of Unity between adjacent Lightroom bands:
-    /// Red (0°), Orange (30°), Yellow (60°), Green (120°), Aqua (180°), Blue (240°), Purple (280°), Magenta (320°).
-    /// Layout: `.x = hueShiftDeg`, `.y = satFactor`, `.z = lumShift`, `.w = grayShift`.
-    private static func makeHueMixerLUT(bands: [SIMD3<Float>], grayMixer: [Float]) -> [SIMD4<Float>] {
-        let centers: [Float] = [0, 30, 60, 120, 180, 240, 280, 320]
-        let posTravel: [Float] = [28, 28, 45, 45, 45, 36, 36, 36]
-        let negTravel: [Float] = [36, 28, 28, 45, 45, 45, 36, 36]
+    // MARK: - Exact Adobe Camera Raw MMHG, Vibrance, Saturation & 8-Band HSL Color Mixer
 
-        let n = 512
-        var lut = [SIMD4<Float>](repeating: SIMD4(0, 1, 0, 0), count: n)
+    /// Solves a periodic Fritsch-Carlson monotone cubic Hermite spline across `[0, 360]`
+    /// matching Adobe's `0x6ffe6c` 360-entry periodic HSL table builder.
+    private static func samplePeriodicSpline360(xs: [Double], ys: [Double]) -> [Float] {
+        let count = xs.count
+        var xExt = [Double]()
+        var yExt = [Double]()
+        xExt.reserveCapacity(count + 4)
+        yExt.reserveCapacity(count + 4)
+        xExt.append(xs[count - 2] - 360.0); yExt.append(ys[count - 2])
+        xExt.append(xs[count - 1] - 360.0); yExt.append(ys[count - 1])
+        for i in 0..<count { xExt.append(xs[i]); yExt.append(ys[i]) }
+        xExt.append(xs[0] + 360.0); yExt.append(ys[0])
+        xExt.append(xs[1] + 360.0); yExt.append(ys[1])
 
-        for idx in 0..<n {
-            let h = Float(idx) * (360.0 / Float(n))
-            var i = 7
-            for k in 0..<7 where h >= centers[k] && h < centers[k + 1] {
-                i = k
-                break
+        let m = xExt.count
+        var h = [Double](repeating: 1, count: m - 1)
+        var d = [Double](repeating: 0, count: m - 1)
+        for i in 0..<(m - 1) {
+            h[i] = max(1e-6, xExt[i + 1] - xExt[i])
+            d[i] = (yExt[i + 1] - yExt[i]) / h[i]
+        }
+        var tang = [Double](repeating: 0, count: m)
+        for i in 1..<(m - 1) {
+            if d[i - 1] * d[i] <= 0 {
+                tang[i] = 0
+            } else {
+                let w1 = 2 * h[i] + h[i - 1]
+                let w2 = h[i] + 2 * h[i - 1]
+                tang[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
             }
+        }
+
+        var out = [Float](repeating: 0, count: 361)
+        for deg in 0...360 {
+            let x = Double(deg)
+            var seg = 2
+            while seg < m - 2 && xExt[seg + 1] < x { seg += 1 }
+            let dx = h[seg]
+            let t = min(1.0, max(0.0, (x - xExt[seg]) / dx))
+            let t2 = t * t
+            let t3 = t2 * t
+            let h00 = 2 * t3 - 3 * t2 + 1
+            let h10 = t3 - 2 * t2 + t
+            let h01 = -2 * t3 + 3 * t2
+            let h11 = t3 - t2
+            out[deg] = Float(h00 * yExt[seg] + h10 * dx * tang[seg] + h01 * yExt[seg + 1] + h11 * dx * tang[seg + 1])
+        }
+        out[360] = out[0]
+        return out
+    }
+
+    /// Exact Adobe Camera Raw `0x6ff850` + `0x4c167c` 361-entry periodic HSL LUT in ProPhoto/MelissaRGB:
+    /// Exact 8 hue centers: Red (0°), Orange (30°), Yellow (55°), Green (95°), Aqua (160°), Blue (230°), Purple (275°), Magenta (330°).
+    /// Layout: `.x = hueShiftSextant`, `.y = satAdj (-1...1)`, `.z = lumAdj (-1...1)`, `.w = grayAdj (-1...1)`.
+    private static func makeHueMixerLUT(bands: [SIMD3<Float>], grayMixer: [Float]) -> [SIMD4<Float>] {
+        let centers: [Double] = [0, 30, 55, 95, 160, 230, 275, 330]
+        var hueYs = [Double](repeating: 0, count: 8)
+        var satYs = [Double](repeating: 0, count: 8)
+        var lumYs = [Double](repeating: 0, count: 8)
+        var grayYs = [Double](repeating: 0, count: 8)
+
+        for i in 0..<8 {
+            let prev = (i + 7) & 7
             let next = (i + 1) & 7
-            let hLo = centers[i]
-            let hHi: Float = (i == 7) ? 360.0 : centers[next]
-            let t = (h - hLo) / (hHi - hLo)
-            let wNext = t * t * (3.0 - 2.0 * t)
-            let wCurr = 1.0 - wNext
+            let gapPos = (centers[next] - centers[i] + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let gapNeg = (centers[i] - centers[prev] + 360.0).truncatingRemainder(dividingBy: 360.0)
+            let hAdj = Double(bands[i].x)
+            // Exact Adobe 0x4c167c: maxShiftDeg = max(30.0, 0.9 * neighborGap), converted to [0, 6] sextants (/ 60.0).
+            let gap = hAdj >= 0 ? gapPos : gapNeg
+            let maxShift = max(30.0, 0.9 * gap)
+            hueYs[i] = hAdj * maxShift / 60.0
+            satYs[i] = Double(bands[i].y)
+            lumYs[i] = Double(bands[i].z)
+            grayYs[i] = Double(grayMixer[i])
+        }
 
-            let bCurr = bands[i]
-            let bNext = bands[next]
-            let dhCurr = bCurr.x >= 0 ? bCurr.x * posTravel[i] : bCurr.x * negTravel[i]
-            let dhNext = bNext.x >= 0 ? bNext.x * posTravel[next] : bNext.x * negTravel[next]
-            let deltaHue = wCurr * dhCurr + wNext * dhNext
+        let hTab = samplePeriodicSpline360(xs: centers, ys: hueYs)
+        let sTab = samplePeriodicSpline360(xs: centers, ys: satYs)
+        let lTab = samplePeriodicSpline360(xs: centers, ys: lumYs)
+        let gTab = samplePeriodicSpline360(xs: centers, ys: grayYs)
 
-            let satMix = wCurr * bCurr.y + wNext * bNext.y
-            let satFactor: Float = satMix >= 0 ? (1.0 + satMix * 0.85) : max(0, 1.0 + satMix)
-
-            let lumMix = wCurr * bCurr.z + wNext * bNext.z
-            let grayMix = wCurr * grayMixer[i] + wNext * grayMixer[next]
-            lut[idx] = SIMD4(deltaHue, satFactor, lumMix, grayMix)
+        var lut = [SIMD4<Float>](repeating: .zero, count: 361)
+        for i in 0...360 {
+            lut[i] = SIMD4(hTab[i], sTab[i], lTab[i], gTab[i])
         }
         return lut
     }
 
     @inline(__always)
-    private static func sampleHueLUT(_ lut: [SIMD4<Float>], hue: Float) -> SIMD4<Float> {
-        let pos = hue * (512.0 / 360.0)
-        let i0 = Int(pos) & 511
-        let i1 = (i0 + 1) & 511
-        return lut[i0] + (lut[i1] - lut[i0]) * (pos - floorf(pos))
+    private static func sampleHueLUT360(_ lut: [SIMD4<Float>], hueSextant: Float) -> SIMD4<Float> {
+        var h = hueSextant.truncatingRemainder(dividingBy: 6.0)
+        if h < 0 { h += 6.0 }
+        let pos = h * 60.0
+        let i0 = min(359, max(0, Int(pos)))
+        return lut[i0] + (lut[i0 + 1] - lut[i0]) * (pos - Float(i0))
+    }
+
+    /// Exact Adobe Camera Raw PV6 `RGB -> MMHG` (`0xf216f4`, `c = 0.5`).
+    /// Returns `(mLo, mHi, H in [0, 6], chroma = mHi - mLo)`.
+    @inline(__always)
+    private static func rgbToMMHG(_ rgb: SIMD3<Float>) -> SIMD4<Float> {
+        let r = max(0, rgb.x), g = max(0, rgb.y), b = max(0, rgb.z)
+        let hi = max(r, max(g, b))
+        let lo = min(r, min(g, b))
+        let delta = hi - lo
+        if delta <= 1e-7 { return SIMD4(lo, hi, 0, 0) }
+        let mid = r + g + b - hi - lo
+        let t = (mid - lo) / delta
+
+        let h: Float
+        if r >= g && g >= b { h = t }
+        else if g > r && r >= b { h = 2.0 - t }
+        else if g >= b && b > r { h = 2.0 + t }
+        else if b > g && g > r { h = 4.0 - t }
+        else if b > r && r >= g { h = 4.0 + t }
+        else { h = 6.0 - t }
+
+        let mHi = hi + 0.5 * t * t * (mid - hi)
+        let mLo = lo + 0.5 * (1.0 - t) * (1.0 - t) * (mid - lo)
+        return SIMD4(mLo, mHi, h >= 6.0 ? 0 : h, mHi - mLo)
+    }
+
+    /// Exact Adobe Camera Raw PV6 `MMHG -> RGB` (`0xf21e7c`, exact algebraic inverse of `rgbToMMHG`).
+    @inline(__always)
+    private static func mmhgToRGB(mLo: Float, mHi: Float, hue: Float) -> SIMD3<Float> {
+        var h = hue.truncatingRemainder(dividingBy: 6.0)
+        if h < 0 { h += 6.0 }
+        let sextant = min(5, max(0, Int(h)))
+        let frac = h - Float(sextant)
+        let t: Float = (sextant & 1) == 0 ? frac : (1.0 - frac)
+
+        let t2 = t * t
+        let t3 = t2 * t
+        let denom = 1.0 / (t2 - t + 2.0)
+        let hi = clamp01(((t2 * (t - 1.0)) * mLo - (t3 - 2.0 * t2 + t - 2.0) * mHi) * denom)
+        let lo = clamp01(((t3 - t2 + 2.0) * mLo - (t * (t - 1.0) * (t - 1.0)) * mHi) * denom)
+        let mid = lo + t * (hi - lo)
+
+        switch sextant {
+        case 0: return SIMD3(hi, mid, lo)
+        case 1: return SIMD3(mid, hi, lo)
+        case 2: return SIMD3(lo, hi, mid)
+        case 3: return SIMD3(lo, mid, hi)
+        case 4: return SIMD3(mid, lo, hi)
+        default: return SIMD3(hi, lo, mid)
+        }
+    }
+
+    @inline(__always)
+    private static func applyMMHGSaturation(mLo: inout Float, mHi: inout Float, satAdj: Float) {
+        if satAdj < 0 {
+            let mid = 0.5 * (mLo + mHi)
+            mLo += satAdj * (mLo - mid)
+            mHi += satAdj * (mHi - mid)
+        } else if satAdj > 0 && mHi > 1e-7 {
+            let sat = max(0, (mHi - mLo) / mHi)
+            let hProt = max(0, 1.0 - mLo)
+            let sh0 = min(1.0, 16.0 * mHi)
+            let sh = sh0 * (2.0 - sh0)
+            let denom = max(0.05, 1.0 - (5.0 / 6.0) * satAdj * hProt * sh * (1.0 - sat))
+            mLo = max(0, mHi * (1.0 - sat / denom))
+        }
     }
 
     @inline(__always)
     private static func applyColorMixerAndSaturation(
         _ rgb: SIMD3<Float>,
         params: Params,
+        luts: TransferLUTs,
         hueLUT: [SIMD4<Float>]?
     ) -> SIMD3<Float> {
-        let l = proPhotoLight(rgb)
-        let maxVal = max(rgb.x, max(rgb.y, rgb.z))
-        let minVal = min(rgb.x, min(rgb.y, rgb.z))
-        let chroma = maxVal - minVal
+        let mmhg = rgbToMMHG(rgb)
+        var mLo = mmhg.x
+        var mHi = mmhg.y
+        var h = mmhg.z
+        let chroma = mmhg.w
 
         if params.monochrome {
-            var bw = l
+            var bw = proPhotoLight(rgb)
             if params.grayMixerActive, chroma > 1e-5, let hLUT = hueLUT {
-                let hue = rgbToHue(rgb, maxVal: maxVal, chroma: chroma)
-                let grayMix = sampleHueLUT(hLUT, hue: hue).w
+                let grayMix = sampleHueLUT360(hLUT, hueSextant: h).w
                 if grayMix != 0 {
-                    let satWeight = smoothstep(0.0, 0.30, chroma / max(maxVal, 1e-5))
-                    let dG = grayMix * satWeight * 0.50
-                    bw = dG >= 0
-                        ? clamp01(bw + dG * (1.0 - bw) * smoothstep(0.0, 0.12, bw))
-                        : clamp01(bw * (1.0 + dG * 0.85))
+                    let c = clamp01(chroma)
+                    let c1 = c * (2.0 - c)
+                    let c2 = c1 * (2.0 - c1)
+                    let c3 = c2 * (2.0 - c2)
+                    let d = c3 * grayMix * 0.55
+                    bw = clamp01(bw * (1.0 + d * max(0, 1.0 - bw)))
                 }
             }
             return SIMD3(repeating: clamp01(bw))
         }
 
-        guard chroma > 1e-5 else { return rgb }
+        guard chroma > 1e-7 else { return rgb }
 
-        let hue = rgbToHue(rgb, maxVal: maxVal, chroma: chroma)
-        let satHSV = clamp01(chroma / max(maxVal, 1e-5))
+        // 1. Exact Adobe Camera Raw Vibrance (`0xf2302c` pos / `0xf231ac` neg) in MMHG.
+        let vib = params.vibrance
+        if vib > 0 {
+            let minV = max(0, mLo)
+            let maxV = max(0, mHi)
+            let diff = maxV - minV
+            if diff > 1e-7 && maxV > 1e-7 {
+                let sat = diff / maxV
+                var hr = h + 1.0
+                if hr >= 6.0 { hr -= 6.0 }
+                let w1 = clamp01(hr)
+                let w2 = clamp01(1.0 - 4.0 * (hr - 1.5))
+                let skin = min(w1, w2) * (1.0 - sat * sat)
+                let vEff = vib * (1.0 - skin + vib * skin)
+                let k: Float = (5.0 / 6.0) - 0.404762 * skin
+                let hProt = max(0, 1.0 - minV)
+                let sh0 = min(1.0, 16.0 * maxV)
+                let sh = sh0 * (2.0 - sh0)
+                let s1 = sat * (1.0 - sat)
+                let s2 = s1 * (2.0 - s1)
+                let newMax = maxV * (1.0 + 0.25 * s2 * sh * vEff * max(0, 1.0 - maxV))
+                let denom = max(0.05, 1.0 - k * vEff * hProt * sh * (1.0 - sat))
+                mHi = newMax
+                mLo = max(0, newMax * (1.0 - sat / denom))
+            }
+        } else if vib < 0 {
+            let minV = max(0, mLo)
+            let maxV = max(0, mHi)
+            let diff = maxV - minV
+            if diff > 1e-7 && maxV > 1e-7 {
+                let sat = diff / maxV
+                let sh0 = min(1.0, 16.0 * maxV)
+                let sh = sh0 * (2.0 - sh0)
+                let s1 = sat * (1.0 - sat)
+                let s2 = s1 * (2.0 - s1)
+                let satMult = (1.0 + vib) + (-vib * sat * (0.5 * sat + 0.5)) * sh
+                let newMax = maxV * (1.0 + sh * vib * s2 * max(0, 1.0 - maxV))
+                mHi = newMax
+                mLo = max(0, newMax * (1.0 - (1.0 + 0.25 * vib) * sat * satMult))
+            }
+        }
 
-        var hueShift: Float = 0
-        var hslSatScale: Float = 1
-        var lTarget = l
-
+        // 2. Exact Adobe Camera Raw 8-Band HSL Color Mixer (`0xf22600`).
         if params.hslActive, let hLUT = hueLUT {
-            let entry = sampleHueLUT(hLUT, hue: hue)
-            // Earlier chroma onset so subtle skin/sky tones respond like Lightroom's cr_hsl_tuner.
-            let satWeight = smoothstep(0.0, 0.15, satHSV)
-            hueShift = entry.x * satWeight
-            hslSatScale = entry.y
-            let lumMix = entry.z
-            if lumMix != 0 {
-                // Multiplicative stop-like luminance shift with highlight shoulder protection.
-                let gain = exp2f(lumMix * satWeight * 0.85)
-                if gain >= 1.0 {
-                    let lifted = l * gain
-                    lTarget = clamp01(l + (lifted - l) * (1.0 - l * 0.55))
-                } else {
-                    lTarget = clamp01(l * gain)
-                }
+            let entry = sampleHueLUT360(hLUT, hueSextant: h)
+            let lumAdj = entry.z
+            if lumAdj != 0 {
+                var c = clamp01(mHi - mLo)
+                c = c * (2.0 - c)
+                c = c * (2.0 - c)
+                c = c * (2.0 - c)
+                let d = c * lumAdj
+                mLo = max(0, mLo * (1.0 + d * max(0, 1.0 - mLo)))
+                mHi = max(0, mHi * (1.0 + d * max(0, 1.0 - mHi)))
+                mLo = max(0, mLo * (1.0 + d * (1.0 - clamp01(mLo))))
+                mHi = max(0, mHi * (1.0 + d * (1.0 - clamp01(mHi))))
             }
+            if entry.y != 0 {
+                applyMMHGSaturation(mLo: &mLo, mHi: &mHi, satAdj: entry.y)
+            }
+            h += entry.x
         }
 
-        var vibScale: Float = 1
-        if params.vibrance != 0 {
-            let v = params.vibrance
-            if v > 0 {
-                let skinDist = min(abs(hue - 25.0), 360.0 - abs(hue - 25.0))
-                let skinProtect = 1.0 - 0.60 * (1.0 - smoothstep(0.0, 32.0, skinDist))
-                vibScale = 1.0 + v * 0.95 * powf(1.0 - satHSV, 1.35) * skinProtect
-            } else {
-                vibScale = 1.0 + v * (0.55 + 0.20 * satHSV)
-            }
+        // 3. Global Saturation using the exact same MMHG saturation operator.
+        if params.saturation != 0 {
+            applyMMHGSaturation(mLo: &mLo, mHi: &mHi, satAdj: params.saturation)
         }
 
-        let globSatScale: Float = params.saturation >= 0
-            ? (1.0 + params.saturation * 0.90)
-            : max(0, 1.0 + params.saturation)
-
-        let totalSat = max(0, hslSatScale * vibScale * globSatScale)
-        if totalSat <= 1e-5 { return SIMD3(repeating: lTarget) }
-
-        let baseRGB = hueShift != 0
-            ? hueChromaToRGB(hue: hue + hueShift, chroma: chroma, minimum: minVal)
-            : rgb
-        let chromaVec = baseRGB - SIMD3(repeating: proPhotoLight(baseRGB))
-        let kEff = min(totalSat, maxGamutChromaScale(luma: lTarget, chromaVec: chromaVec))
-        return clamp01(SIMD3(repeating: lTarget) + chromaVec * kEff)
+        return clamp01(mmhgToRGB(mLo: mLo, mHi: mHi, hue: h))
     }
 
-    // MARK: - Lightroom 3-Way + Global Color Grading
+    // MARK: - Exact Adobe Camera Raw `cr_stage_SplitTone` / `cr_split_tone_function` Color Grading
 
+    /// Exact Adobe `0x8f43cc` wheel-hue -> ProPhoto-luminance-preserving RGB gains (`0.2880859375 R + 0.7119140625 G = 1`).
+    private static func adobeWheelRGB(hueDeg: Double, sat01: Double, lo: Double, hi: Double, invert: Bool) -> SIMD3<Double> {
+        var h = hueDeg.truncatingRemainder(dividingBy: 360.0)
+        if h < 0 { h += 360.0 }
+        let d1Raw = (hi - lo) * sat01
+        let d1 = invert ? -d1Raw : d1Raw
+
+        let wR = 0.2880859375
+        let wG = 0.7119140625
+
+        func solveBase(_ w: Double) -> Double {
+            let b0 = min(hi, max(lo, 1.0 - d1 * w))
+            return min(hi - d1, max(lo - d1, b0))
+        }
+
+        if h < 60.0 {
+            let t = h / 60.0
+            let base = solveBase(wR + wG * t)
+            return SIMD3(base + d1, base + d1 * t, base)
+        } else if h < 120.0 {
+            let t = (120.0 - h) / 60.0
+            let base = solveBase(wG + wR * t)
+            return SIMD3(base + d1 * t, base + d1, base)
+        } else if h < 180.0 {
+            let t = (h - 120.0) / 60.0
+            let base = solveBase(wG)
+            return SIMD3(base, base + d1, base + d1 * t)
+        } else if h < 240.0 {
+            let t = (240.0 - h) / 60.0
+            let base = solveBase(wG * t)
+            return SIMD3(base, base + d1 * t, base + d1)
+        } else if h < 300.0 {
+            let t = (h - 240.0) / 60.0
+            let base = solveBase(wR * t)
+            return SIMD3(base + d1 * t, base, base + d1)
+        } else {
+            let t = (360.0 - h) / 60.0
+            let base = solveBase(wR)
+            return SIMD3(base + d1, base, base + d1 * t)
+        }
+    }
+
+    /// Builds a 1025-entry 3×1D per-channel LUT in MelissaRGB implementing Adobe Camera Raw's
+    /// exact `cr_split_tone_function` (`0x8f4114`, `0x8f49a4`, `0x8f5020`).
     private static func makeColorGradeLUT(
         grades: [GradeWheel],
         blending: Float,
         balance: Float
     ) -> [SIMD4<Float>] {
-        let tints: [SIMD3<Float>] = grades.map { wheel in
-            let pure = hueChromaToRGB(hue: wheel.hue, chroma: 1, minimum: 0)
-            return pure - SIMD3(repeating: proPhotoLight(pure))
+        @inline(__always) func rational(_ x: Double, _ k: Double) -> Double {
+            let kx = k * x
+            return kx / max(1e-12, kx + 1.0 - x)
+        }
+        @inline(__always) func invRational(_ y: Double, _ k: Double) -> Double {
+            let yk = y / max(1e-12, k)
+            return yk / max(1e-12, yk + 1.0 - y)
+        }
+        @inline(__always) func srgbEnc(_ x: Double) -> Double {
+            if x <= 0 { return 0 }
+            if x <= 0.0031308 { return 12.92 * x }
+            return 1.055 * pow(x, 1.0 / 2.4) - 0.055
+        }
+        @inline(__always) func srgbDec(_ v: Double) -> Double {
+            if v <= 0 { return 0 }
+            if v <= 0.04045 { return v / 12.92 }
+            return pow((v + 0.055) / 1.055, 2.4)
         }
 
-        let balGamma = exp2f(-balance * 1.15)
-        let spread = 0.06 + blending * 0.44
-        let sLo = max(0.0, 0.35 - spread)
-        let sHi = min(1.0, 0.35 + spread)
-        let hLo = max(0.0, 0.65 - spread)
-        let hHi = min(1.0, 0.65 + spread)
+        // Exact Adobe 0x8f4114 wheel parameters
+        let sGain = adobeWheelRGB(hueDeg: Double(grades[0].hue), sat01: Double(grades[0].sat), lo: 0.05, hi: 2.5, invert: false)
+        let hRaw = adobeWheelRGB(hueDeg: Double(grades[2].hue), sat01: Double(grades[2].sat), lo: 0.2, hi: 2.5, invert: true)
+        let hGain = SIMD3<Double>(repeating: 3.0) - hRaw
 
-        var lut = [SIMD4<Float>](repeating: .zero, count: 256)
-        for i in 0..<256 {
-            let l = Float(i) / 255.0
-            let lBal = l > 0 ? powf(l, balGamma) : 0
+        // Midtone & Global color offsets in [-1, 1] scaled by sat01 (exact 0x8f41c0 / 0x8f4208 -> 0x8f43cc)
+        func centeredWheel(_ wheel: GradeWheel) -> SIMD3<Double> {
+            let raw = adobeWheelRGB(hueDeg: Double(wheel.hue), sat01: 1.0, lo: -1.0, hi: 1.0, invert: false)
+            let y = 0.2880859375 * raw.x + 0.7119140625 * raw.y
+            return (raw - SIMD3(repeating: y)) * Double(wheel.sat)
+        }
+        let mColor = centeredWheel(grades[1])
+        let gColor = centeredWheel(grades[3])
 
-            let wShadow = 1.0 - smoothstep(sLo, sHi, lBal)
-            let wHighlight = smoothstep(hLo, hHi, lBal)
-            let wMidStrict = max(0.0, 1.0 - wShadow - wHighlight)
-            let wMidBroad = 4.0 * lBal * (1.0 - lBal)
-            let wMidtone = wMidStrict * (1.0 - blending * 0.5) + wMidBroad * (blending * 0.5)
+        let bal = min(1.0, max(-1.0, Double(-balance)))
+        let balDamp = 1.0 - abs(bal) * 0.85
+        var sLum = Double(grades[0].lum)
+        if sLum > 0 { sLum *= 0.70 * (bal < 0 ? balDamp : 1.0) }
+        var hLum = Double(grades[2].lum)
+        if hLum < 0 { hLum *= 0.70 * (bal > 0 ? balDamp : 1.0) }
+        let mLum = Double(grades[1].lum)
+        let gLum = Double(grades[3].lum)
 
-            let envS = 0.12 + 0.88 * smoothstep(0.0, 0.10, l)
-            let envH = 0.12 + 0.88 * (1.0 - smoothstep(0.90, 1.0, l))
-            let envG = 0.15 + 0.85 * sinf(l * .pi)
+        let pivotLin = srgbDec(0.5 + 0.4 * bal)
+        let kBal = (1.0 - pivotLin) / max(1e-6, pivotLin)
+        let blendWarp = rational(Double(blending), 3.0 / 7.0)
+        let mid50Lin = srgbDec(0.5)
+        let kMid50 = (1.0 - mid50Lin) / mid50Lin
 
-            let colorShift = (
-                tints[0] * (powf(grades[0].sat, 1.12) * wShadow * envS)
-                + tints[1] * (powf(grades[1].sat, 1.12) * wMidtone)
-                + tints[2] * (powf(grades[2].sat, 1.12) * wHighlight * envH)
-                + tints[3] * (powf(grades[3].sat, 1.12) * envG)
-            ) * 0.30
+        let shActive = sGain != SIMD3(1, 1, 1) || hGain != SIMD3(2, 2, 2)
+        let shLumActive = abs(sLum) > 1e-6 || abs(hLum) > 1e-6
+        let sLumCurve = 1.0 + sLum
+        let hLumCurve = 2.0 + hLum
 
-            let dL = (grades[0].lum * wShadow
-                + grades[1].lum * wMidtone
-                + grades[2].lum * wHighlight
-                + grades[3].lum) * 0.22
-            let lumEnv: Float = dL >= 0 ? (0.30 + 0.70 * (1.0 - l)) : (0.30 + 0.70 * l)
-            let targetL = clamp01(l + dL * lumEnv)
+        func evalChannel(_ xLin: Double, sG: Double, hG: Double, mC: Double, gC: Double) -> Double {
+            var y = xLin
+            // 1. Shadow & Highlight Luminance (0x8f505c..0x8f5230)
+            if shLumActive {
+                let r = rational(y, kBal)
+                let omr = 1.0 - r
+                let r2 = r * r
+                let yBlend = r * (omr * (sLumCurve + (hLumCurve - sLumCurve) * r) + r2)
+                let yLo = r * (omr * (sLumCurve + (2.0 - sLumCurve) * r) + r2)
+                let yHi = r * (omr * (1.0 + (hLumCurve - 1.0) * r) + r2)
+                let m1 = 1.0 - pow(2.0 * (r - 0.5), 2)
+                let m2 = m1 * m1
+                let ySplit = r > 0.5 ? (yHi + m2 * (r - yHi)) : (yLo + m2 * (r - yLo))
+                let rOut = ySplit + blendWarp * (yBlend - ySplit)
+                y = invRational(min(1.0, max(0.0, rOut)), kBal)
+            }
+            // 2. Shadow & Highlight Hue/Sat (0x8f5248..0x8f52f4)
+            var r = rational(y, kBal)
+            let rOrig = r
+            if shActive {
+                let omr = 1.0 - r
+                let r2 = r * r
+                let yBlend = r * (omr * (sG + (hG - sG) * r) + r2)
+                let yLo = r * (omr * (sG + (2.0 - sG) * r) + r2)
+                let yHi = r * (omr * (1.0 + (hG - 1.0) * r) + r2)
+                let m1 = 1.0 - pow(2.0 * (rOrig - 0.5), 2)
+                let m2 = m1 * m1
+                let ySplit = rOrig > 0.5 ? (yHi + m2 * (r - yHi)) : (yLo + m2 * (r - yLo))
+                r = ySplit + blendWarp * (yBlend - ySplit)
+            }
+            // 3. Midtone Color & Luminance (0x8f52f8..0x8f5394)
+            let m1 = 1.0 - pow(2.0 * (rOrig - 0.5), 2)
+            let m2 = m1 * m1
+            let wMid = m2 + blendWarp * (m1 - m2)
+            if abs(mC) > 1e-6 {
+                let p = min(0.85, max(0.15, 0.5 - mC * 0.14))
+                let k = (1.0 - p) / p
+                r = r + wMid * (rational(r, k) - r)
+            }
+            if abs(mLum) > 1e-6 {
+                let p = min(0.85, max(0.15, 0.5 - mLum * 0.12))
+                let k = (1.0 - p) / p
+                r = r + wMid * (rational(r, k) - r)
+            }
+            y = invRational(min(1.0, max(0.0, r)), kBal)
+            // 4. Global Color & Luminance (0x8f53b0..0x8f5430)
+            if abs(gC) > 1e-6 || abs(gLum) > 1e-6 {
+                var g = rational(y, kMid50)
+                if abs(gC) > 1e-6 {
+                    let p = min(0.85, max(0.15, 0.5 - gC * 0.14))
+                    g = rational(g, (1.0 - p) / p)
+                }
+                if abs(gLum) > 1e-6 {
+                    let p = min(0.85, max(0.15, 0.5 - gLum * 0.12))
+                    g = rational(g, (1.0 - p) / p)
+                }
+                y = invRational(min(1.0, max(0.0, g)), kMid50)
+            }
+            return min(1.0, max(0.0, y))
+        }
 
-            lut[i] = SIMD4(colorShift.x, colorShift.y, colorShift.z, targetL)
+        let n = 1024
+        var lut = [SIMD4<Float>](repeating: .zero, count: n + 1)
+        for i in 0...n {
+            let mel = Double(i) / Double(n)
+            let lin = srgbDec(mel)
+            let rOut = srgbEnc(evalChannel(lin, sG: sGain.x, hG: hGain.x, mC: mColor.x, gC: gColor.x))
+            let gOut = srgbEnc(evalChannel(lin, sG: sGain.y, hG: hGain.y, mC: mColor.y, gC: gColor.y))
+            let bOut = srgbEnc(evalChannel(lin, sG: sGain.z, hG: hGain.z, mC: mColor.z, gC: gColor.z))
+            lut[i] = SIMD4(Float(rOut), Float(gOut), Float(bOut), 0)
         }
         return lut
     }
 
     @inline(__always)
     private static func applyColorGrade(_ rgb: SIMD3<Float>, lut: [SIMD4<Float>]) -> SIMD3<Float> {
-        let l = clamp01(proPhotoLight(rgb))
-        let pos = l * 255.0
-        let i = min(254, Int(pos))
-        let entry = lut[i] + (lut[i + 1] - lut[i]) * (pos - Float(i))
-
-        let shift = SIMD3(entry.x, entry.y, entry.z)
-        let targetL = entry.w
-
-        let graded: SIMD3<Float>
-        if abs(targetL - l) > 1e-5 {
-            if l > 1e-4 {
-                let chromaVec = rgb - SIMD3(repeating: l)
-                let kSat: Float = targetL <= l
-                    ? (targetL / l)
-                    : min(targetL / l, (targetL * (1.0 - targetL)) / max(1e-5, l * (1.0 - l)))
-                let kClamped = min(kSat, maxGamutChromaScale(luma: targetL, chromaVec: chromaVec))
-                graded = SIMD3(repeating: targetL) + chromaVec * kClamped
-            } else {
-                graded = SIMD3(repeating: targetL)
-            }
-        } else {
-            graded = rgb
+        @inline(__always) func sample(_ v: Float, lane: Int) -> Float {
+            let c = clamp01(v) * 1024.0
+            let i = min(1023, Int(c))
+            return lut[i][lane] + (lut[i + 1][lane] - lut[i][lane]) * (c - Float(i))
         }
-
-        let combinedChroma = (graded - SIMD3(repeating: targetL)) + shift
-        let kMax = maxGamutChromaScale(luma: targetL, chromaVec: combinedChroma)
-        return clamp01(SIMD3(repeating: targetL) + combinedChroma * min(1.0, kMax))
+        return SIMD3(sample(rgb.x, lane: 0), sample(rgb.y, lane: 1), sample(rgb.z, lane: 2))
     }
 
     // MARK: - Fast Guided Filter (O(N), Edge-Preserving, Halo-Free)
