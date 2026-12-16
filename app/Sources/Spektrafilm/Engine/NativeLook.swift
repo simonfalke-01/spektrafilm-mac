@@ -96,8 +96,8 @@ extension Look {
         p.settings.applyHanatos2025AdaptationSurface = camera.adaptationSurface
         p.settings.spectralGaussianBlur = camera.spectralBlurNM
         p.settings.useFastStats = !exact
-        p.settings.useScannerLut = !exact && !preview
-        p.settings.useEnlargerLut = !exact && !preview
+        p.settings.useScannerLut = !exact
+        p.settings.useEnlargerLut = !exact
         p.camera.autoExposure = camera.autoExposure
         p.camera.autoExposureMethod = camera.metering.rawValue
         p.camera.exposureCompensationEv = camera.compensationEV

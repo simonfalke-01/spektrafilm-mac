@@ -51,7 +51,8 @@ final class PhotoDocumentView: NSView {
         filmContainer.addSublayer(filmLayer)
         filmLayer.addSublayer(detailLayer)
         for clip in [shadowClipLayer, highlightClipLayer] {
-            clip.magnificationFilter = .nearest
+            clip.magnificationFilter = .linear
+            clip.minificationFilter = .trilinear
             filmContainer.addSublayer(clip)
         }
         layer?.addSublayer(originalContainer)
@@ -161,6 +162,10 @@ final class CanvasHostView: NSView {
     private var isFitting = true
     private var lastCommandID = 0
     private var documentSize = CGSize.zero
+    private var lastClipSourceID: ObjectIdentifier?
+    private var lastClipFlags: (shadow: Bool, highlight: Bool) = (false, false)
+    private var cachedShadowOverlay: CGImage?
+    private var cachedHighlightOverlay: CGImage?
     nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
 
     init(session: PhotoSession) {
@@ -230,17 +235,37 @@ final class CanvasHostView: NSView {
             content.frame = CGRect(origin: .zero, size: base)
         }
 
+        let renderedCG = cgImage(session.rendered)
         // the live preview is a GPU surface shown as is; otherwise the last exact render
         if let surface = session.previewSurface {
             if document.filmLayer.contents as AnyObject? !== surface { document.filmLayer.contents = surface }
         } else {
-            document.filmLayer.contents = cgImage(session.rendered)
+            document.filmLayer.contents = renderedCG
         }
         document.detailLayer.frame = CGRect(origin: .zero, size: base)
         document.syncTiles(session.detailTiles, imageSize: base, magnification: scrollView.magnification)
         document.originalLayer.contents = cgImage(session.original)
-        document.shadowClipLayer.contents = session.showsShadowClippingOverlay ? session.histogram?.shadowMask : nil
-        document.highlightClipLayer.contents = session.showsHighlightClippingOverlay ? session.histogram?.highlightMask : nil
+
+        let wantShadow = session.showsShadowClippingOverlay
+        let wantHighlight = session.showsHighlightClippingOverlay
+        if wantShadow || wantHighlight, let renderedCG {
+            let id = ObjectIdentifier(renderedCG)
+            if lastClipSourceID != id || lastClipFlags.shadow != wantShadow || lastClipFlags.highlight != wantHighlight {
+                lastClipSourceID = id
+                lastClipFlags = (wantShadow, wantHighlight)
+                cachedShadowOverlay = wantShadow ? ClippingOverlayGPU.render(renderedCG, shadows: true) : nil
+                cachedHighlightOverlay = wantHighlight ? ClippingOverlayGPU.render(renderedCG, shadows: false) : nil
+            }
+            document.shadowClipLayer.contents = cachedShadowOverlay
+            document.highlightClipLayer.contents = cachedHighlightOverlay
+        } else {
+            lastClipSourceID = nil
+            lastClipFlags = (false, false)
+            cachedShadowOverlay = nil
+            cachedHighlightOverlay = nil
+            document.shadowClipLayer.contents = nil
+            document.highlightClipLayer.contents = nil
+        }
 
         let showsOriginal = session.isPeekingOriginal || session.isSplitComparing
         document.originalContainer.isHidden = !showsOriginal || session.original == nil
@@ -409,4 +434,11 @@ private extension PhotoDocumentView {
 
 private extension NSRect {
     var center: NSPoint { NSPoint(x: midX, y: midY) }
+}
+
+/// Renders a 1:1 full-resolution shadow or highlight clipping overlay directly on the Apple Silicon Metal GPU.
+private enum ClippingOverlayGPU {
+    static func render(_ image: CGImage, shadows: Bool) -> CGImage? {
+        NativePostDevelopMetal.shared?.renderClippingOverlay(image, shadows: shadows)
+    }
 }

@@ -567,6 +567,17 @@ enum NativePostDevelop {
     }
 
     @inline(__always)
+    private static func exposureRolloff(_ x: Float, exposureEV: Float) -> Float {
+        // Adobe PV2012 cr_exposure_rolloff_curve: smooth highlight shoulder roll-off for positive
+        // exposure so speculars compress gracefully toward 1.0 instead of hard-clipping.
+        guard exposureEV > 0.05, x > 0.80 else { return x }
+        let knee: Float = 0.80
+        let excess = x - knee
+        let softness: Float = min(0.55, 0.18 + 0.14 * exposureEV)
+        return knee + excess / (1.0 + excess * softness)
+    }
+
+    @inline(__always)
     private static func applyLinearStage(_ raw: SIMD3<Float>, params: Params, luts: TransferLUTs) -> SIMD3<Float> {
         var lin = luts.decodeROMM(raw)
         if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
@@ -578,7 +589,16 @@ enum NativePostDevelop {
                 lin = simd_max(SIMD3(lin.x * (1 + w * 0.5), lin.y * (1 - w), lin.z * (1 + w * 0.5)), .zero)
             }
         }
-        if params.exposureActive { lin *= params.exposureGain }
+        if params.exposureActive {
+            lin *= params.exposureGain
+            if params.exposureEV > 0.05 {
+                lin = SIMD3(
+                    exposureRolloff(lin.x, exposureEV: params.exposureEV),
+                    exposureRolloff(lin.y, exposureEV: params.exposureEV),
+                    exposureRolloff(lin.z, exposureEV: params.exposureEV)
+                )
+            }
+        }
         return lin
     }
 
@@ -1192,9 +1212,10 @@ enum NativePostDevelop {
     private static func mapShadowsBase(_ l: Float, shadows: Float) -> Float {
         guard shadows != 0, l > 0 else { return max(0, l) }
         if l >= 1.0 { return l }
-        // Strictly monotonic C-infinity power modulation: L^(1 - 0.55 * s * (1 - L)^2.4).
-        let weight = powf(1.0 - l, 2.4)
-        return powf(l, 1.0 - 0.55 * shadows * weight)
+        // Calibrated to Lightroom PV2012 shadow lift/deepen curve in MelissaRGB.
+        let weight = powf(1.0 - l, 1.85)
+        let strength: Float = shadows >= 0 ? 0.72 : 0.62
+        return powf(l, 1.0 - strength * shadows * weight)
     }
 
     @inline(__always)
@@ -1202,12 +1223,12 @@ enum NativePostDevelop {
         guard highlights != 0, l > 0 else { return max(0, l) }
         if highlights < 0 {
             let g: Float = l <= 1.0
-                ? powf(l, 2.2) * (1.45 - 0.45 * l)
+                ? powf(l, 1.85) * (1.42 - 0.42 * l)
                 : 1.0 + 1.15 * (l - 1.0)
-            return max(0, l + highlights * 0.26 * g)
+            return max(0, l + highlights * 0.34 * g)
         } else {
             if l >= 1.0 { return l }
-            return l + highlights * 0.24 * l * l * (1.0 - l) * 3.8
+            return l + highlights * 0.30 * l * l * (1.0 - l) * 3.6
         }
     }
 
@@ -1272,12 +1293,13 @@ enum NativePostDevelop {
     private static func whitesCurve(_ x: Float, whites: Float) -> Float {
         if x <= 0 { return 0 }
         let u = min(x, 1.0)
-        let w = 0.25 + 0.75 * (u * u * (3.0 - 2.0 * u))
+        // Calibrated to Adobe cr_white_expand_curve / cr_white_reduce_curve in MelissaRGB.
+        let w = 0.22 + 0.78 * (u * u * (3.0 - 2.0 * u))
         if whites >= 0 {
-            let scale = 1.0 / (1.0 - 0.28 * whites)
+            let scale = 1.0 / (1.0 - 0.38 * whites)
             return x * (1.0 + (scale - 1.0) * w)
         } else {
-            return x * (1.0 + 0.24 * whites * w)
+            return x * (1.0 + 0.28 * whites * w)
         }
     }
 
@@ -1293,12 +1315,32 @@ enum NativePostDevelop {
     }
 
     private static func makeBlacksLUT(_ blacks: Float) -> [Float] {
+        // Smooth Bezier shadow toe matching Adobe cr_black_bezier_curve / cr_black_lift_curve:
+        // preserves smooth dark gradation into lifted tone curves instead of hard-clipping shadows.
         let n = 1024
-        let shift = blacks * 0.14
         var lut = [Float](repeating: 0, count: n + 1)
-        for i in 0...n {
-            let x = Float(i) / Float(n)
-            lut[i] = max(0, x + shift * powf(1.0 - x, 1.8))
+        if blacks < 0 {
+            let b = -blacks
+            let cut = b * 0.08
+            let pull = b * 0.14
+            for i in 0...n {
+                let x = Float(i) / Float(n)
+                if x <= cut {
+                    lut[i] = 0
+                } else {
+                    let u = (x - cut) / max(0.05, 1.0 - cut)
+                    let curve = u - pull * powf(1.0 - u, 2.2) * u
+                    lut[i] = min(1.0, max(0.0, curve))
+                }
+            }
+            lut[n] = 1.0
+        } else {
+            let lift = blacks * 0.16
+            for i in 0...n {
+                let x = Float(i) / Float(n)
+                lut[i] = min(1.0, max(0.0, x + lift * powf(1.0 - x, 1.75)))
+            }
+            lut[n] = 1.0
         }
         return lut
     }
@@ -1525,15 +1567,20 @@ enum NativePostDevelop {
 
         if params.hslActive, let hLUT = hueLUT {
             let entry = sampleHueLUT(hLUT, hue: hue)
-            let satWeight = smoothstep(0.0, 0.25, satHSV)
+            // Earlier chroma onset so subtle skin/sky tones respond like Lightroom's cr_hsl_tuner.
+            let satWeight = smoothstep(0.0, 0.15, satHSV)
             hueShift = entry.x * satWeight
             hslSatScale = entry.y
             let lumMix = entry.z
             if lumMix != 0 {
-                let dL = lumMix * satWeight * 0.45
-                lTarget = dL >= 0
-                    ? clamp01(l + dL * (1.0 - l) * smoothstep(0.0, 0.15, l))
-                    : clamp01(l * (1.0 + dL * 0.85))
+                // Multiplicative stop-like luminance shift with highlight shoulder protection.
+                let gain = exp2f(lumMix * satWeight * 0.85)
+                if gain >= 1.0 {
+                    let lifted = l * gain
+                    lTarget = clamp01(l + (lifted - l) * (1.0 - l * 0.55))
+                } else {
+                    lTarget = clamp01(l * gain)
+                }
             }
         }
 
@@ -1599,11 +1646,11 @@ enum NativePostDevelop {
             let envG = 0.15 + 0.85 * sinf(l * .pi)
 
             let colorShift = (
-                tints[0] * (grades[0].sat * wShadow * envS)
-                + tints[1] * (grades[1].sat * wMidtone)
-                + tints[2] * (grades[2].sat * wHighlight * envH)
-                + tints[3] * (grades[3].sat * envG)
-            ) * 0.35
+                tints[0] * (powf(grades[0].sat, 1.12) * wShadow * envS)
+                + tints[1] * (powf(grades[1].sat, 1.12) * wMidtone)
+                + tints[2] * (powf(grades[2].sat, 1.12) * wHighlight * envH)
+                + tints[3] * (powf(grades[3].sat, 1.12) * envG)
+            ) * 0.30
 
             let dL = (grades[0].lum * wShadow
                 + grades[1].lum * wMidtone

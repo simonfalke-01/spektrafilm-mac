@@ -291,6 +291,7 @@ final class PhotoSession {
     @ObservationIgnored weak var undoManager: UndoManager?
     @ObservationIgnored private var committed = Adjustments()
     @ObservationIgnored private var commitTask: Task<Void, Never>?
+    @ObservationIgnored private var histogramTask: Task<Void, Never>?
     @ObservationIgnored private var isRestoring = false
 
     init(catalog: Catalog, fileURL: URL, isLightroomSession: Bool, isRaw: Bool) {
@@ -789,8 +790,11 @@ final class PhotoSession {
     // MARK: analysis
 
     private func analyse(_ cgImage: CGImage) {
-        Task.detached(priority: .userInitiated) { [weak self] in
+        histogramTask?.cancel()
+        histogramTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
             let result = Histogram.analyse(cgImage)
+            guard !Task.isCancelled else { return }
             await MainActor.run { self?.histogram = result }
         }
     }

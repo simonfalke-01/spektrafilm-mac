@@ -13,6 +13,7 @@ final class RenderPipeline {
     private var thumbs: Task<Void,Never>?
     private var currentFrame: CGImage?
     private var ready = false
+    private var thumbnailsReady = false
     private(set) var currentGeneration = 0
     private var exact: Bool { UserDefaults.standard.bool(forKey: "exactRendering") }
 
@@ -26,6 +27,7 @@ final class RenderPipeline {
         cropPreviewTask?.cancel()
         thumbs?.cancel()
         ready = false
+        thumbnailsReady = false
         currentFrame = nil
         currentGeneration += 1
         session.renderStatus = .developing
@@ -144,9 +146,14 @@ final class RenderPipeline {
                 session.renderStatus = .idle
                 session.engineError = nil
                 refreshLoupesNow()
-                session.filmCurves = try await renderer.curves(look, source: source)
+                if session.tool == .film || session.filmCurves == nil {
+                    session.filmCurves = try await renderer.curves(look, source: source)
+                }
                 try Task.checkCancellation()
-                scheduleThumbnails(look)
+                if !thumbnailsReady {
+                    thumbnailsReady = true
+                    scheduleThumbnails(look)
+                }
             } catch is CancellationError {
                 return
             } catch {

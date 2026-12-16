@@ -191,5 +191,15 @@ import Testing
         let cg16 = metal.renderDisplayP3CGImage(image, settings: settings, bits: 16, cacheKey: 42)
         #expect(cg8?.width == w && cg8?.height == h)
         #expect(cg16?.width == w && cg16?.height == h)
+
+        // Benchmark interactive live preview latency (1440x960 cached VRAM frame with all spatial+color ops active).
+        let lw = 1440, lh = 960
+        let liveImg = RGBImage(width: lw, height: lh, pixels: [Float](repeating: 0.42, count: lw * lh * 3))
+        _ = metal.renderDisplayP3CGImage(liveImg, settings: settings, bits: 8, cacheKey: 99) // warm cache
+        let start = ContinuousClock.now
+        let liveOut = metal.renderDisplayP3CGImage(liveImg, settings: settings, bits: 8, cacheKey: 99)
+        let elapsed = start.duration(to: .now)
+        #expect(liveOut?.width == lw && liveOut?.height == lh)
+        print("Metal+MPS 1440x960 full PV2012 live frame: \(elapsed)")
     }
 }

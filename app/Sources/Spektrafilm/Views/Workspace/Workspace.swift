@@ -44,15 +44,10 @@ struct ToolStrip: View {
     @State private var hovered: Tool?
     @Namespace private var activeTool
 
-    /// Primary photographic stages shown in the strip; Color Science appears only when active.
-    private var visibleTools: [Tool] {
-        Tool.allCases.filter { $0 != .science || session.tool == .science }
-    }
-
     var body: some View {
         GlassEffectContainer {
             VStack(spacing: Space.xxs) {
-                ForEach(visibleTools) { tool in
+                ForEach(Tool.allCases) { tool in
                     let isSelected = session.tool == tool
                     Button {
                         if session.isCropping && tool != .develop { session.commitCrop() }

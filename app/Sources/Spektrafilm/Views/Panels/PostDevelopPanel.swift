@@ -347,20 +347,22 @@ struct PostDevelopPanel: View {
     }
 
     private var presetMenuEntries: [NativeActionPopUp.Entry] {
-        var entries: [NativeActionPopUp.Entry] = presets.map { preset in
-            let title = preset.settings.presetName ?? preset.id.lastPathComponent
-            return .item(title, checked: session.postDevelop.presetName == title) { apply(preset) }
+        var entries: [NativeActionPopUp.Entry] = [
+            .item("None", checked: !session.postDevelop.isActive) {
+                session.postDevelop = PostDevelopSettings()
+                session.commitNow(named: "Clear Post-Develop")
+            }
+        ]
+        if !presets.isEmpty {
+            entries.append(.divider)
+            for preset in presets {
+                let title = preset.settings.presetName ?? preset.id.lastPathComponent
+                entries.append(.item(title, checked: session.postDevelop.presetName == title) { apply(preset) })
+            }
         }
-        if !entries.isEmpty { entries.append(.divider) }
+        entries.append(.divider)
         entries.append(.item("Choose Preset Folder…") { choosePresets(folder: true) })
         entries.append(.item("Open XMP Preset…") { choosePresets(folder: false) })
-        if session.postDevelop.isActive {
-            entries.append(.divider)
-            entries.append(.item("Clear All Post-Develop Edits") {
-                session.postDevelop = PostDevelopSettings()
-                session.commitNow(named: "Clear Post-Develop Edits")
-            })
-        }
         return entries
     }
 

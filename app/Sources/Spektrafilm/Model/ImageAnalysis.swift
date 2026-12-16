@@ -22,61 +22,49 @@ struct Histogram: Sendable, Equatable {
     let highlightsClipped: Double
     let shadowChannels: ClippedChannels
     let highlightChannels: ClippedChannels
-    let shadowMask: CGImage?
-    let highlightMask: CGImage?
 
     static func == (lhs: Histogram, rhs: Histogram) -> Bool {
         lhs.red == rhs.red && lhs.green == rhs.green && lhs.blue == rhs.blue
     }
 
-    /// Analyses a downsampled copy of the image in Display P3.
+    /// Analyses a downsampled copy of the image in Display P3 (no mask allocations).
     static func analyse(_ image: CGImage) -> Histogram? {
-        let scale = min(1, 640 / Double(max(image.width, image.height)))
+        let scale = min(1, 512 / Double(max(image.width, image.height)))
         let width = max(1, Int(Double(image.width) * scale))
         let height = max(1, Int(Double(image.height) * scale))
         guard let space = CGColorSpace(name: CGColorSpace.displayP3),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
-        context.interpolationQuality = .medium
+        context.interpolationQuality = .low
         context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         guard let data = context.data?.bindMemory(to: UInt8.self, capacity: width * height * 4) else { return nil }
 
         var r = [Double](repeating: 0, count: binCount), g = r, b = r, l = r
-        var shadowPixels = [UInt8](repeating: 0, count: width * height * 4)
-        var highlightPixels = shadowPixels
         var shadows = 0, highlights = 0
         var sr = 0, sg = 0, sb = 0
         var hr = 0, hg = 0, hb = 0
-        let divisor = 256 / binCount
         for i in 0..<(width * height) {
             let o = i * 4
             let pr = Int(data[o]), pg = Int(data[o + 1]), pb = Int(data[o + 2])
-            r[pr / divisor] += 1
-            g[pg / divisor] += 1
-            b[pb / divisor] += 1
+            r[pr] += 1
+            g[pg] += 1
+            b[pb] += 1
             let luma = (pr * 2126 + pg * 7152 + pb * 722) / 10000
-            l[min(luma, 255) / divisor] += 1
+            l[min(luma, 255)] += 1
             if pr == 0 || pg == 0 || pb == 0 {
                 shadows += 1
                 if pr == 0 { sr += 1 }
                 if pg == 0 { sg += 1 }
                 if pb == 0 { sb += 1 }
-                shadowPixels[o + 2] = 255; shadowPixels[o + 3] = 255  // blue
             }
             if pr == 255 || pg == 255 || pb == 255 {
                 highlights += 1
                 if pr == 255 { hr += 1 }
                 if pg == 255 { hg += 1 }
                 if pb == 255 { hb += 1 }
-                highlightPixels[o] = 255; highlightPixels[o + 3] = 255  // red
             }
         }
-        // Raw, unsmoothed bins. A photo often piles a large share of its pixels into a few bins
-        // (deep shadows at the paper's maximum density, a white sky); scaled linearly to that
-        // spike, everything else would flatten into a line. So, as in photo editors' histograms:
-        // heights follow the square root of the count, and the scale is set by the tallest
-        // bins of the body of the distribution, letting the few taller spikes run off the top.
         let interior = [r, g, b].flatMap { $0.dropFirst(2).dropLast(2) }.sorted(by: >)
         let tallest = interior.first ?? 1
         let reference = max(1, interior.isEmpty ? 1 : interior[min(interior.count - 1, interior.count / 100)], tallest / 9)
@@ -87,18 +75,8 @@ struct Histogram: Sendable, Equatable {
             red: normalised(r), green: normalised(g), blue: normalised(b), luminance: normalised(l),
             shadowsClipped: Double(shadows) / total, highlightsClipped: Double(highlights) / total,
             shadowChannels: ClippedChannels(red: sr >= clipThreshold, green: sg >= clipThreshold, blue: sb >= clipThreshold),
-            highlightChannels: ClippedChannels(red: hr >= clipThreshold, green: hg >= clipThreshold, blue: hb >= clipThreshold),
-            shadowMask: mask(from: shadowPixels, width: width, height: height),
-            highlightMask: mask(from: highlightPixels, width: width, height: height)
+            highlightChannels: ClippedChannels(red: hr >= clipThreshold, green: hg >= clipThreshold, blue: hb >= clipThreshold)
         )
-    }
-
-    private static func mask(from pixels: [UInt8], width: Int, height: Int) -> CGImage? {
-        guard let provider = CGDataProvider(data: Data(pixels) as CFData),
-              let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
-                       space: space, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 }
 

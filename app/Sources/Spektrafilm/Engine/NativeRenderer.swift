@@ -1,5 +1,6 @@
 import AppKit
 import CoreImage
+import Metal
 import SpektraEngine
 
 struct OpenedSource: Sendable {
@@ -16,7 +17,11 @@ actor NativeRenderer {
     private var stocks: [String: Profile] = [:]
     private var selection: [String] = []
     private var full: RGBImage?
+    /// Screen-resolution Retina settled proxy (2560px long edge) so interactive canvas never blocks on 40MP.
+    private var settled: RGBImage?
+    private var settledTex: (any MTLTexture)?
     private var preview: RGBImage?
+    private var previewTex: (any MTLTexture)?
     private var uncroppedProxy: RGBImage?
     private var small: RGBImage?
     private var decodedLinear: CIImage?
@@ -24,6 +29,7 @@ actor NativeRenderer {
     private var cachedLens: LensInfo?
     private var cachedUncropped: CGImage?
     private var cachedUncroppedSize: CGSize = .zero
+    private let ciContext = CIContext(options: [.cacheIntermediates: false])
     private var settings: SourceSettings?
     private var openedURL: URL?
     /// The long side of the transformed frame over the decoded photo's: crops magnify the film.
@@ -65,24 +71,30 @@ actor NativeRenderer {
         let decoded = try source.decode(url, lens: lens, gpu: pipe.gpu)
         let image = source.framed(decoded)
         try Task.checkCancellation()
-        let frame = RGBImage(rendering: image)
-        let proxy = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1440))
+        // Keep full 40MP float buffer lazy until Export so RAW open / WB / lens changes never stall for 1s+.
+        let settledImg = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 2560))
+        let proxy = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1280))
         let uncroppedSmall = RGBImage(rendering: RGBImage.scaledDown(decoded, maxPixels: 1440))
         let thumb = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 256))
+        // Reserve a Metal heap sized to the Retina settled canvas so intermediate textures reuse
+        // resident Apple Silicon memory without per-frame kernel page-fault zeroing.
+        pipe.gpu.heap = pipe.gpu.reservedMemory(width: settledImg.width, height: settledImg.height, keeping: pipe.gpu.heap)
         // the original as the RAW is normally seen, not the engine's flat linear input
         let shownUncropped = url.isRawImage
             ? try source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: true) : decoded
-        let shown = source.framed(shownUncropped)
+        let shown = RGBImage.scaledDown(source.framed(shownUncropped), maxPixels: 2560)
         try Task.checkCancellation()
-        let context = CIContext()
-        guard let original = context.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
+        guard let original = ciContext.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
         else { throw PipelineError.invalid("Could not display the original photo.") }
         let uncroppedCI = RGBImage.scaledDown(shownUncropped, maxPixels: 2048)
-        guard let uncropped = context.createCGImage(uncroppedCI, from: uncroppedCI.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
+        guard let uncropped = ciContext.createCGImage(uncroppedCI, from: uncroppedCI.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
         else { throw PipelineError.invalid("Could not prepare the uncropped photo.") }
         try Task.checkCancellation()
-        full = frame
+        full = nil
+        settled = settledImg
+        settledTex = pipe.uploadInput(settledImg)
         preview = proxy
+        previewTex = pipe.uploadInput(proxy)
         uncroppedProxy = uncroppedSmall
         decodedLinear = decoded
         decodedDisplay = shownUncropped
@@ -109,23 +121,34 @@ actor NativeRenderer {
         let pureQuarterTurn = old != nil && old?.transform == source.transform && old?.quarterTurns != source.quarterTurns
         let deltaTurns = pureQuarterTurn ? (((source.quarterTurns - (old?.quarterTurns ?? 0)) % 4) + 4) % 4 : 0
 
-        if pureQuarterTurn, let existingFull = full, let existingPreview = preview, let existingSmall = small {
-            full = existingFull.rotated(quarterTurns: deltaTurns)
-            preview = existingPreview.rotated(quarterTurns: deltaTurns)
+        let pipe = try selected(Look())
+        if pureQuarterTurn, let existingSettled = settled, let existingPreview = preview, let existingSmall = small {
+            full = full?.rotated(quarterTurns: deltaTurns)
+            let rotSettled = existingSettled.rotated(quarterTurns: deltaTurns)
+            let rotPreview = existingPreview.rotated(quarterTurns: deltaTurns)
+            settled = rotSettled
+            preview = rotPreview
+            settledTex = pipe.uploadInput(rotSettled)
+            previewTex = pipe.uploadInput(rotPreview)
             small = existingSmall.rotated(quarterTurns: deltaTurns)
         } else {
             let image = source.framed(decoded)
             try Task.checkCancellation()
-            full = RGBImage(rendering: image)
-            preview = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1440))
+            let nextSettled = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 2560))
+            let nextPreview = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1280))
+            pipe.gpu.heap = pipe.gpu.reservedMemory(width: nextSettled.width, height: nextSettled.height, keeping: pipe.gpu.heap)
+            full = nil
+            settled = nextSettled
+            settledTex = pipe.uploadInput(nextSettled)
+            preview = nextPreview
+            previewTex = pipe.uploadInput(nextPreview)
             small = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 256))
             frameFraction = max(image.extent.width, image.extent.height) / max(decoded.extent.width, decoded.extent.height)
         }
 
-        let shown = source.framed(shownUncropped)
+        let shown = RGBImage.scaledDown(source.framed(shownUncropped), maxPixels: 2560)
         try Task.checkCancellation()
-        let context = CIContext()
-        guard let original = context.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
+        guard let original = ciContext.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
         else { throw PipelineError.invalid("Could not display the original photo.") }
 
         postPreview = nil
@@ -149,13 +172,31 @@ actor NativeRenderer {
     func render(_ look: Look, source: SourceSettings? = nil, pass: Pass, exact: Bool) throws -> CGImage {
         try Task.checkCancellation()
         let pipe = try selected(look)
-        let input = switch pass { case .live: preview; case .full: full; case .thumbnail: small }
+        let input = switch pass { case .live: preview; case .full: settled ?? full; case .thumbnail: small }
         guard let input else { throw PipelineError.invalid("Open a photo first.") }
         let quick = pass != .full
         // Keep Lightroom passes on the canvas; thumbnails show the film and paper stocks.
         let post = pass == .thumbnail ? PostDevelopSettings() : look.post
         let p = try parameters(look, pipe, source: source, exact: exact, preview: quick,
                                output: post.isActive ? .proPhoto : .displayP3)
+
+        // Direct GPU-to-CGImage zero-round-trip path when Post-Develop is inactive:
+        // uses pre-uploaded VRAM input texture and packs straight to CGImage on GPU!
+        if !post.isActive, pass != .thumbnail,
+           let uploaded = (pass == .live ? previewTex : settledTex) {
+            let cg = try pipe.processToCGImage(
+                uploaded: uploaded,
+                autoExposureSource: input,
+                parameters: p,
+                fast: quick,
+                digested: true,
+                bits: quick ? 8 : 16,
+                colorSpace: ColorSpaceOption.displayP3.space
+            )
+            try Task.checkCancellation()
+            return cg
+        }
+
         let scanned: RGBImage
         var postCacheID = 0
         if post.isActive && (pass == .live || pass == .full) {
@@ -184,7 +225,7 @@ actor NativeRenderer {
         } else {
             scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
         }
-        // Fast fused Metal GPU path: skip CPU round-trips and redundant ProPhoto->DisplayP3 copies.
+        // Fast fused Metal+MPS GPU path: skip CPU round-trips and redundant ProPhoto->DisplayP3 copies.
         let useDraftGPU = pass == .live || !PostRenderMode.current.usesLightroom || !LightroomPostRenderer.isReady
         if post.isActive && useDraftGPU,
            let metal = NativePostDevelopMetal.shared,
@@ -198,12 +239,12 @@ actor NativeRenderer {
         return try pipe.picture(out, bits: quick ? 8 : 16)
     }
 
-    /// Submits a full-resolution Lightroom Classic post-develop job and returns immediately so the
+    /// Submits a Retina-resolution Lightroom Classic post-develop job and returns immediately so the
     /// actor stays completely free to serve instant live previews while Lightroom processes.
     func submitLightroomFull(_ look: Look, source: SourceSettings? = nil, exact: Bool) throws -> LightroomPostRenderer.PendingJob {
         try Task.checkCancellation()
         let pipe = try selected(look)
-        guard let full else { throw PipelineError.invalid("Open a photo first.") }
+        guard let target = settled ?? full else { throw PipelineError.invalid("Open a photo first.") }
         let p = try parameters(look, pipe, source: source, exact: exact, preview: false, output: .proPhoto)
         var baseLook = look
         baseLook.post = PostDevelopSettings()
@@ -212,7 +253,7 @@ actor NativeRenderer {
         if let postFullCache, postFullCache.key == key {
             scanned = postFullCache.image
         } else {
-            scanned = try pipe.process(full, parameters: p, fast: false, digested: true)
+            scanned = try pipe.process(target, parameters: p, fast: false, digested: true)
             let cid = nextCacheID; nextCacheID += 1
             postFullCache = (key, scanned, cid)
         }
@@ -267,12 +308,12 @@ actor NativeRenderer {
 
     func strips(_ look: Look, source: SourceSettings? = nil, width: Int, generation: Int, exact: Bool) throws -> GrainStrips {
         let pipe = try selected(look)
-        guard let full else { throw PipelineError.invalid("Missing source") }
+        guard let target = full ?? settled else { throw PipelineError.invalid("Missing source") }
         let w = max(32,width), h = 26
         var p = try parameters(look, pipe, source: source, exact: exact)
         p.workflow.route = "input > film > print > scan"
         p.io.scanFilm = false
-        p.camera.filmFormatMm *= Double(w) / Double(max(full.width,full.height))
+        p.camera.filmFormatMm *= Double(w) / Double(max(target.width,target.height))
         p.filmRender.grain.active = true
         p.settings.useEnlargerLut = false
         p.settings.useScannerLut = false
@@ -313,8 +354,12 @@ actor NativeRenderer {
         if openedURL != input || settings?.needsDecode(from: edits.source) != false {
             _ = try open(input, source: edits.source)
         }
+        if full == nil, let decodedLinear {
+            full = RGBImage(rendering: edits.source.framed(decodedLinear))
+        }
         guard let full else { throw PipelineError.invalid("Missing full-resolution source") }
         let look = edits.look, pipe = try selected(look)
+        pipe.gpu.heap = pipe.gpu.reservedMemory(width: full.width, height: full.height, keeping: pipe.gpu.heap)
         let isLinear = format == .exr || (format.supportsLinear && linear)
         let post = look.post
         var p = try parameters(look, pipe, source: edits.source, exact: exact,

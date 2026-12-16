@@ -1,12 +1,19 @@
 import CoreGraphics
 import Foundation
 import Metal
+import MetalPerformanceShaders
 import simd
 import SpektraEngine
 
-/// Native Apple Silicon Metal GPU compute engine for Lightroom Classic PV2012 / PV6 Post-Develop.
-/// Runs the entire spatial, tonal, curve, HSL, color-grading, calibration, vignette, and
-/// ProPhoto-to-Display-P3 conversion pipeline in GPU VRAM with cached input textures.
+/// Hyper-optimized Apple Silicon Metal + MetalPerformanceShaders (MPS) compute engine for
+/// Lightroom Classic PV2012 / PV6 Post-Develop.
+///
+/// Key Apple Silicon optimizations:
+/// - Direct packed float3 `MTLBuffer` upload (zero CPU RGB->RGBA repacking).
+/// - VRAM input buffer caching across interactive drags (0 bytes uploaded on slider ticks).
+/// - Hardware `MPSImageBox` and `MPSImageAreaMin` (O(1) radius-independent filtering on GPU).
+/// - Pooled full-res and subsampled guided-filter scratch textures (zero per-frame allocations).
+/// - Direct shared-memory `MTLBuffer` output (zero texture untiling `getBytes` stall).
 final class NativePostDevelopMetal: @unchecked Sendable {
     static let shared: NativePostDevelopMetal? = NativePostDevelopMetal()
 
@@ -16,32 +23,29 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
     private let pStage1: MTLComputePipelineState
     private let pDownsample: MTLComputePipelineState
-    private let pBoxH4: MTLComputePipelineState
-    private let pBoxV4: MTLComputePipelineState
     private let pGuidedAB: MTLComputePipelineState
-    private let pBoxH2: MTLComputePipelineState
-    private let pBoxV2: MTLComputePipelineState
-    private let pBoxH1: MTLComputePipelineState
-    private let pBoxV1: MTLComputePipelineState
-    private let pMinH: MTLComputePipelineState
-    private let pMinV: MTLComputePipelineState
     private let pDehazePrep: MTLComputePipelineState
     private let pDehazeApply: MTLComputePipelineState
     private let pBasicTone: MTLComputePipelineState
     private let pFinishROMM: MTLComputePipelineState
     private let pFinishP3_8: MTLComputePipelineState
     private let pFinishP3_16: MTLComputePipelineState
+    private let pClipOverlay: MTLComputePipelineState
 
-    // 2-slot VRAM input texture cache (live proxy + full-res) keyed by content identity.
+    // Cached MPS hardware kernels by odd kernel size (reused across frames, zero rebuild cost).
+    private var mpsBoxCache: [Int: MPSImageBox] = [:]
+    private var mpsMinCache: [Int: MPSImageAreaMin] = [:]
+
+    // 3-slot cached input float3 MTLBuffers (live proxy + full-res + crop preview).
     private struct CachedInput {
         let cacheKey: Int
         let width: Int
         let height: Int
-        let texture: MTLTexture
+        let buffer: MTLBuffer
     }
     private var inputCache: [CachedInput] = []
 
-    // Scratch textures reused across frames when dimensions match (zero per-frame allocation!).
+    // Pooled full-resolution scratch textures & shared output buffers.
     private var scratchW = 0
     private var scratchH = 0
     private var workTex: MTLTexture?
@@ -51,9 +55,23 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private var texMedTex: MTLTexture?
     private var texFineTex: MTLTexture?
     private var sharpBlurTex: MTLTexture?
-    private var outROMMTex: MTLTexture?
-    private var outP3_8Tex: MTLTexture?
-    private var outP3_16Tex: MTLTexture?
+    private var outROMMBuf: MTLBuffer?
+    private var outP3_8Buf: MTLBuffer?
+    private var outP3_16Buf: MTLBuffer?
+
+    // Pooled subsampled guided-filter scratch sets keyed by (slot, sw, sh).
+    private struct GuidedKey: Hashable {
+        let slot: Int
+        let w: Int
+        let h: Int
+    }
+    private struct GuidedPool {
+        let mom: MTLTexture
+        let mean4: MTLTexture
+        let abRaw: MTLTexture
+        let abSmooth: MTLTexture
+    }
+    private var guidedPools: [GuidedKey: GuidedPool] = [:]
 
     // Fixed-size LUT buffers reused across frames.
     private let blacksBuf: MTLBuffer
@@ -91,7 +109,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         var color0: SIMD4<UInt32>
         // vig0: (amount, midpoint, feather, roundness)
         var vig0: SIMD4<Float>
-        // vig1: (highlights, width, height, 0)
+        // vig1: (highlights, width, height, exposureEV)
         var vig1: SIMD4<Float>
     }
 
@@ -121,21 +139,14 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
         guard let pStage1 = pipe("post_stage1"),
               let pDownsample = pipe("post_downsample_moments"),
-              let pBoxH4 = pipe("post_box_h_f4"),
-              let pBoxV4 = pipe("post_box_v_f4"),
               let pGuidedAB = pipe("post_guided_ab"),
-              let pBoxH2 = pipe("post_box_h_f2"),
-              let pBoxV2 = pipe("post_box_v_f2"),
-              let pBoxH1 = pipe("post_box_h_f1"),
-              let pBoxV1 = pipe("post_box_v_f1"),
-              let pMinH = pipe("post_min_h"),
-              let pMinV = pipe("post_min_v"),
               let pDehazePrep = pipe("post_dehaze_prep"),
               let pDehazeApply = pipe("post_dehaze_apply"),
               let pBasicTone = pipe("post_basic_tone"),
               let pFinishROMM = pipe("post_finish_romm"),
               let pFinishP3_8 = pipe("post_finish_p3_8"),
               let pFinishP3_16 = pipe("post_finish_p3_16"),
+              let pClipOverlay = pipe("clip_overlay_bgra8"),
               let blacksBuf = device.makeBuffer(length: 1025 * MemoryLayout<Float>.stride, options: .storageModeShared),
               let contrastBuf = device.makeBuffer(length: 1025 * MemoryLayout<Float>.stride, options: .storageModeShared),
               let masterCurveBuf = device.makeBuffer(length: 1025 * MemoryLayout<Float>.stride, options: .storageModeShared),
@@ -155,21 +166,14 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         self.queue = queue
         self.pStage1 = pStage1
         self.pDownsample = pDownsample
-        self.pBoxH4 = pBoxH4
-        self.pBoxV4 = pBoxV4
         self.pGuidedAB = pGuidedAB
-        self.pBoxH2 = pBoxH2
-        self.pBoxV2 = pBoxV2
-        self.pBoxH1 = pBoxH1
-        self.pBoxV1 = pBoxV1
-        self.pMinH = pMinH
-        self.pMinV = pMinV
         self.pDehazePrep = pDehazePrep
         self.pDehazeApply = pDehazeApply
         self.pBasicTone = pBasicTone
         self.pFinishROMM = pFinishROMM
         self.pFinishP3_8 = pFinishP3_8
         self.pFinishP3_16 = pFinishP3_16
+        self.pClipOverlay = pClipOverlay
         self.blacksBuf = blacksBuf
         self.contrastBuf = contrastBuf
         self.masterCurveBuf = masterCurveBuf
@@ -196,25 +200,21 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
         let width = image.width, height = image.height
         guard width > 0, height > 0, image.pixels.count == width * height * 3 else { return nil }
-        guard let inTex = uploadOrCached(image, cacheKey: cacheKey),
+        guard let inBuf = uploadOrCached(image, cacheKey: cacheKey),
               ensureScratch(width: width, height: height) else { return nil }
 
-        let targetTex = bits == 16 ? outP3_16Tex : outP3_8Tex
+        let targetBuf = bits == 16 ? outP3_16Buf : outP3_8Buf
         let finishPipe = bits == 16 ? pFinishP3_16 : pFinishP3_8
-        guard let outTex = targetTex else { return nil }
+        guard let outBuf = targetBuf else { return nil }
 
-        guard encodePipeline(input: inTex, output: outTex, finishPipe: finishPipe,
+        guard encodePipeline(input: inBuf, outputBuf: outBuf, finishPipe: finishPipe,
                              width: width, height: height, params: params, frameLUTs: frameLUTs)
         else { return nil }
 
         let space = ColorSpaceOption.displayP3.space
         if bits == 16 {
             let bpr = width * 8
-            var data = Data(count: bpr * height)
-            data.withUnsafeMutableBytes { ptr in
-                guard let base = ptr.baseAddress else { return }
-                outTex.getBytes(base, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-            }
+            let data = Data(bytes: outBuf.contents(), count: bpr * height)
             guard let provider = CGDataProvider(data: data as CFData) else { return nil }
             let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
             return CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
@@ -222,11 +222,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
                            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         } else {
             let bpr = width * 4
-            var data = Data(count: bpr * height)
-            data.withUnsafeMutableBytes { ptr in
-                guard let base = ptr.baseAddress else { return }
-                outTex.getBytes(base, bytesPerRow: bpr, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-            }
+            let data = Data(bytes: outBuf.contents(), count: bpr * height)
             guard let provider = CGDataProvider(data: data as CFData) else { return nil }
             let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
@@ -247,70 +243,92 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
         let width = image.width, height = image.height
         guard width > 0, height > 0, image.pixels.count == width * height * 3 else { return nil }
-        guard let inTex = uploadOrCached(image, cacheKey: cacheKey),
+        guard let inBuf = uploadOrCached(image, cacheKey: cacheKey),
               ensureScratch(width: width, height: height),
-              let outTex = outROMMTex else { return nil }
+              let outBuf = outROMMBuf else { return nil }
 
-        guard encodePipeline(input: inTex, output: outTex, finishPipe: pFinishROMM,
+        guard encodePipeline(input: inBuf, outputBuf: outBuf, finishPipe: pFinishROMM,
                              width: width, height: height, params: params, frameLUTs: frameLUTs)
         else { return nil }
 
-        let pixelCount = width * height
-        var rgba = [Float](repeating: 0, count: pixelCount * 4)
-        rgba.withUnsafeMutableBytes { ptr in
-            guard let base = ptr.baseAddress else { return }
-            outTex.getBytes(base, bytesPerRow: width * 16, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-        }
-        var rgb = [Float](repeating: 0, count: pixelCount * 3)
-        for i in 0..<pixelCount {
-            rgb[i * 3] = rgba[i * 4]
-            rgb[i * 3 + 1] = rgba[i * 4 + 1]
-            rgb[i * 3 + 2] = rgba[i * 4 + 2]
-        }
+        let floatCount = width * height * 3
+        let srcPtr = outBuf.contents().bindMemory(to: Float.self, capacity: floatCount)
+        let rgb = Array(UnsafeBufferPointer(start: srcPtr, count: floatCount))
         return RGBImage(width: width, height: height, pixels: rgb)
     }
 
-    // MARK: - Internal GPU Execution
+    /// Generates a 1:1 full-resolution shadow or highlight clipping overlay directly on Metal GPU.
+    func renderClippingOverlay(_ image: CGImage, shadows: Bool) -> CGImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        let width = image.width, height = image.height
+        guard width > 0, height > 0 else { return nil }
+        let bpr = width * 4
+        let byteCount = bpr * height
+        guard let inBuf = device.makeBuffer(length: byteCount, options: .storageModeShared),
+              let outBuf = device.makeBuffer(length: byteCount, options: .storageModeShared),
+              let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: inBuf.contents(),
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bpr,
+                space: image.colorSpace ?? sRGB,
+                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+              )
+        else { return nil }
+        ctx.interpolationQuality = .none
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-    private func uploadOrCached(_ image: RGBImage, cacheKey: Int) -> MTLTexture? {
-        if cacheKey != 0, let hit = inputCache.first(where: { $0.cacheKey == cacheKey && $0.width == image.width && $0.height == image.height }) {
-            return hit.texture
+        guard let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+        var params = SIMD4<UInt32>(UInt32(width), UInt32(height), shadows ? 1 : 0, 0)
+        enc.setBuffer(inBuf, offset: 0, index: 0)
+        enc.setBuffer(outBuf, offset: 0, index: 1)
+        enc.setBytes(&params, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+        dispatch(enc, pClipOverlay, width: width, height: height)
+        enc.endEncoding()
+        cmd.commit()
+        cmd.waitUntilCompleted()
+        guard cmd.status == .completed else { return nil }
+
+        let data = Data(bytes: outBuf.contents(), count: byteCount)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                       bytesPerRow: bpr, space: sRGB, bitmapInfo: bitmapInfo,
+                       provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
+    }
+
+    // MARK: - Cached Buffers, Pooled Textures & Hardware MPS Kernels
+
+    /// Direct zero-repacking upload of packed float3 RGB into a shared Apple Silicon `MTLBuffer`.
+    private func uploadOrCached(_ image: RGBImage, cacheKey: Int) -> MTLBuffer? {
+        if cacheKey != 0,
+           let hit = inputCache.first(where: { $0.cacheKey == cacheKey && $0.width == image.width && $0.height == image.height }) {
+            return hit.buffer
         }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: .rgba32Float, width: image.width, height: image.height, mipmapped: false
-        )
-        desc.usage = [.shaderRead]
-        desc.storageMode = .shared
-        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
-        let count = image.width * image.height
-        var rgba = [Float](repeating: 1, count: count * 4)
-        image.pixels.withUnsafeBufferPointer { src in
-            rgba.withUnsafeMutableBufferPointer { dst in
-                guard let s = src.baseAddress, let d = dst.baseAddress else { return }
-                for i in 0..<count {
-                    d[i * 4] = s[i * 3]
-                    d[i * 4 + 1] = s[i * 3 + 1]
-                    d[i * 4 + 2] = s[i * 3 + 2]
-                }
-            }
+        let byteCount = image.pixels.count * MemoryLayout<Float>.stride
+        let buf: MTLBuffer? = image.pixels.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return nil }
+            return device.makeBuffer(bytes: base, length: byteCount, options: .storageModeShared)
         }
-        rgba.withUnsafeBytes { ptr in
-            guard let base = ptr.baseAddress else { return }
-            tex.replace(region: MTLRegionMake2D(0, 0, image.width, image.height),
-                        mipmapLevel: 0, withBytes: base, bytesPerRow: image.width * 16)
-        }
+        guard let buf else { return nil }
         if cacheKey != 0 {
             inputCache.removeAll { $0.cacheKey == cacheKey }
             if inputCache.count >= 3 { inputCache.removeFirst() }
-            inputCache.append(CachedInput(cacheKey: cacheKey, width: image.width, height: image.height, texture: tex))
+            inputCache.append(CachedInput(cacheKey: cacheKey, width: image.width, height: image.height, buffer: buf))
         }
-        return tex
+        return buf
     }
 
-    private func makeTex(_ format: MTLPixelFormat, width: Int, height: Int, shared: Bool = false) -> MTLTexture? {
-        let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: format, width: max(1, width), height: max(1, height), mipmapped: false)
+    private func makeTex(_ format: MTLPixelFormat, width: Int, height: Int) -> MTLTexture? {
+        let d = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: format, width: max(1, width), height: max(1, height), mipmapped: false
+        )
         d.usage = [.shaderRead, .shaderWrite]
-        d.storageMode = shared ? .shared : .private
+        d.storageMode = .private
         return device.makeTexture(descriptor: d)
     }
 
@@ -323,12 +341,46 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         texMedTex = makeTex(.r32Float, width: width, height: height)
         texFineTex = makeTex(.r32Float, width: width, height: height)
         sharpBlurTex = makeTex(.r32Float, width: width, height: height)
-        outROMMTex = makeTex(.rgba32Float, width: width, height: height, shared: true)
-        outP3_8Tex = makeTex(.bgra8Unorm, width: width, height: height, shared: true)
-        outP3_16Tex = makeTex(.rgba16Unorm, width: width, height: height, shared: true)
+        outROMMBuf = device.makeBuffer(length: width * height * 3 * MemoryLayout<Float>.stride, options: .storageModeShared)
+        outP3_8Buf = device.makeBuffer(length: width * height * 4, options: .storageModeShared)
+        outP3_16Buf = device.makeBuffer(length: width * height * 8, options: .storageModeShared)
+        guidedPools.removeAll(keepingCapacity: true)
         scratchW = width
         scratchH = height
-        return workTex != nil && lumTex != nil && outROMMTex != nil && outP3_8Tex != nil && outP3_16Tex != nil
+        return workTex != nil && lumTex != nil && outROMMBuf != nil && outP3_8Buf != nil && outP3_16Buf != nil
+    }
+
+    private func guidedPool(slot: Int, width: Int, height: Int) -> GuidedPool? {
+        let key = GuidedKey(slot: slot, w: width, h: height)
+        if let hit = guidedPools[key] { return hit }
+        guard let mom = makeTex(.rgba32Float, width: width, height: height),
+              let mean4 = makeTex(.rgba32Float, width: width, height: height),
+              let abRaw = makeTex(.rg32Float, width: width, height: height),
+              let abSmooth = makeTex(.rg32Float, width: width, height: height) else { return nil }
+        let pool = GuidedPool(mom: mom, mean4: mean4, abRaw: abRaw, abSmooth: abSmooth)
+        if guidedPools.count >= 8 { guidedPools.removeAll(keepingCapacity: true) }
+        guidedPools[key] = pool
+        return pool
+    }
+
+    private func boxFilter(radius: Int) -> MPSImageBox {
+        let k = max(1, radius) * 2 + 1
+        if let hit = mpsBoxCache[k] { return hit }
+        let f = MPSImageBox(device: device, kernelWidth: k, kernelHeight: k)
+        f.edgeMode = .clamp
+        if mpsBoxCache.count >= 24 { mpsBoxCache.removeAll(keepingCapacity: true) }
+        mpsBoxCache[k] = f
+        return f
+    }
+
+    private func minFilter(radius: Int) -> MPSImageAreaMin {
+        let k = max(1, radius) * 2 + 1
+        if let hit = mpsMinCache[k] { return hit }
+        let f = MPSImageAreaMin(device: device, kernelWidth: k, kernelHeight: k)
+        f.edgeMode = .clamp
+        if mpsMinCache.count >= 16 { mpsMinCache.removeAll(keepingCapacity: true) }
+        mpsMinCache[k] = f
+        return f
     }
 
     private func uploadLUTs(_ luts: NativePostDevelop.FrameLUTs) {
@@ -361,9 +413,10 @@ final class NativePostDevelopMetal: @unchecked Sendable {
                             threadsPerThreadgroup: MTLSize(width: w, height: h, depth: 1))
     }
 
-    /// Runs a fast subsampled GPU guided filter returning an `rg32Float` `(a, b)` coefficient texture.
+    /// Runs a zero-allocation, O(1)-radius MPS-accelerated guided filter returning `(a, b)` in `rg32Float`.
     private func runGuidedFilter(
         cmd: MTLCommandBuffer,
+        slot: Int,
         guide: MTLTexture,
         input: MTLTexture,
         fullW: Int,
@@ -377,72 +430,39 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         let sh = max(1, (fullH + s - 1) / s)
         let rSub = max(1, radius / s)
 
-        guard let mom = makeTex(.rgba32Float, width: sw, height: sh),
-              let tmp4 = makeTex(.rgba32Float, width: sw, height: sh),
-              let mean4 = makeTex(.rgba32Float, width: sw, height: sh),
-              let abRaw = makeTex(.rg32Float, width: sw, height: sh),
-              let tmp2 = makeTex(.rg32Float, width: sw, height: sh),
-              let abSmooth = makeTex(.rg32Float, width: sw, height: sh),
-              let enc = cmd.makeComputeCommandEncoder() else { return nil }
+        guard let pool = guidedPool(slot: slot, width: sw, height: sh) else { return nil }
 
+        // 1. Downsample moments (I, I^2, P, I*P)
+        guard let enc1 = cmd.makeComputeCommandEncoder() else { return nil }
         var u = GuidedUniforms(radius: Int32(s), eps: eps, width: Int32(fullW), height: Int32(fullH))
-        enc.setTexture(guide, index: 0)
-        enc.setTexture(input, index: 1)
-        enc.setTexture(mom, index: 2)
-        enc.setBytes(&u, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pDownsample, width: sw, height: sh)
+        enc1.setTexture(guide, index: 0)
+        enc1.setTexture(input, index: 1)
+        enc1.setTexture(pool.mom, index: 2)
+        enc1.setBytes(&u, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
+        dispatch(enc1, pDownsample, width: sw, height: sh)
+        enc1.endEncoding()
 
+        // 2. O(1) Apple Silicon hardware MPSImageBox over packed float4 moments
+        let box = boxFilter(radius: rSub)
+        box.encode(commandBuffer: cmd, sourceTexture: pool.mom, destinationTexture: pool.mean4)
+
+        // 3. Compute (a, b) = (cov / (var + eps), meanP - a * meanI)
+        guard let enc2 = cmd.makeComputeCommandEncoder() else { return nil }
         var ub = GuidedUniforms(radius: Int32(rSub), eps: eps, width: Int32(sw), height: Int32(sh))
-        enc.setTexture(mom, index: 0)
-        enc.setTexture(tmp4, index: 1)
-        enc.setBytes(&ub, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pBoxH4, width: sw, height: sh)
+        enc2.setTexture(pool.mean4, index: 0)
+        enc2.setTexture(pool.abRaw, index: 1)
+        enc2.setBytes(&ub, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
+        dispatch(enc2, pGuidedAB, width: sw, height: sh)
+        enc2.endEncoding()
 
-        enc.setTexture(tmp4, index: 0)
-        enc.setTexture(mean4, index: 1)
-        enc.setBytes(&ub, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pBoxV4, width: sw, height: sh)
-
-        enc.setTexture(mean4, index: 0)
-        enc.setTexture(abRaw, index: 1)
-        enc.setBytes(&ub, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pGuidedAB, width: sw, height: sh)
-
-        enc.setTexture(abRaw, index: 0)
-        enc.setTexture(tmp2, index: 1)
-        enc.setBytes(&ub, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pBoxH2, width: sw, height: sh)
-
-        enc.setTexture(tmp2, index: 0)
-        enc.setTexture(abSmooth, index: 1)
-        enc.setBytes(&ub, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pBoxV2, width: sw, height: sh)
-
-        enc.endEncoding()
-        return abSmooth
-    }
-
-    private func runBoxBlur1(
-        cmd: MTLCommandBuffer, src: MTLTexture, tmp: MTLTexture, dst: MTLTexture,
-        width: Int, height: Int, radius: Int
-    ) {
-        guard let enc = cmd.makeComputeCommandEncoder() else { return }
-        var u = GuidedUniforms(radius: Int32(max(1, radius)), eps: 0, width: Int32(width), height: Int32(height))
-        enc.setTexture(src, index: 0)
-        enc.setTexture(tmp, index: 1)
-        enc.setBytes(&u, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pBoxH1, width: width, height: height)
-
-        enc.setTexture(tmp, index: 0)
-        enc.setTexture(dst, index: 1)
-        enc.setBytes(&u, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-        dispatch(enc, pBoxV1, width: width, height: height)
-        enc.endEncoding()
+        // 4. O(1) Apple Silicon hardware MPSImageBox over (a, b)
+        box.encode(commandBuffer: cmd, sourceTexture: pool.abRaw, destinationTexture: pool.abSmooth)
+        return pool.abSmooth
     }
 
     private func encodePipeline(
-        input: MTLTexture,
-        output: MTLTexture,
+        input: MTLBuffer,
+        outputBuf: MTLBuffer,
         finishPipe: MTLComputePipelineState,
         width: Int,
         height: Int,
@@ -482,47 +502,39 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             color0: SIMD4(params.hslActive ? 1 : 0, params.grayMixerActive ? 1 : 0,
                           (hasTex && min(width, height) >= 8) ? 1 : 0, params.colorActive ? 1 : 0),
             vig0: SIMD4(params.vignetteAmount, params.vignetteMidpoint, params.vignetteFeather, params.vignetteRoundness),
-            vig1: SIMD4(params.vignetteHighlights, Float(width), Float(height), 0)
+            vig1: SIMD4(params.vignetteHighlights, Float(width), Float(height), params.exposureEV)
         )
 
-        // Stage 1: ROMM -> Linear -> WB -> Calibration -> Exposure -> MelissaRGB + Lum + minChan
+        // Stage 1: Direct packed float3 ROMM -> Linear (WB + Calibration + Exposure + Rolloff) -> MelissaRGB + Lum
         guard let enc1 = cmd.makeComputeCommandEncoder() else { return false }
-        enc1.setTexture(input, index: 0)
-        enc1.setTexture(workTex, index: 1)
-        enc1.setTexture(lumTex, index: 2)
-        enc1.setTexture(auxA, index: 3)
-        enc1.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 0)
+        enc1.setBuffer(input, offset: 0, index: 0)
+        enc1.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 1)
+        enc1.setTexture(workTex, index: 0)
+        enc1.setTexture(lumTex, index: 1)
+        enc1.setTexture(auxA, index: 2)
         dispatch(enc1, pStage1, width: width, height: height)
         enc1.endEncoding()
 
-        // Stage 2: GPU Dark Channel Prior Dehaze (when active)
+        // Stage 2: Hardware MPS Dark Channel Prior Dehaze (when active)
         if params.dehaze != 0 {
             let minDim = min(width, height)
             let patchR = max(1, minDim / 96)
+            minFilter(radius: patchR).encode(commandBuffer: cmd, sourceTexture: auxA, destinationTexture: auxB)
+
             if let enc = cmd.makeComputeCommandEncoder() {
-                var uMin = GuidedUniforms(radius: Int32(patchR), eps: 0, width: Int32(width), height: Int32(height))
-                enc.setTexture(auxA, index: 0)
-                enc.setTexture(auxB, index: 1)
-                enc.setBytes(&uMin, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-                dispatch(enc, pMinH, width: width, height: height)
-                enc.setTexture(auxB, index: 0)
-                enc.setTexture(auxA, index: 1)
-                enc.setBytes(&uMin, length: MemoryLayout<GuidedUniforms>.stride, index: 0)
-                dispatch(enc, pMinV, width: width, height: height)
-                // Compute raw transmission (positive dehaze) or dark channel veil (negative dehaze)
                 var du = DehazeUniforms(
                     airlight: SIMD4(0.92, 0.92, 0.92, params.dehaze),
                     params: SIMD4(0.20 + 0.14 * (1 - abs(params.dehaze)), abs(params.dehaze) * 0.62, Float(width), Float(height))
                 )
-                enc.setTexture(auxA, index: 0)
-                enc.setTexture(auxB, index: 1)
+                enc.setTexture(auxB, index: 0)
+                enc.setTexture(auxA, index: 1)
                 enc.setBytes(&du, length: MemoryLayout<DehazeUniforms>.stride, index: 0)
                 dispatch(enc, pDehazePrep, width: width, height: height)
                 enc.endEncoding()
             }
             let guideR = max(2, minDim / 24)
-            let guideSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            if let dGuide = runGuidedFilter(cmd: cmd, guide: lumTex, input: auxB, fullW: width, fullH: height,
+            let guideSub = minDim >= 2048 ? 8 : (minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1))
+            if let dGuide = runGuidedFilter(cmd: cmd, slot: 0, guide: lumTex, input: auxA, fullW: width, fullH: height,
                                             radius: guideR, eps: params.dehaze > 0 ? 0.002 : 0.01, subsample: guideSub),
                let enc = cmd.makeComputeCommandEncoder() {
                 var du = DehazeUniforms(
@@ -538,18 +550,18 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             }
         }
 
-        // Stage 3: GPU Multi-Scale Guided Filter Highlights & Shadows + Whites + Blacks + Contrast
+        // Stage 3: Hardware MPS Multi-Scale Guided Filter Highlights & Shadows + Whites + Blacks + Contrast
         var hsCoarse: MTLTexture = dummyRG
         var hsMid: MTLTexture = dummyRG
         if hasHS {
             let minDim = min(width, height)
             let coarseR = max(3, minDim / 20)
             let midR = max(2, minDim / 64)
-            let coarseSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            let midSub = minDim >= 16 ? 2 : 1
-            if let c = runGuidedFilter(cmd: cmd, guide: lumTex, input: lumTex, fullW: width, fullH: height,
+            let coarseSub = minDim >= 2048 ? 8 : (minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1))
+            let midSub = minDim >= 2048 ? 4 : (minDim >= 16 ? 2 : 1)
+            if let c = runGuidedFilter(cmd: cmd, slot: 1, guide: lumTex, input: lumTex, fullW: width, fullH: height,
                                        radius: coarseR, eps: 0.020, subsample: coarseSub) { hsCoarse = c }
-            if let m = runGuidedFilter(cmd: cmd, guide: lumTex, input: lumTex, fullW: width, fullH: height,
+            if let m = runGuidedFilter(cmd: cmd, slot: 2, guide: lumTex, input: lumTex, fullW: width, fullH: height,
                                        radius: midR, eps: 0.012, subsample: midSub) { hsMid = m }
         }
 
@@ -566,14 +578,15 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             enc.endEncoding()
         }
 
-        // Stage 4: GPU Bandpass Texture, Guided Clarity, and Edge-Masked Sharpening
+        // Stage 4: Hardware MPS Bandpass Texture, Guided Clarity, and Edge-Masked Sharpening
         if hasTex {
             let maxDim = max(width, height)
             let medR = max(1, Int((Float(maxDim) / 300.0).rounded()))
-            runBoxBlur1(cmd: cmd, src: lumTex, tmp: auxA, dst: auxB, width: width, height: height, radius: medR)
-            runBoxBlur1(cmd: cmd, src: auxB, tmp: auxA, dst: texMedTex, width: width, height: height, radius: medR)
+            let medBox = boxFilter(radius: medR)
+            medBox.encode(commandBuffer: cmd, sourceTexture: lumTex, destinationTexture: auxB)
+            medBox.encode(commandBuffer: cmd, sourceTexture: auxB, destinationTexture: texMedTex)
             if min(width, height) >= 8 {
-                runBoxBlur1(cmd: cmd, src: lumTex, tmp: auxA, dst: texFineTex, width: width, height: height, radius: 1)
+                boxFilter(radius: 1).encode(commandBuffer: cmd, sourceTexture: lumTex, destinationTexture: texFineTex)
             }
         }
 
@@ -581,17 +594,17 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         if hasClar {
             let minDim = min(width, height)
             let clarR = max(2, minDim / 36)
-            let clarSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            if let g = runGuidedFilter(cmd: cmd, guide: lumTex, input: lumTex, fullW: width, fullH: height,
+            let clarSub = minDim >= 2048 ? 8 : (minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1))
+            if let g = runGuidedFilter(cmd: cmd, slot: 3, guide: lumTex, input: lumTex, fullW: width, fullH: height,
                                        radius: clarR, eps: 0.025, subsample: clarSub) { clarGuide = g }
         }
 
         if hasSharp {
             let sr = max(1, Int(params.sharpenRadius.rounded()))
-            runBoxBlur1(cmd: cmd, src: lumTex, tmp: auxA, dst: sharpBlurTex, width: width, height: height, radius: sr)
+            boxFilter(radius: sr).encode(commandBuffer: cmd, sourceTexture: lumTex, destinationTexture: sharpBlurTex)
         }
 
-        // Stage 5: Fused Finishing (Presence + Curves + HSL + Vibrance/Sat + Color Grading + Vignette + Output Encode)
+        // Stage 5: Fused Finishing writing directly to shared output buffer
         guard let encFin = cmd.makeComputeCommandEncoder() else { return false }
         encFin.setTexture(workTex, index: 0)
         encFin.setTexture(lumTex, index: 1)
@@ -599,12 +612,12 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         encFin.setTexture(hasTex ? texFineTex : dummyR, index: 3)
         encFin.setTexture(clarGuide, index: 4)
         encFin.setTexture(hasSharp ? sharpBlurTex : dummyR, index: 5)
-        encFin.setTexture(output, index: 6)
         encFin.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 0)
         encFin.setBuffer(masterCurveBuf, offset: 0, index: 1)
         encFin.setBuffer(rgbCurvesBuf, offset: 0, index: 2)
         encFin.setBuffer(hueMixerBuf, offset: 0, index: 3)
         encFin.setBuffer(colorGradeBuf, offset: 0, index: 4)
+        encFin.setBuffer(outputBuf, offset: 0, index: 5)
         dispatch(encFin, finishPipe, width: width, height: height)
         encFin.endEncoding()
 
@@ -635,7 +648,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float4 tone2; // sharpenMasking, refine, vibrance, saturation
         uint4 color0; // hslActive, grayMixerActive, hasTexFine, colorActive
         float4 vig0;  // amount, midpoint, feather, roundness
-        float4 vig1;  // highlights, width, height, 0
+        float4 vig1;  // highlights, width, height, exposureEV
     };
 
     struct GuidedUniforms {
@@ -708,6 +721,13 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         return t * t * (3.0f - 2.0f * t);
     }
 
+    inline float exposureRolloff(float x, float ev) {
+        if (ev <= 0.05f || x <= 0.80f) return x;
+        float excess = x - 0.80f;
+        float softness = min(0.55f, 0.18f + 0.14f * ev);
+        return 0.80f + excess / (1.0f + excess * softness);
+    }
+
     inline float lookup1024(device const float* lut, float v) {
         if (v <= 0.0f) return lut[0];
         if (v >= 1.0f) return lut[1024];
@@ -753,7 +773,6 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         if (h < 0.0f) h += 360.0f;
         float sector = h * (1.0f / 60.0f);
         int idx = int(sector);
-        float f = sector - float(idx);
         float x = chroma * (1.0f - abs(fmod(sector, 2.0f) - 1.0f));
         float3 base;
         switch (idx) {
@@ -785,30 +804,31 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     inline float mapShadowsBase(float l, float shadows) {
         if (shadows == 0.0f || l <= 0.0f) return max(0.0f, l);
         if (l >= 1.0f) return l;
-        float weight = pow(1.0f - l, 2.4f);
-        return pow(l, 1.0f - 0.55f * shadows * weight);
+        float weight = pow(1.0f - l, 1.85f);
+        float strength = shadows >= 0.0f ? 0.72f : 0.62f;
+        return pow(l, 1.0f - strength * shadows * weight);
     }
 
     inline float mapHighlightsBase(float l, float highlights) {
         if (highlights == 0.0f || l <= 0.0f) return max(0.0f, l);
         if (highlights < 0.0f) {
-            float g = l <= 1.0f ? pow(l, 2.2f) * (1.45f - 0.45f * l) : (1.0f + 1.15f * (l - 1.0f));
-            return max(0.0f, l + highlights * 0.26f * g);
+            float g = l <= 1.0f ? pow(l, 1.85f) * (1.42f - 0.42f * l) : (1.0f + 1.15f * (l - 1.0f));
+            return max(0.0f, l + highlights * 0.34f * g);
         } else {
             if (l >= 1.0f) return l;
-            return l + highlights * 0.24f * l * l * (1.0f - l) * 3.8f;
+            return l + highlights * 0.30f * l * l * (1.0f - l) * 3.6f;
         }
     }
 
     inline float whitesCurve(float x, float whites) {
         if (x <= 0.0f) return 0.0f;
         float u = min(x, 1.0f);
-        float w = 0.25f + 0.75f * (u * u * (3.0f - 2.0f * u));
+        float w = 0.22f + 0.78f * (u * u * (3.0f - 2.0f * u));
         if (whites >= 0.0f) {
-            float sc = 1.0f / (1.0f - 0.28f * whites);
+            float sc = 1.0f / (1.0f - 0.38f * whites);
             return x * (1.0f + (sc - 1.0f) * w);
         } else {
-            return x * (1.0f + 0.24f * whites * w);
+            return x * (1.0f + 0.28f * whites * w);
         }
     }
 
@@ -819,18 +839,20 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         return 0.04f * t * t;
     }
 
-    // MARK: - Stage 1: ROMM -> Linear (WB + Calibration + Exposure) -> MelissaRGB + Lum
+    // MARK: - Stage 1: Direct float3 ROMM -> Linear (WB + Calibration + Exposure + Rolloff) -> MelissaRGB + Lum
 
     kernel void post_stage1(
-        texture2d<float, access::read> inTex [[texture(0)]],
-        texture2d<float, access::write> workTex [[texture(1)]],
-        texture2d<float, access::write> lumTex [[texture(2)]],
-        texture2d<float, access::write> minTex [[texture(3)]],
-        constant PostUniforms& u [[buffer(0)]],
+        device const float* inRGB [[buffer(0)]],
+        constant PostUniforms& u [[buffer(1)]],
+        texture2d<float, access::write> workTex [[texture(0)]],
+        texture2d<float, access::write> lumTex [[texture(1)]],
+        texture2d<float, access::write> minTex [[texture(2)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= inTex.get_width() || gid.y >= inTex.get_height()) return;
-        float3 raw = clamp(inTex.read(gid).rgb, 0.0f, 1.0f);
+        uint w = uint(u.vig1.y), h = uint(u.vig1.z);
+        if (gid.x >= w || gid.y >= h) return;
+        size_t base = (size_t(gid.y) * size_t(w) + size_t(gid.x)) * 3;
+        float3 raw = clamp(float3(inRGB[base], inRGB[base + 1], inRGB[base + 2]), 0.0f, 1.0f);
         float3 lin = decodeROMM(raw);
         if (u.flags0.x != 0) {
             lin = max(float3(dot(u.wbRow0.xyz, lin), dot(u.wbRow1.xyz, lin), dot(u.wbRow2.xyz, lin)), 0.0f);
@@ -840,12 +862,16 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             float st = u.tone0.y;
             if (abs(st) > 1e-5f) {
                 float y = clamp(proPhotoLight(lin), 0.0f, 1.0f);
-                float w = (1.0f - y) * (1.0f - y) * st * 0.08f;
-                lin = max(float3(lin.x * (1.0f + w * 0.5f), lin.y * (1.0f - w), lin.z * (1.0f + w * 0.5f)), 0.0f);
+                float wt = (1.0f - y) * (1.0f - y) * st * 0.08f;
+                lin = max(float3(lin.x * (1.0f + wt * 0.5f), lin.y * (1.0f - wt), lin.z * (1.0f + wt * 0.5f)), 0.0f);
             }
         }
         if (u.flags0.z != 0) {
             lin *= u.tone0.x;
+            float ev = u.vig1.w;
+            if (ev > 0.05f) {
+                lin = float3(exposureRolloff(lin.x, ev), exposureRolloff(lin.y, ev), exposureRolloff(lin.z, ev));
+            }
         }
         float3 mel = encodeMelissa(lin);
         float lum = encodeMelissa1(max(0.0f, proPhotoLight(lin)));
@@ -854,7 +880,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         minTex.write(float4(min(clamp(mel.x, 0.0f, 1.0f), min(clamp(mel.y, 0.0f, 1.0f), clamp(mel.z, 0.0f, 1.0f))), 0.0f, 0.0f, 1.0f), gid);
     }
 
-    // MARK: - Guided Filter & Box Blur Helpers
+    // MARK: - Guided Filter Moments & Coefficients (Box Filtering handled by hardware MPSImageBox)
 
     kernel void post_downsample_moments(
         texture2d<float, access::read> guide [[texture(0)]],
@@ -869,8 +895,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         int y0 = int(gid.y) * s;
         int x1 = min(u.width, x0 + s);
         int y1 = min(u.height, y0 + s);
-        float sumI = 0.0f, sumP = 0.0f;
-        float cnt = 0.0f;
+        float sumI = 0.0f, sumP = 0.0f, cnt = 0.0f;
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
                 sumI += guide.read(uint2(x, y)).x;
@@ -882,38 +907,6 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float g = sumI * inv;
         float p = sumP * inv;
         outMom.write(float4(g, g * g, p, g * p), gid);
-    }
-
-    kernel void post_box_h_f4(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float4 sum = float4(0.0f);
-        for (int k = -r; k <= r; ++k) {
-            int sx = clamp(int(gid.x) + k, 0, u.width - 1);
-            sum += src.read(uint2(sx, gid.y));
-        }
-        dst.write(sum / float(2 * r + 1), gid);
-    }
-
-    kernel void post_box_v_f4(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float4 sum = float4(0.0f);
-        for (int k = -r; k <= r; ++k) {
-            int sy = clamp(int(gid.y) + k, 0, u.height - 1);
-            sum += src.read(uint2(gid.x, sy));
-        }
-        dst.write(sum / float(2 * r + 1), gid);
     }
 
     kernel void post_guided_ab(
@@ -931,103 +924,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         outAB.write(float4(a, b, 0.0f, 0.0f), gid);
     }
 
-    kernel void post_box_h_f2(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float2 sum = float2(0.0f);
-        for (int k = -r; k <= r; ++k) {
-            int sx = clamp(int(gid.x) + k, 0, u.width - 1);
-            sum += src.read(uint2(sx, gid.y)).xy;
-        }
-        dst.write(float4(sum / float(2 * r + 1), 0.0f, 0.0f), gid);
-    }
-
-    kernel void post_box_v_f2(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float2 sum = float2(0.0f);
-        for (int k = -r; k <= r; ++k) {
-            int sy = clamp(int(gid.y) + k, 0, u.height - 1);
-            sum += src.read(uint2(gid.x, sy)).xy;
-        }
-        dst.write(float4(sum / float(2 * r + 1), 0.0f, 0.0f), gid);
-    }
-
-    kernel void post_box_h_f1(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float sum = 0.0f;
-        for (int k = -r; k <= r; ++k) {
-            int sx = clamp(int(gid.x) + k, 0, u.width - 1);
-            sum += src.read(uint2(sx, gid.y)).x;
-        }
-        dst.write(float4(sum / float(2 * r + 1), 0.0f, 0.0f, 1.0f), gid);
-    }
-
-    kernel void post_box_v_f1(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float sum = 0.0f;
-        for (int k = -r; k <= r; ++k) {
-            int sy = clamp(int(gid.y) + k, 0, u.height - 1);
-            sum += src.read(uint2(gid.x, sy)).x;
-        }
-        dst.write(float4(sum / float(2 * r + 1), 0.0f, 0.0f, 1.0f), gid);
-    }
-
     // MARK: - Dehaze
-
-    kernel void post_min_h(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float m = 1e6f;
-        for (int k = -r; k <= r; ++k) {
-            int sx = clamp(int(gid.x) + k, 0, u.width - 1);
-            m = min(m, src.read(uint2(sx, gid.y)).x);
-        }
-        dst.write(float4(m, 0.0f, 0.0f, 1.0f), gid);
-    }
-
-    kernel void post_min_v(
-        texture2d<float, access::read> src [[texture(0)]],
-        texture2d<float, access::write> dst [[texture(1)]],
-        constant GuidedUniforms& u [[buffer(0)]],
-        uint2 gid [[thread_position_in_grid]]
-    ) {
-        if (int(gid.x) >= u.width || int(gid.y) >= u.height) return;
-        int r = u.radius;
-        float m = 1e6f;
-        for (int k = -r; k <= r; ++k) {
-            int sy = clamp(int(gid.y) + k, 0, u.height - 1);
-            m = min(m, src.read(uint2(gid.x, sy)).x);
-        }
-        dst.write(float4(m, 0.0f, 0.0f, 1.0f), gid);
-    }
 
     kernel void post_dehaze_prep(
         texture2d<float, access::read> darkTex [[texture(0)]],
@@ -1278,14 +1175,17 @@ final class NativePostDevelopMetal: @unchecked Sendable {
                     float pos = hue * (512.0f / 360.0f);
                     int i0 = int(pos) & 511;
                     float4 entry = mix(hueMixerLUT[i0], hueMixerLUT[(i0 + 1) & 511], pos - floor(pos));
-                    float satW = smoothstepC(0.0f, 0.25f, satHSV);
+                    float satW = smoothstepC(0.0f, 0.15f, satHSV);
                     hueShift = entry.x * satW;
                     hslSatScale = entry.y;
                     if (entry.z != 0.0f) {
-                        float dL = entry.z * satW * 0.45f;
-                        lTarget = dL >= 0.0f
-                            ? clamp(lm + dL * (1.0f - lm) * smoothstepC(0.0f, 0.15f, lm), 0.0f, 1.0f)
-                            : clamp(lm * (1.0f + dL * 0.85f), 0.0f, 1.0f);
+                        float gain = exp2(entry.z * satW * 0.85f);
+                        if (gain >= 1.0f) {
+                            float lifted = lm * gain;
+                            lTarget = clamp(lm + (lifted - lm) * (1.0f - lm * 0.55f), 0.0f, 1.0f);
+                        } else {
+                            lTarget = clamp(lm * gain, 0.0f, 1.0f);
+                        }
                     }
                 }
 
@@ -1385,19 +1285,23 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         texture2d<float, access::read> texFine [[texture(3)]],
         texture2d<float, access::read> clarGuide [[texture(4)]],
         texture2d<float, access::read> sharpBlur [[texture(5)]],
-        texture2d<float, access::write> outTex [[texture(6)]],
         constant PostUniforms& u [[buffer(0)]],
         device const float* masterCurveLUT [[buffer(1)]],
         device const float4* rgbCurvesLUT [[buffer(2)]],
         device const float4* hueMixerLUT [[buffer(3)]],
         device const float4* colorGradeLUT [[buffer(4)]],
+        device float* outRGB [[buffer(5)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        uint w = uint(u.vig1.y), h = uint(u.vig1.z);
+        if (gid.x >= w || gid.y >= h) return;
         float3 mel = computeFinishedMelissa(gid, workTex, lumTex, texMed, texFine, clarGuide, sharpBlur,
                                             u, masterCurveLUT, rgbCurvesLUT, hueMixerLUT, colorGradeLUT);
         float3 romm = clamp(encodeROMM(decodeMelissa(mel)), 0.0f, 1.0f);
-        outTex.write(float4(romm, 1.0f), gid);
+        size_t base = (size_t(gid.y) * size_t(w) + size_t(gid.x)) * 3;
+        outRGB[base] = romm.x;
+        outRGB[base + 1] = romm.y;
+        outRGB[base + 2] = romm.z;
     }
 
     kernel void post_finish_p3_8(
@@ -1407,21 +1311,25 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         texture2d<float, access::read> texFine [[texture(3)]],
         texture2d<float, access::read> clarGuide [[texture(4)]],
         texture2d<float, access::read> sharpBlur [[texture(5)]],
-        texture2d<float, access::write> outTex [[texture(6)]],
         constant PostUniforms& u [[buffer(0)]],
         device const float* masterCurveLUT [[buffer(1)]],
         device const float4* rgbCurvesLUT [[buffer(2)]],
         device const float4* hueMixerLUT [[buffer(3)]],
         device const float4* colorGradeLUT [[buffer(4)]],
+        device uchar4* outBGRA [[buffer(5)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        uint w = uint(u.vig1.y), h = uint(u.vig1.z);
+        if (gid.x >= w || gid.y >= h) return;
         float3 mel = computeFinishedMelissa(gid, workTex, lumTex, texMed, texFine, clarGuide, sharpBlur,
                                             u, masterCurveLUT, rgbCurvesLUT, hueMixerLUT, colorGradeLUT);
         float3 linPP = decodeMelissa(mel);
         float3 linP3 = clamp(kProPhotoToDisplayP3 * linPP, 0.0f, 1.0f);
         float3 p3 = clamp(encodeMelissa(linP3), 0.0f, 1.0f);
-        outTex.write(float4(p3, 1.0f), gid);
+        uchar r = uchar(p3.x * 255.0f + 0.5f);
+        uchar g = uchar(p3.y * 255.0f + 0.5f);
+        uchar b = uchar(p3.z * 255.0f + 0.5f);
+        outBGRA[size_t(gid.y) * size_t(w) + size_t(gid.x)] = uchar4(b, g, r, 255);
     }
 
     kernel void post_finish_p3_16(
@@ -1431,21 +1339,46 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         texture2d<float, access::read> texFine [[texture(3)]],
         texture2d<float, access::read> clarGuide [[texture(4)]],
         texture2d<float, access::read> sharpBlur [[texture(5)]],
-        texture2d<float, access::write> outTex [[texture(6)]],
         constant PostUniforms& u [[buffer(0)]],
         device const float* masterCurveLUT [[buffer(1)]],
         device const float4* rgbCurvesLUT [[buffer(2)]],
         device const float4* hueMixerLUT [[buffer(3)]],
         device const float4* colorGradeLUT [[buffer(4)]],
+        device ushort4* outRGBA [[buffer(5)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
-        if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) return;
+        uint w = uint(u.vig1.y), h = uint(u.vig1.z);
+        if (gid.x >= w || gid.y >= h) return;
         float3 mel = computeFinishedMelissa(gid, workTex, lumTex, texMed, texFine, clarGuide, sharpBlur,
                                             u, masterCurveLUT, rgbCurvesLUT, hueMixerLUT, colorGradeLUT);
         float3 linPP = decodeMelissa(mel);
         float3 linP3 = clamp(kProPhotoToDisplayP3 * linPP, 0.0f, 1.0f);
         float3 p3 = clamp(encodeMelissa(linP3), 0.0f, 1.0f);
-        outTex.write(float4(p3, 1.0f), gid);
+        ushort r = ushort(p3.x * 65535.0f + 0.5f);
+        ushort g = ushort(p3.y * 65535.0f + 0.5f);
+        ushort b = ushort(p3.z * 65535.0f + 0.5f);
+        outRGBA[size_t(gid.y) * size_t(w) + size_t(gid.x)] = ushort4(r, g, b, 65535);
+    }
+
+    kernel void clip_overlay_bgra8(
+        device const uchar4* inBGRA [[buffer(0)]],
+        device uchar4* outBGRA [[buffer(1)]],
+        constant uint4& p [[buffer(2)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = p.x, h = p.y;
+        if (gid.x >= w || gid.y >= h) return;
+        size_t idx = size_t(gid.y) * size_t(w) + size_t(gid.x);
+        uchar4 px = inBGRA[idx]; // .x = B, .y = G, .z = R
+        if (p.z != 0) {
+            bool clipped = (px.x == 0 || px.y == 0 || px.z == 0);
+            // Premultiplied BGRA blue (#267DFF @ 88% alpha)
+            outBGRA[idx] = clipped ? uchar4(224, 110, 34, 224) : uchar4(0, 0, 0, 0);
+        } else {
+            bool clipped = (px.x == 255 || px.y == 255 || px.z == 255);
+            // Premultiplied BGRA red (#FF3B30 @ 88% alpha)
+            outBGRA[idx] = clipped ? uchar4(42, 52, 224, 224) : uchar4(0, 0, 0, 0);
+        }
     }
     """#
 }
