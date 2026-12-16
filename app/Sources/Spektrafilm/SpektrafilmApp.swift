@@ -336,7 +336,7 @@ private struct GeneralSettings: View {
 
 private struct LightroomSettings: View {
     @AppStorage("lightroom.prefersRaw") private var prefersRaw = true
-    @AppStorage("lightroom.saveDepth") private var saveDepth = ExportDepth.sixteen
+    @AppStorage("lightroom.saveDepth") private var saveDepth = ExportDepth.eight
     @State private var presetTarget: String?
     @State private var pluginInstalled = false
     @State private var pluginReady = false

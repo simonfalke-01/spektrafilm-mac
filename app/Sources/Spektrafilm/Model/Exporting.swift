@@ -101,10 +101,10 @@ struct ExportSettings: Equatable, Sendable {
     var isLinear: Bool { format == .exr || (canChooseLinear && linear) }
 
     /// What Lightroom Classic's Edit In expects back: a ProPhoto TIFF with metadata, honoring the user's
-    /// configured round-trip bit depth and lossless TIFF compression.
+    /// configured round-trip bit depth (default 8-bit for compact ~60 MB files) and lossless TIFF compression.
     static var lightroom: ExportSettings {
         let depth = UserDefaults.standard.string(forKey: "lightroom.saveDepth").flatMap(ExportDepth.init(rawValue:))
-        let resolvedDepth: ExportDepth = depth == .eight ? .eight : .sixteen
+        let resolvedDepth: ExportDepth = depth == .sixteen ? .sixteen : .eight
         return ExportSettings(
             kind: .tiff,
             depth: resolvedDepth,
