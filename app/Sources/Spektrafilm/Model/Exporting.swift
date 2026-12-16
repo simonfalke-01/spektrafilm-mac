@@ -82,7 +82,7 @@ enum TIFFCompression: String, CaseIterable, Identifiable, Sendable {
 /// How a photo is written. Remembered between exports.
 struct ExportSettings: Equatable, Sendable {
     var kind = ExportKind.tiff
-    var depth = ExportDepth.sixteen
+    var depth = ExportDepth.eight
     var compression = TIFFCompression.current
     var colorSpace = ColorSpaceOption.displayP3
     var linear = false
@@ -119,11 +119,11 @@ struct ExportSettings: Equatable, Sendable {
         let defaults = UserDefaults.standard
         var settings = ExportSettings()
         switch ExportFormat(rawValue: defaults.string(forKey: "export.format") ?? "") {
-        case .tiff8: (settings.kind, settings.depth) = (.tiff, .eight)
+        case .tiff16: (settings.kind, settings.depth) = (.tiff, .sixteen)
         case .jpeg: (settings.kind, settings.depth) = (.jpeg, .eight)
         case .png: (settings.kind, settings.depth) = (.png, .eight)
         case .exr: (settings.kind, settings.depth) = (.exr, .float)
-        case .tiff16, nil: (settings.kind, settings.depth) = (.tiff, .sixteen)
+        case .tiff8, nil: (settings.kind, settings.depth) = (.tiff, .eight)
         }
         settings.compression = defaults.string(forKey: "export.compression").flatMap(TIFFCompression.init(rawValue:)) ?? .current
         if let space = ColorSpaceOption(rawValue: defaults.string(forKey: "export.colorSpace") ?? "") { settings.colorSpace = space }

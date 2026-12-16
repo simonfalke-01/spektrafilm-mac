@@ -50,6 +50,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     }
     private var inputCache: [CachedInput] = []
     private var statsCache: [Int: (wbHash: Int, stats: NativePostDevelop.SceneStats)] = [:]
+    private var toneMapCache: [Int: (wbHash: Int, field: NativePostDevelop.ToneMapField, texture: MTLTexture)] = [:]
 
     // Pooled full-resolution scratch textures & shared output buffers.
     private var scratchW = 0
@@ -127,6 +128,12 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         var vig0: SIMD4<Float>
         // vig1: (highlights, widthF, heightF, 0)
         var vig1: SIMD4<Float>
+        // tm0: (eps, logEps, invRangeSigma2, mid)
+        var tm0: SIMD4<Float>
+        // tm1: (rampLoSlope, rampLoInt, rampHiSlope, rampHiInt)
+        var tm1: SIMD4<Float>
+        // tm2: (midShift, rangeW, 0, 0)
+        var tm2: SIMD4<Float>
     }
 
     private struct GuidedUniforms {
@@ -240,8 +247,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         let fusedPipe = bits == 16 ? pFusedP3_16 : pFusedP3_8
         guard let outBuf = targetBuf else { return nil }
 
-        guard encodePipeline(input: inBuf, outputBuf: outBuf, finishPipe: finishPipe, fusedPipe: fusedPipe,
-                             width: width, height: height, params: params, stats: stats, frameLUTs: frameLUTs)
+        guard encodePipeline(image: image, input: inBuf, outputBuf: outBuf, finishPipe: finishPipe, fusedPipe: fusedPipe,
+                             width: width, height: height, params: params, stats: stats, frameLUTs: frameLUTs, cacheKey: cacheKey)
         else { return nil }
 
         let space = ColorSpaceOption.displayP3.space
@@ -281,8 +288,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
               ensureScratch(width: width, height: height, needTextures: params.needsSpatial),
               let outBuf = outROMMBuf else { return nil }
 
-        guard encodePipeline(input: inBuf, outputBuf: outBuf, finishPipe: pFinishROMM, fusedPipe: pFusedROMM,
-                             width: width, height: height, params: params, stats: stats, frameLUTs: frameLUTs)
+        guard encodePipeline(image: image, input: inBuf, outputBuf: outBuf, finishPipe: pFinishROMM, fusedPipe: pFusedROMM,
+                             width: width, height: height, params: params, stats: stats, frameLUTs: frameLUTs, cacheKey: cacheKey)
         else { return nil }
 
         let floatCount = width * height * 3
@@ -400,8 +407,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
     // MARK: - Cached Buffers, SceneStats, Pooled Textures & Hardware MPS Kernels
 
-    private func cachedOrAnalyzeScene(_ image: RGBImage, params: NativePostDevelop.Params, cacheKey: Int) -> NativePostDevelop.SceneStats {
-        guard params.needsSceneStats else { return .neutral }
+    private func sceneHash(params: NativePostDevelop.Params) -> Int {
         var hasher = Hasher()
         hasher.combine(params.wbActive)
         hasher.combine(params.wbMatrix.columns.0)
@@ -409,7 +415,13 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         hasher.combine(params.wbMatrix.columns.2)
         hasher.combine(params.calibrationActive)
         hasher.combine(params.calibrationMatrix.columns.0)
-        let wbHash = hasher.finalize()
+        hasher.combine(params.exposureEV)
+        return hasher.finalize()
+    }
+
+    private func cachedOrAnalyzeScene(_ image: RGBImage, params: NativePostDevelop.Params, cacheKey: Int) -> NativePostDevelop.SceneStats {
+        guard params.needsSceneStats else { return .neutral }
+        let wbHash = sceneHash(params: params)
         if cacheKey != 0, let hit = statsCache[cacheKey], hit.wbHash == wbHash {
             return hit.stats
         }
@@ -419,6 +431,39 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             statsCache[cacheKey] = (wbHash, stats)
         }
         return stats
+    }
+
+    private func cachedOrComputeToneMap(
+        _ image: RGBImage,
+        params: NativePostDevelop.Params,
+        stats: NativePostDevelop.SceneStats,
+        cacheKey: Int
+    ) -> (field: NativePostDevelop.ToneMapField, texture: MTLTexture)? {
+        let wbHash = sceneHash(params: params)
+        if cacheKey != 0, let hit = toneMapCache[cacheKey], hit.wbHash == wbHash {
+            return (hit.field, hit.texture)
+        }
+        let field = NativePostDevelop.computeToneMapField(image: image, params: params, stats: stats)
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg32Float, width: field.width, height: field.height, mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        desc.storageMode = .shared
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        field.packedRG.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            tex.replace(
+                region: MTLRegionMake2D(0, 0, field.width, field.height),
+                mipmapLevel: 0,
+                withBytes: base,
+                bytesPerRow: field.width * MemoryLayout<SIMD2<Float>>.stride
+            )
+        }
+        if cacheKey != 0 {
+            if toneMapCache.count >= 8 { toneMapCache.removeAll() }
+            toneMapCache[cacheKey] = (wbHash, field, tex)
+        }
+        return (field, tex)
     }
 
     private func uploadOrCached(_ image: RGBImage, cacheKey: Int) -> MTLBuffer? {
@@ -573,6 +618,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     // MARK: - Complete PV15.4 Metal Pipeline Encoding
 
     private func encodePipeline(
+        image: RGBImage,
         input: MTLBuffer,
         outputBuf: MTLBuffer,
         finishPipe: MTLComputePipelineState,
@@ -581,7 +627,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         height: Int,
         params: NativePostDevelop.Params,
         stats: NativePostDevelop.SceneStats,
-        frameLUTs: NativePostDevelop.FrameLUTs
+        frameLUTs: NativePostDevelop.FrameLUTs,
+        cacheKey: Int
     ) -> Bool {
         // Upload active LUTs (4097 entries each -> ~16 KB memcpy in unified memory)
         let lutCount = NativePostDevelop.linearLUTSize + 1
@@ -619,9 +666,24 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         let whitesW2: Float = params.whites > 1e-5
             ? NativePostDevelop.whitesClipW2(whites: params.whites, whiteRef: stats.whiteRef)
             : 1.0
+        // Exact CameraRaw 0x435e50: g = pow(sqrt(3), -2*whites) = pow(3, -whites)
         let whitesNegG: Float = params.whites < -1e-5
-            ? powf(1.7320508075688772, -params.whites)
+            ? powf(3.0, -params.whites)
             : 1.0
+
+        // Exact CameraRaw PV15.4 Fast Local Laplacian ToneMap field (cached across slider drags!)
+        var toneMapTex: MTLTexture = dummyRG
+        var tm0 = SIMD4<Float>(stats.eps, log2f(stats.eps), 1.0, stats.midLog)
+        var tm1 = SIMD4<Float>(0, 0.5, 0, 0.5)
+        var tm2 = SIMD4<Float>(0, 0, 0, 0)
+        if hasHS {
+            guard let tm = cachedOrComputeToneMap(image, params: params, stats: stats, cacheKey: cacheKey) else { return false }
+            toneMapTex = tm.texture
+            let f = tm.field
+            tm0 = SIMD4(f.eps, f.logEps, f.invRangeSigma2, f.mid)
+            tm1 = SIMD4(f.rampLoSlope, f.rampLoInt, f.rampHiSlope, f.rampHiInt)
+            tm2 = SIMD4(f.midShift, f.rangeW, 0, 0)
+        }
 
         var uniforms = PostUniforms(
             wbRow0: SIMD4(wb.columns.0.x, wb.columns.1.x, wb.columns.2.x, 0),
@@ -647,7 +709,10 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             tone2: SIMD4(params.texture, params.clarity, params.sharpness, params.sharpenMasking),
             tone3: SIMD4(1.0 - params.curveRefineSat, params.vibrance, params.saturation, 0),
             vig0: SIMD4(params.vignetteAmount, params.vignetteMidpoint, params.vignetteFeather, params.vignetteRoundness),
-            vig1: SIMD4(params.vignetteHighlights, Float(width), Float(height), 0)
+            vig1: SIMD4(params.vignetteHighlights, Float(width), Float(height), 0),
+            tm0: tm0,
+            tm1: tm1,
+            tm2: tm2
         )
 
         guard let cmd = queue.makeCommandBuffer() else { return false }
@@ -722,31 +787,11 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             encDA.endEncoding()
         }
 
-        // Stage 4: Highlights2012 & Shadows2012 guided filters + Stage 5: Exposure + Whites + Blacks
-        var coarseTex: MTLTexture = dummyRG
-        var midTex: MTLTexture = dummyRG
-        if hasHS {
-            let minDim = min(width, height)
-            let coarseR = max(2, minDim / 12)
-            let midR = max(2, minDim / 48)
-            let coarseSub = minDim >= 64 ? 8 : (minDim >= 16 ? 4 : (minDim >= 4 ? 2 : 1))
-            let midSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            guard let cT = encodeGuidedFilter(cmd: cmd, guide: guide, input: nil,
-                                              fullW: width, fullH: height,
-                                              radius: coarseR, eps: 0.008, subsample: coarseSub, slot: 1),
-                  let mT = encodeGuidedFilter(cmd: cmd, guide: guide, input: nil,
-                                              fullW: width, fullH: height,
-                                              radius: midR, eps: 0.004, subsample: midSub, slot: 2)
-            else { return false }
-            coarseTex = cT
-            midTex = mT
-        }
-
+        // Stage 4: Exact PV15.4 `cr_stage_tone_map` (Fast Local Laplacian deltaMap) + Stage 5: Exposure + Whites + Blacks
         guard let encTE = cmd.makeComputeCommandEncoder() else { return false }
         encTE.setTexture(work, index: 0)
         encTE.setTexture(guide, index: 1)
-        encTE.setTexture(coarseTex, index: 2)
-        encTE.setTexture(midTex, index: 3)
+        encTE.setTexture(toneMapTex, index: 2)
         encTE.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 0)
         encTE.setBuffer(blacksBuf, offset: 0, index: 1)
         dispatch(encTE, pToneExposure, width: width, height: height)
@@ -832,6 +877,9 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float4 tone3; // (curveS0, vibrance, saturation, 0)
         float4 vig0;  // (amount, midpoint, feather, roundness)
         float4 vig1;  // (highlights, widthF, heightF, 0)
+        float4 tm0;   // (eps, logEps, invRangeSigma2, mid)
+        float4 tm1;   // (rampLoSlope, rampLoInt, rampHiSlope, rampHiInt)
+        float4 tm2;   // (midShift, rangeW, 0, 0)
     };
 
     struct GuidedUniforms {
@@ -919,6 +967,14 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         return mix(lut[i], lut[i + 1], s - float(i));
     }
 
+    inline float lookupUniform4096(device const float* lut, float x) {
+        if (x <= 0.0f) return lut[0];
+        if (x >= 1.0f) return lut[4096];
+        float s = x * 4096.0f;
+        int i = min(4095, int(s));
+        return mix(lut[i], lut[i + 1], s - float(i));
+    }
+
     inline float3 lookup4096_rgb(device const float4* lut, float3 c) {
         float3 out;
         for (int ch = 0; ch < 3; ++ch) {
@@ -927,6 +983,21 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             else if (x >= 1.0f) { out[ch] = lut[4096][ch]; }
             else {
                 float s = sqrt(x) * 4096.0f;
+                int i = min(4095, int(s));
+                out[ch] = mix(lut[i][ch], lut[i + 1][ch], s - float(i));
+            }
+        }
+        return out;
+    }
+
+    inline float3 lookupUniform4096_rgb(device const float4* lut, float3 c) {
+        float3 out;
+        for (int ch = 0; ch < 3; ++ch) {
+            float x = c[ch];
+            if (x <= 0.0f) { out[ch] = lut[0][ch]; }
+            else if (x >= 1.0f) { out[ch] = lut[4096][ch]; }
+            else {
+                float s = x * 4096.0f;
                 int i = min(4095, int(s));
                 out[ch] = mix(lut[i][ch], lut[i + 1][ch], s - float(i));
             }
@@ -1051,33 +1122,42 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             }
         }
 
-        // 5b. Whites2012 (0xf41cb4 for >0, 0x435f80 for <0)
+        // 5b. Exact CameraRaw Whites2012 (0xf41b04..0xf41c94 + 0x955cd8 for >0, 0x435e50 + 0x955c30 for <0)
         float whites = u.tone1.y;
         if (whites > 1e-5f) {
-            float w2 = u.tone1.z;
+            float invW2 = u.tone1.z;
+            float s3 = max(1.0f, u.tone0.x);
+            float invS3 = 1.0f / s3;
             float hi = max(lin.x, max(lin.y, lin.z));
             float lo = min(lin.x, min(lin.y, lin.z));
-            float hi2 = hi * hi, lo2 = lo * lo;
-            float hiN = hi > 0.0f ? sqrt((w2 * hi2) / max(1e-9f, (w2 - 1.0f) * hi2 + 1.0f)) : 0.0f;
-            float loN = lo > 0.0f ? sqrt((w2 * lo2) / max(1e-9f, (w2 - 1.0f) * lo2 + 1.0f)) : 0.0f;
-            lin = reconstructOrdered(lin, loN, hiN);
+            float uHi = hi * s3;
+            float uLo = lo * s3;
+            float hiN = hi > 0.0f ? (((uHi / (uHi + 1.0f)) * (1.0f + uHi * invW2)) * invS3) : 0.0f;
+            float loN = lo > 0.0f ? (((uLo / (uLo + 1.0f)) * (1.0f + uLo * invW2)) * invS3) : 0.0f;
+            if (hiN > 1.0f) {
+                hiN = 1.0f;
+                loN = min(loN, 1.0f);
+            }
+            lin = reconstructOrdered(lin, max(0.0f, loN), max(0.0f, hiN));
         } else if (whites < -1e-5f) {
-            float g = u.tone1.w;
-            float3 c = min(lin, float3(4.0f));
-            lin = max(float3(0.0f), c + c * (pow(max(c, float3(1e-7f)), float3(g)) - c));
-            lin = select(lin, float3(0.0f), c <= float3(0.0f));
+            float g = u.tone1.w; // pow(3.0, -whites)
+            float hi = min(max(lin.x, max(lin.y, lin.z)), 4.0f);
+            float lo = min(min(lin.x, min(lin.y, lin.z)), 4.0f);
+            float hiN = hi > 0.0f ? max(0.0f, hi + hi * (pow(hi, g) - hi)) : 0.0f;
+            float loN = lo > 0.0f ? max(0.0f, lo + lo * (pow(lo, g) - lo)) : 0.0f;
+            lin = reconstructOrdered(lin, loN, hiN);
         }
 
-        // 5c. Blacks2012 (0x432210 / 0x436280 / 0x431584)
+        // 5c. Blacks2012 (0x431a80 / 0x4323d0 / 0x436240 / 0x436280 / 0x431584)
         if (u.flags1.x != 0) {
             lin = float3(lookup4096(blacksLUT, lin.x), lookup4096(blacksLUT, lin.y), lookup4096(blacksLUT, lin.z));
         }
         return clamp01(lin);
     }
 
-    // Exact CameraRaw 0xf4d498 / 0xf4d71c / 0xf4d864 in Linear ProPhoto
-    inline float3 applyRGBToneLinear(float3 inputLin, device const float* lut, float s0) {
-        float3 rgb = clamp01(inputLin);
+    // Exact CameraRaw 0xf4d498 / 0xf4d71c / 0xf4d864 RGB tone kernel (sqrtIndexed=true for Linear Contrast, false for ProPhoto 1.8 Curves)
+    inline float3 applyRGBTone(float3 inputRGB, device const float* lut, float s0, bool sqrtIndexed) {
+        float3 rgb = clamp01(inputRGB);
         float3 branch1 = rgb;
 
         if (s0 < 0.9999f) {
@@ -1086,15 +1166,15 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             float lo = min(r, min(g, b));
             float delta = hi - lo;
             if (delta <= 1e-7f) {
-                branch1 = float3(lookup4096(lut, hi));
+                branch1 = float3(sqrtIndexed ? lookup4096(lut, hi) : lookupUniform4096(lut, hi));
             } else {
                 float mid = r + g + b - hi - lo;
                 float t = (mid - lo) / delta;
                 float omt = 1.0f - t;
                 float mHi = hi + 0.5f * t * t * (mid - hi);
                 float mLo = lo + 0.5f * omt * omt * (mid - lo);
-                float mHiN = lookup4096(lut, mHi);
-                float mLoN = lookup4096(lut, mLo);
+                float mHiN = sqrtIndexed ? lookup4096(lut, mHi) : lookupUniform4096(lut, mHi);
+                float mLoN = sqrtIndexed ? lookup4096(lut, mLo) : lookupUniform4096(lut, mLo);
 
                 float t2 = t * t;
                 float t3 = t2 * t;
@@ -1113,7 +1193,9 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             if (s0 <= 1e-4f) return branch1;
         }
 
-        float3 curved = float3(lookup4096(lut, rgb.x), lookup4096(lut, rgb.y), lookup4096(lut, rgb.z));
+        float3 curved = sqrtIndexed
+            ? float3(lookup4096(lut, rgb.x), lookup4096(lut, rgb.y), lookup4096(lut, rgb.z))
+            : float3(lookupUniform4096(lut, rgb.x), lookupUniform4096(lut, rgb.y), lookupUniform4096(lut, rgb.z));
         float l0 = rec601Y(rgb);
         float l1 = rec601Y(curved);
         float3 p = rgb + float3(l1 - l0);
@@ -1231,24 +1313,27 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             lin = float3(clamp01(bw));
         }
 
-        // Stage 11a: Contrast2012 (0x9548bc + 0xf4cec8)
+        // Stage 11a: Contrast2012 (0x9548bc + 0xf4cec8 in Linear ProPhoto)
         if (u.flags1.y != 0) {
-            lin = applyRGBToneLinear(lin, contrastLUT, 0.0f);
+            lin = applyRGBTone(lin, contrastLUT, 0.0f, true);
         }
 
-        // Stage 11b: ParametricCurve (0x94e660 + 0xf4d71c)
-        if (u.flags1.z != 0) {
-            lin = applyRGBToneLinear(lin, parametricLUT, 0.0f);
-        }
-
-        // Stage 11c: ToneCurvePV2012 (0x958958 + 0xf4d498)
-        if (u.flags1.w != 0) {
-            lin = applyRGBToneLinear(lin, pointCurveLUT, u.tone3.x);
-        }
-
-        // Stage 12: Per-Channel R/G/B Curves
-        if (u.flags2.x != 0) {
-            lin = lookup4096_rgb(rgbCurvesLUT, lin);
+        // Stages 11b, 11c, 12: Exact CameraRaw 0x952d90 + 0xf4d498 in PROPHOTO 1.8 SPACE
+        if (u.flags1.z != 0 || u.flags1.w != 0 || u.flags2.x != 0) {
+            float3 enc = float3(encodePro18(lin.x), encodePro18(lin.y), encodePro18(lin.z));
+            // Stage 11b: ParametricCurve (0x94e660 + 0xf4d71c in ProPhoto 1.8)
+            if (u.flags1.z != 0) {
+                enc = applyRGBTone(enc, parametricLUT, 0.0f, false);
+            }
+            // Stage 11c: ToneCurvePV2012 (0x958958 + 0xf4d498 in ProPhoto 1.8)
+            if (u.flags1.w != 0) {
+                enc = applyRGBTone(enc, pointCurveLUT, u.tone3.x, false);
+            }
+            // Stage 12: Per-Channel R/G/B Curves in ProPhoto 1.8
+            if (u.flags2.x != 0) {
+                enc = lookupUniform4096_rgb(rgbCurvesLUT, enc);
+            }
+            lin = float3(decodePro18(enc.x), decodePro18(enc.y), decodePro18(enc.z));
         }
 
         // Stage 13: Color Grading (cr_stage_SplitTone in Linear ProPhoto)
@@ -1503,11 +1588,52 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         guideTex.write(float4(encodePro18(max(0.0f, rec601Y(outLin))), 0.0f, 0.0f, 1.0f), gid);
     }
 
+    inline float evalJointBilateralDelta(
+        texture2d<float, access::read> toneMapTex,
+        float logL,
+        uint2 gid,
+        uint2 fullSize,
+        float invRangeSigma2
+    ) {
+        int tw = int(toneMapTex.get_width());
+        int th = int(toneMapTex.get_height());
+        if (tw == 1 && th == 1) return toneMapTex.read(uint2(0, 0)).x;
+        float fx = (float(gid.x) + 0.5f) * float(tw) / float(max(1u, fullSize.x)) - 0.5f;
+        float fy = (float(gid.y) + 0.5f) * float(th) / float(max(1u, fullSize.y)) - 0.5f;
+        int x0 = clamp(int(floor(fx)), 0, tw - 1);
+        int y0 = clamp(int(floor(fy)), 0, th - 1);
+        int x1 = min(tw - 1, x0 + 1);
+        int y1 = min(th - 1, y0 + 1);
+        float tx = clamp(fx - float(x0), 0.0f, 1.0f);
+        float ty = clamp(fy - float(y0), 0.0f, 1.0f);
+
+        float2 s00 = toneMapTex.read(uint2(x0, y0)).xy;
+        float2 s10 = toneMapTex.read(uint2(x1, y0)).xy;
+        float2 s01 = toneMapTex.read(uint2(x0, y1)).xy;
+        float2 s11 = toneMapTex.read(uint2(x1, y1)).xy;
+
+        float d00 = logL - s00.y;
+        float d10 = logL - s10.y;
+        float d01 = logL - s01.y;
+        float d11 = logL - s11.y;
+
+        float w00 = (1.0f - tx) * (1.0f - ty) * exp(-d00 * d00 * invRangeSigma2);
+        float w10 = tx * (1.0f - ty) * exp(-d10 * d10 * invRangeSigma2);
+        float w01 = (1.0f - tx) * ty * exp(-d01 * d01 * invRangeSigma2);
+        float w11 = tx * ty * exp(-d11 * d11 * invRangeSigma2);
+        float wSum = w00 + w10 + w01 + w11;
+        if (wSum > 1e-7f) {
+            return (w00 * s00.x + w10 * s10.x + w01 * s01.x + w11 * s11.x) / wSum;
+        }
+        float top = mix(s00.x, s10.x, tx);
+        float bot = mix(s01.x, s11.x, tx);
+        return mix(top, bot, ty);
+    }
+
     kernel void post_tone_exposure(
         texture2d<float, access::read_write> workTex [[texture(0)]],
         texture2d<float, access::read_write> guideTex [[texture(1)]],
-        texture2d<float, access::sample> coarseAB [[texture(2)]],
-        texture2d<float, access::sample> midAB [[texture(3)]],
+        texture2d<float, access::read> toneMapTex [[texture(2)]],
         constant PostUniforms& u [[buffer(0)]],
         device const float* blacksLUT [[buffer(1)]],
         uint2 gid [[thread_position_in_grid]]
@@ -1516,57 +1642,53 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         if (gid.x >= sz.x || gid.y >= sz.y) return;
 
         float3 lin = max(workTex.read(gid).xyz, float3(0.0f));
-        float g = max(0.0f, guideTex.read(gid).x);
 
-        // Stage 4: Highlights2012 & Shadows2012 (`cr_stage_tone_map`, 0xf42850 log2 linear luminance)
+        // Stage 4: Exact CameraRaw PV15.4 `cr_stage_tone_map` (`0x945ea8` + `0xf42850`/`0xf430c0`)
         if (u.flags2.w != 0) {
             float l = max(0.0f, rec601Y(lin));
-            if (l > 1e-7f) {
-                float gBaseC = max(0.0f, evalGuided(coarseAB, g, gid, sz));
-                float gBaseM = max(0.0f, evalGuided(midAB, g, gid, sz));
-                float gBase = clamp01(0.65f * gBaseC + 0.35f * gBaseM);
-                float lBase = decodePro18(gBase);
-
-                const float eps = 0.001f;
+            const float minL = 1.9073486328125e-6f; // 2^-19
+            if (l > minL) {
+                float eps = u.tm0.x;
+                float logEps = u.tm0.y;
+                float invRangeSig2 = u.tm0.z;
+                float mid = u.tm0.w;
                 float logL = log2(l + eps);
-                float logBase = log2(lBase + eps);
-                float logDetail = logL - logBase;
+                float s11 = evalJointBilateralDelta(toneMapTex, logL, gid, sz, invRangeSig2);
 
-                float dLog = 0.0f;
+                float t = clamp01(logL <= mid
+                    ? (u.tm1.x * logL + u.tm1.y)
+                    : (u.tm1.z * logL + u.tm1.w));
+                float omt = 1.0f - t;
+                float omt2 = omt * omt; float omt4 = omt2 * omt2; float omt8 = omt4 * omt4;
+                float t2 = t * t; float t4 = t2 * t2; float t8 = t4 * t4;
+
                 float shadows = u.tone1.x;
                 float highlights = u.tone0.w;
+                float midShift = u.tm2.x;
+                float rangeW = u.tm2.y;
 
-                if (shadows != 0.0f) {
-                    float sW = pow(max(0.0f, 1.0f - gBase), 2.15f);
-                    float maxStops = shadows >= 0.0f ? 2.15f : 1.65f;
-                    float baseShift = shadows * maxStops * sW;
-                    float detailKeep = 1.0f - pow(max(0.0f, 1.0f - min(1.0f, fabs(shadows) * sW)), 4.0f);
-                    float detailBoost = shadows >= 0.0f ? (0.20f * detailKeep) : (-0.12f * detailKeep);
-                    dLog += baseShift + logDetail * detailBoost;
-                }
-                if (highlights != 0.0f) {
-                    float hW = pow(min(1.0f, gBase), 2.05f);
-                    if (highlights < 0.0f) {
-                        dLog += highlights * 1.85f * hW + (-highlights) * hW * 0.45f * logDetail;
-                    } else {
-                        float shoulder = max(0.0f, 1.0f - max(0.0f, gBase - 0.85f) * 4.5f);
-                        dLog += highlights * 1.05f * hW * (0.35f + 0.65f * shoulder);
-                    }
+                float sFall = shadows > 0.0f ? (0.5f + 0.5f * (1.0f - omt8)) : 1.0f;
+                float hFall = (highlights < 0.0f && rangeW > 0.0f)
+                    ? (1.0f + rangeW * ((0.5f + 0.5f * (1.0f - t8)) - 1.0f))
+                    : 1.0f;
+                float denom = max(max(fabs(shadows), fabs(highlights)), minL);
+                float mixShift = ((shadows + highlights) / denom) * midShift;
+                float hiDelta = (min(s11, 0.0f) * clamp(-highlights, -1.0f, 1.0f) + fabs(highlights) * t * mixShift) * hFall;
+                float shDelta = (max(s11, 0.0f) * clamp(shadows, -1.0f, 1.0f) + fabs(shadows) * omt * mixShift) * sFall;
+                float delta = shDelta + hiDelta;
+
+                // Exact 0xf43680..0xf436dc soft black/white endpoint protection
+                if (delta > 0.0f && logL > -2.0f * delta) {
+                    float uW = clamp01((logL + 2.0f * delta) / max(2.0f * delta, 1e-7f));
+                    delta *= (1.0f - uW * uW);
+                } else if (delta < 0.0f && logL < logEps - 2.0f * delta) {
+                    float uB = clamp01((logL - 2.0f * delta) / min(logEps - 2.0f * delta, -1e-7f));
+                    delta *= (1.0f - uB * uB);
                 }
 
-                float lNew = max(0.0f, exp2(logL + dLog) - eps);
-                float ratio = clamp(lNew / l, 0.0f, 32.0f);
-                lin *= ratio;
-                if (highlights < 0.0f && lNew <= 1.0f) {
-                    float maxC = max(lin.x, max(lin.y, lin.z));
-                    if (maxC > 1.0f && maxC > lNew + 1e-5f) {
-                        float desat = min(1.0f, (maxC - 1.0f) / (maxC - lNew));
-                        lin = float3(lNew) + (lin - float3(lNew)) * (1.0f - desat);
-                    }
-                }
-                lin = max(lin, float3(0.0f));
-            } else {
-                lin = float3(0.0f);
+                float outLog = clamp(logL + delta, -120.0f, 120.0f);
+                float lNew = max(0.0f, exp2(outLog) - eps);
+                lin = max(lin * (lNew / max(l, minL)), float3(0.0f));
             }
         }
 

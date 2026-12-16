@@ -399,3 +399,81 @@ import SpektraEngine
     #expect(alphaAt(both.highlights, x: 1, y: 0) == 0)
     #expect(alphaAt(both.highlights, x: 2, y: 0) > 200)
 }
+
+@Test func cameraRaw1851ExactParityInvariants() throws {
+    // 1. Whites2012 > 0 (0xf41b04): unit slope at black (ZERO shadow wash), strong highlight push.
+    var wSettings = PostDevelopSettings()
+    wSettings.values["Whites2012"] = .number(39)
+    let w = 64, h = 64
+    var grad = [Float](repeating: 0, count: w * h * 3)
+    for y in 0..<h {
+        for x in 0..<w {
+            let t = Float(x) / Float(w - 1)
+            let p = (y * w + x) * 3
+            // Span dark shadows (0.06 ROMM -> ~0.006 lin) to bright highlights (0.85 ROMM -> ~0.75 lin)
+            let v = 0.06 + 0.79 * t
+            grad[p] = v; grad[p + 1] = v; grad[p + 2] = v
+        }
+    }
+    let img = RGBImage(width: w, height: h, pixels: grad)
+    let wOut = try NativePostDevelop.render(img, settings: wSettings)
+    // Dark shadow pixel (x=0, ROMM 0.06 -> lin ~0.0063): exact 0xf41b04 preserves shadow floor within 0.002 ROMM!
+    #expect(abs(wOut.pixels[0] - 0.06) < 0.0025)
+    // Bright highlight pixel (x=w-1, ROMM 0.85): lifts cleanly above 0.94 ROMM!
+    let hiIdx = (w - 1) * 3
+    #expect(wOut.pixels[hiIdx] > 0.94)
+
+    // 2. Blacks2012 = -20 (0x4323d0 + 0x436240): when blackMaxCut >= 0.004, linear clip drops 0.004 linear to 0.
+    let liftedStats = NativePostDevelop.SceneStats(
+        eps: 1.0 / 4096.0, midtone: 0.18, blackMaxCut: 0.0045, maxBlack: 0.20,
+        whiteRef: 0.35, logP0001: -7.5, logP9999: -0.3, logMax: -0.2,
+        logMean: -2.8, midLog: -2.6, logSkew: -0.3
+    )
+    let blacksLUT = NativePostDevelop.makeBlacksLinearLUT(-0.20, stats: liftedStats)
+    #expect(NativePostDevelop.lookupLinear4096(blacksLUT, 0.004) < 1e-4)
+    #expect(abs(NativePostDevelop.lookupLinear4096(blacksLUT, 0.5) - Float((0.5 - 0.004) / 0.996)) < 5e-4)
+
+    // 3. ToneCurvePV2012 (0xf4d498): ProPhoto 1.8 space MMHG & Rec.601 luma shift (CPU vs Metal GPU lockstep).
+    var tcSettings = PostDevelopSettings()
+    tcSettings.values["ToneCurvePV2012"] = .integers([0, 20, 77, 67, 170, 174, 255, 255])
+    tcSettings.values["CurveRefineSaturation"] = .number(40)
+    var colorImg = [Float](repeating: 0, count: 48 * 32 * 3)
+    for y in 0..<32 {
+        for x in 0..<48 {
+            let u = Float(x) / 47.0
+            let v = Float(y) / 31.0
+            let p = (y * 48 + x) * 3
+            colorImg[p] = 0.08 + 0.85 * u
+            colorImg[p + 1] = 0.05 + 0.70 * v
+            colorImg[p + 2] = 0.10 + 0.75 * (1.0 - 0.5 * (u + v))
+        }
+    }
+    let smallColor = RGBImage(width: 48, height: 32, pixels: colorImg)
+    let tcCPU = try NativePostDevelop.render(smallColor, settings: tcSettings)
+    let tcParams = NativePostDevelop.Params(tcSettings)
+    let tcStats = NativePostDevelop.analyzeScene(smallColor, params: tcParams)
+    let tcLUTs = NativePostDevelop.FrameLUTs(params: tcParams, stats: tcStats)
+    let tcGPU = try #require(NativePostDevelopMetal.shared?.renderROMM(smallColor, params: tcParams, stats: tcStats, frameLUTs: tcLUTs))
+    var tcMaxDiff: Float = 0
+    for i in 0..<tcCPU.pixels.count { tcMaxDiff = max(tcMaxDiff, abs(tcCPU.pixels[i] - tcGPU.pixels[i])) }
+    #expect(tcMaxDiff < 0.001)
+
+    // 4. PV15.4 cr_stage_tone_map (Fast Local Laplacian + 0x945ea8 + 0xf42850): CPU vs Metal GPU lockstep.
+    var tmSettings = PostDevelopSettings()
+    tmSettings.values["Shadows2012"] = .number(31)
+    tmSettings.values["Highlights2012"] = .number(7)
+    let tmCPU = try NativePostDevelop.render(smallColor, settings: tmSettings)
+    let tmParams = NativePostDevelop.Params(tmSettings)
+    let tmStats = NativePostDevelop.analyzeScene(smallColor, params: tmParams)
+    let tmLUTs = NativePostDevelop.FrameLUTs(params: tmParams, stats: tmStats)
+    let tmGPU = try #require(NativePostDevelopMetal.shared?.renderROMM(smallColor, params: tmParams, stats: tmStats, frameLUTs: tmLUTs))
+    var tmSumDiff: Double = 0
+    var tmMaxDiff: Float = 0
+    for i in 0..<tmCPU.pixels.count {
+        let d = abs(tmCPU.pixels[i] - tmGPU.pixels[i])
+        tmMaxDiff = max(tmMaxDiff, d)
+        tmSumDiff += Double(d)
+    }
+    #expect(tmMaxDiff < 0.002)
+    #expect(tmSumDiff / Double(tmCPU.pixels.count) < 0.0005)
+}

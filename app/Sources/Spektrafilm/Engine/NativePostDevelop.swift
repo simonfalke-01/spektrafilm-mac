@@ -71,29 +71,54 @@ enum NativePostDevelop {
         return try renderFullSpatial(image, params: params, stats: stats, luts: luts, frameLUTs: frameLUTs)
     }
 
-    // MARK: - Scene Tone Analysis (`0x4e1b5c` / `0x4e3150`)
+    // MARK: - Scene Tone Analysis (`0x4e1b5c` / `0x4e3150` / `0x431730` / `0x431a80`)
 
     struct SceneStats: Sendable {
-        let midtone: Float   // clamped to [0.09, 0.36] for Contrast2012 (0x9548bc)
-        let blackRef: Float  // 1st percentile linear luminance for Blacks2012
-        let whiteRef: Float  // 99th percentile linear luminance clamped to [0.25, 0.50] for Whites2012 (0x431730)
+        let eps: Float           // min(1/4096, (1/4096)*exp2(-exposureEV)) (0x4ea4ec)
+        let midtone: Float       // clamped to [0.09, 0.36] for Contrast2012 (0x9548bc)
+        let blackMaxCut: Float   // exp2(p1%) / sqrt(2) linear black clip ceiling (0x4323d0)
+        let maxBlack: Float      // clamp(exp2(min(p1%+2, 0.5*(p1%+p99%))), 0.0625, 0.90) (0x431d90)
+        let whiteRef: Float      // min(0.50, exp2(whiteRefLog)) for Whites2012 (0x431730)
+        let logP0001: Float      // stats + 0x68 (p0.01% of log2(L + eps))
+        let logP9999: Float      // stats + 0xa0 (p99.99% of log2(L + eps))
+        let logMax: Float        // stats + 0xa8 (max of log2(L + eps))
+        let logMean: Float       // stats + 0xb0 (mean of log2(L + eps))
+        let midLog: Float        // stats + 0x10 (ProPhoto 1.8 trimmed perceptual mean in log2(L + eps), 0x4e3180..0x4e3344)
+        let logSkew: Float       // stats + 0xd0 (skewness of log2(L + eps))
 
-        static let neutral = SceneStats(midtone: 0.18, blackRef: 0.005, whiteRef: 0.50)
+        static let neutral = SceneStats(
+            eps: 1.0 / 4096.0,
+            midtone: 0.18,
+            blackMaxCut: 0.0035,
+            maxBlack: 0.25,
+            whiteRef: 0.50,
+            logP0001: -10.0,
+            logP9999: 0.0,
+            logMax: 0.0,
+            logMean: -3.0,
+            midLog: -2.47,
+            logSkew: 0.0
+        )
     }
 
-    /// Fast deterministic scene luminance percentile analyzer in Linear ProPhoto (`L = 0.30R + 0.59G + 0.11B`).
+    /// Exact CameraRaw 18.5.1 (`0x4e1b5c` + `0x4e3150..0x4e3904` + `0x431730` + `0x431a80`)
+    /// log2 linear luminance analyzer (`L = 0.30*R + 0.59*G + 0.11*B`, `eps = min(1/4096, (1/4096)*exp2(-exposureEV))`).
     static func analyzeScene(_ image: RGBImage, params: Params) -> SceneStats {
         guard params.needsSceneStats else { return .neutral }
         let width = image.width
         let height = image.height
         let pixelCount = width * height
-        guard pixelCount >= 64 else { return .neutral }
+        guard pixelCount >= 16 else { return .neutral }
 
         let luts = TransferLUTs.shared
-        let step = max(1, Int(sqrt(Double(pixelCount) / 32_768.0).rounded(.up)))
-        let bins = 2048
-        var hist = [Int](repeating: 0, count: bins)
-        var total = 0
+        let baseEps = 1.0 / 4096.0
+        let epsD = params.exposureEV > 0 ? min(baseEps, baseEps * exp2(Double(-params.exposureEV))) : baseEps
+        let eps = Float(epsD)
+
+        let step = max(1, Int(sqrt(Double(pixelCount) / 65_536.0).rounded(.up)))
+        let estCount = ((height + step - 1) / step) * ((width + step - 1) / step)
+        var lumSamples = [Float]()
+        lumSamples.reserveCapacity(estCount)
 
         image.pixels.withUnsafeBufferPointer { buf in
             guard let base = buf.baseAddress else { return }
@@ -106,40 +131,93 @@ enum NativePostDevelop {
                     var lin = luts.decodeROMM(SIMD3(base[p], base[p + 1], base[p + 2]))
                     if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
                     if params.calibrationActive { lin = simd_max(params.calibrationMatrix * lin, .zero) }
-                    let l = clamp01(0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
-                    let bin = min(bins - 1, max(0, Int(sqrtf(l) * Float(bins - 1))))
-                    hist[bin] += 1
-                    total += 1
+                    let l = max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
+                    lumSamples.append(l)
                     x += step
                 }
                 y += step
             }
         }
-        guard total >= 32 else { return .neutral }
+        let n = lumSamples.count
+        guard n >= 16 else { return .neutral }
 
-        func percentile(_ frac: Double) -> Float {
-            let target = max(1, Int(Double(total) * frac))
-            var acc = 0
-            for b in 0..<bins {
-                acc += hist[b]
-                if acc >= target {
-                    let u = Float(b) / Float(bins - 1)
-                    return u * u
-                }
+        lumSamples.sort()
+
+        @inline(__always) func idx(_ p: Double) -> Int {
+            min(n - 1, max(0, Int(floor(Double(n) * p))))
+        }
+
+        let i0001 = idx(0.0001)
+        let i01 = idx(0.01)
+        let i99 = idx(0.99)
+        let i9999 = idx(0.9999)
+
+        let logP0001 = log2(Double(lumSamples[i0001]) + epsD)
+        let logP01 = log2(Double(lumSamples[i01]) + epsD)
+        let logP99 = log2(Double(lumSamples[i99]) + epsD)
+        let logP9999 = log2(Double(lumSamples[i9999]) + epsD)
+        let logMax = log2(Double(lumSamples[n - 1]) + epsD)
+
+        // Exact mean, variance, skewness in log2(L + eps) (`0x4e2ef4..0x4e2ff0`)
+        var sumLog = 0.0
+        for v in lumSamples { sumLog += log2(Double(v) + epsD) }
+        let logMean = sumLog / Double(n)
+
+        var m2 = 0.0
+        var m3 = 0.0
+        for v in lumSamples {
+            let d = log2(Double(v) + epsD) - logMean
+            let d2 = d * d
+            m2 += d2
+            m3 += d2 * d
+        }
+        let variance = m2 / Double(n)
+        let logSkew = variance > 1e-12 ? (m3 / Double(n)) / pow(variance, 1.5) : 0.0
+
+        // Exact stats + 0x10 (`midLog` from `0x4e3180..0x4e3344`):
+        // ProPhoto 1.8 perceptual average of linear luminance trimmed to [p0.01%, p99.99%].
+        let lMin = Double(lumSamples[i0001])
+        let lMax = Double(lumSamples[i9999])
+        let midLin: Double
+        if lMax - lMin > 1e-12, i9999 >= i0001 {
+            let invSpan = 1.0 / (lMax - lMin)
+            var sumEnc = 0.0
+            for i in i0001...i9999 {
+                let u = min(1.0, max(0.0, (Double(lumSamples[i]) - lMin) * invSpan))
+                sumEnc += Double(luts.encodePro18(Float(u)))
             }
-            return 1.0
+            let avgEnc = sumEnc / Double(i9999 - i0001 + 1)
+            midLin = lMin + (lMax - lMin) * PostDevelopSettings.proPhoto18Decode(avgEnc)
+        } else {
+            midLin = lMin
         }
+        let midLog = log2(max(0.0, midLin) + epsD)
 
-        let p01 = percentile(0.01)
-        let p50 = percentile(0.50)
-        let p99 = percentile(0.99)
-        if p99 - p01 < 0.02 {
-            return .neutral
-        }
+        // Exact 0x431730..0x4318d8 whiteRef:
+        // whiteRefLog = max(p99% - clamp((p99% - p1%)/5, 0, 1), p1% + 0.75*(p99% - p1%))
+        // whiteRef = min(0.5, exposureMapped(exp2(whiteRefLog)))
+        let deltaW = logP99 - logP01
+        let whiteRefLog = max(logP99 - min(1.0, max(0.0, deltaW / 5.0)), logP01 + 0.75 * deltaW)
+        let whiteRefLin = exp2(whiteRefLog) * (params.exposureActive ? Double(params.exposureGain) : 1.0)
+        let whiteRef = Float(min(0.50, max(0.01, whiteRefLin)))
+
+        // Exact 0x4323d0 (`maxCut = exp2(p1%) / sqrt(2)`) & 0x431cf8..0x431d9c (`maxBlack`)
+        let blackMaxCut = Float(min(0.5, max(0.0, (exp2(logP01) * (params.exposureActive ? Double(params.exposureGain) : 1.0)) / 1.4142135623730951)))
+        let maxBlackLog = min(logP01 + 2.0, 0.5 * (logP01 + logP99))
+        let maxBlack = Float(min(0.90, max(0.0625, exp2(maxBlackLog))))
+
         return SceneStats(
-            midtone: min(0.36, max(0.09, p50)),
-            blackRef: min(0.10, max(0.0005, p01)),
-            whiteRef: min(0.50, max(0.25, p99 * 0.55))
+            eps: eps,
+            midtone: Float(min(0.36, max(0.09, midLin))),
+            blackMaxCut: blackMaxCut,
+            maxBlack: maxBlack,
+            whiteRef: whiteRef,
+            logP0001: Float(logP0001),
+            logP9999: Float(logP9999),
+            logMax: Float(logMax),
+            logMean: Float(logMean),
+            midLog: Float(midLog),
+            logSkew: Float(logSkew)
         )
     }
 
@@ -177,21 +255,23 @@ enum NativePostDevelop {
 
         init(params: Params, stats: SceneStats) {
             self.blacks = params.blacks != 0
-                ? NativePostDevelop.makeBlacksLinearLUT(params.blacks, blackRef: stats.blackRef)
+                ? NativePostDevelop.makeBlacksLinearLUT(params.blacks, stats: stats)
                 : nil
             self.contrast = params.contrast != 0
                 ? NativePostDevelop.makeContrastLinearLUT(params.contrast, midtone: stats.midtone)
                 : nil
+            // Exact CameraRaw 0x952d90 / 0x953a60 / 0x953b4c / 0xf4d498:
+            // ParametricCurve, ToneCurvePV2012, and R/G/B curves run in ProPhoto 1.8 space!
             self.parametric = params.parametricActive
-                ? NativePostDevelop.makeParametricLinearLUT(parametric: params.parametric, splits: params.splits)
+                ? NativePostDevelop.makeParametricPro18LUT(parametric: params.parametric, splits: params.splits)
                 : nil
             self.pointCurve = params.pointCurveActive
-                ? NativePostDevelop.makePointCurveLinearLUT(params.curves[0])
+                ? NativePostDevelop.makePointCurvePro18LUT(params.curves[0])
                 : nil
             if params.channelCurvesActive {
-                self.redCurve = NativePostDevelop.makePointCurveLinearLUT(params.curves[1])
-                self.greenCurve = NativePostDevelop.makePointCurveLinearLUT(params.curves[2])
-                self.blueCurve = NativePostDevelop.makePointCurveLinearLUT(params.curves[3])
+                self.redCurve = NativePostDevelop.makePointCurvePro18LUT(params.curves[1])
+                self.greenCurve = NativePostDevelop.makePointCurvePro18LUT(params.curves[2])
+                self.blueCurve = NativePostDevelop.makePointCurvePro18LUT(params.curves[3])
             } else {
                 self.redCurve = nil
                 self.greenCurve = nil
@@ -431,7 +511,7 @@ enum NativePostDevelop {
 
             let spatial = dehaze != 0 || highlights != 0 || shadows != 0 || texture != 0 || clarity != 0 || sharpness > 1e-4
             self.needsSpatial = spatial
-            self.needsSceneStats = contrast != 0 || whites > 0 || blacks < 0
+            self.needsSceneStats = highlights != 0 || shadows != 0 || contrast != 0 || whites > 0 || blacks < 0
             self.hasAnyEffect = wbOn || calOn || exposureActive || spatial
                 || whites != 0 || blacks != 0 || contrast != 0
                 || saturation != 0 || hslStageActive || bw
@@ -691,11 +771,42 @@ enum NativePostDevelop {
 
     @inline(__always)
     static func whitesClipW2(whites: Float, whiteRef: Float) -> Float {
-        let ref = Double(min(0.50, max(0.25, whiteRef)))
+        let ref = Double(min(0.50, max(0.01, whiteRef)))
         let w = Double(min(1.0, max(0.0, whites)))
-        // Exact CameraRaw 0x431730 / 0x435ec8: whiteClip = exp2(pow(w, sqrt(2)) * log2(whiteRef)), w2 = 1 / whiteClip^2
+        // Exact CameraRaw 0x431730..0x4318d8:
+        // t = pow(whites, sqrt(2.0)), whiteClip = exp2(t * log2(whiteRef)), invWhiteClip2 = 1 / whiteClip^2
         let whiteClip = exp2(pow(w, 1.4142135623730951) * log2(ref))
         return Float(1.0 / max(1e-6, whiteClip * whiteClip))
+    }
+
+    /// Exact CameraRaw `0x955cd8` hue-preserving clip to `1.0` on sorted `(lo, mid, hi)`.
+    @inline(__always)
+    private static func applyOrderedEndpointMapClipped(_ rgb: SIMD3<Float>, _ mapScalar: (Float) -> Float) -> SIMD3<Float> {
+        let r = max(0, rgb.x), g = max(0, rgb.y), b = max(0, rgb.z)
+        let hi = max(r, max(g, b))
+        let lo = min(r, min(g, b))
+        let delta = hi - lo
+        if delta <= 1e-7 {
+            return SIMD3(repeating: clamp01(mapScalar(hi)))
+        }
+        let mid = r + g + b - hi - lo
+        let t = (mid - lo) / delta
+        var hiNew = mapScalar(hi)
+        var loNew = mapScalar(lo)
+        if hiNew > 1.0 {
+            hiNew = 1.0
+            loNew = min(loNew, 1.0)
+        }
+        hiNew = max(0, hiNew)
+        loNew = max(0, loNew)
+        let midNew = loNew + t * (hiNew - loNew)
+
+        if r >= g && g >= b { return SIMD3(hiNew, midNew, loNew) }
+        if g > r && r >= b { return SIMD3(midNew, hiNew, loNew) }
+        if g >= b && b > r { return SIMD3(loNew, hiNew, midNew) }
+        if b > g && g > r { return SIMD3(loNew, midNew, hiNew) }
+        if b > r && r >= g { return SIMD3(midNew, loNew, hiNew) }
+        return SIMD3(hiNew, loNew, midNew)
     }
 
     @inline(__always)
@@ -721,24 +832,23 @@ enum NativePostDevelop {
             }
         }
 
-        // 5b. Whites2012 (`0xf41cb4` for Whites > 0, `0x435f80` for Whites < 0)
+        // 5b. Exact CameraRaw `Whites2012` (`0xf41b04..0xf41c94` + `0x955cd8` for > 0, `0x435e50` + `0x955c30` for < 0)
         if params.whites > 1e-5 {
-            let w2 = whitesClipW2(whites: params.whites, whiteRef: stats.whiteRef)
-            lin = applyOrderedEndpointMap(lin) { x in
+            let invW2 = whitesClipW2(whites: params.whites, whiteRef: stats.whiteRef)
+            let s3: Float = max(1.0, params.exposureGain)
+            let invS3: Float = 1.0 / s3
+            lin = applyOrderedEndpointMapClipped(lin) { x in
                 if x <= 0 { return 0 }
-                let x2 = x * x
-                return sqrtf((w2 * x2) / max(1e-9, (w2 - 1.0) * x2 + 1.0))
+                let u = x * s3
+                return ((u / (u + 1.0)) * (1.0 + u * invW2)) * invS3
             }
         } else if params.whites < -1e-5 {
-            let g = powf(1.7320508075688772, -params.whites)
-            lin = SIMD3(
-                whitesReduceScalar(lin.x, g: g),
-                whitesReduceScalar(lin.y, g: g),
-                whitesReduceScalar(lin.z, g: g)
-            )
+            // Exact 0x435e50: g = pow(sqrt(3), -2*whites) = pow(3, -whites), saturation-preserving 0x955c30
+            let g = powf(3.0, -params.whites)
+            lin = applyOrderedEndpointMap(lin) { whitesReduceScalar($0, g: g) }
         }
 
-        // 5c. Blacks2012 (`0x432210` / `0x436280` / `0x431584`)
+        // 5c. Blacks2012 (`0x431a80` / `0x4323d0` / `0x436240` / `0x436280` / `0x431584`)
         if let bLUT = blacksLUT {
             lin = SIMD3(
                 lookupLinear4096(bLUT, lin.x),
@@ -757,19 +867,19 @@ enum NativePostDevelop {
         return max(0, c + c * (powf(c, g) - c))
     }
 
-    // MARK: - Exact Linear LUT Builders (4097-entry sqrt-indexed)
+    // MARK: - Exact Linear & ProPhoto 1.8 LUT Builders (4097-entry)
 
-    /// Exact CameraRaw `0x431a80` + `0x431efc` + `0x436280` (Blacks < 0 Bezier toe) & `0x431584` (Blacks > 0 lift)
-    /// evaluated directly in Linear ProPhoto RGB.
-    static func makeBlacksLinearLUT(_ blacks: Float, blackRef: Float) -> [Float] {
+    /// Exact CameraRaw `0x431a80` + `0x431efc` + `0x4323d0` + `0x436240` (linear black clip `d10`)
+    /// + `0x436280` (quadratic Bezier toe on `d11 = max(0, cut - d10)` with `p0x = d11 * kToe`)
+    /// & `0x431584` (Blacks > 0 lift) evaluated directly in Linear ProPhoto RGB.
+    static func makeBlacksLinearLUT(_ blacks: Float, stats: SceneStats) -> [Float] {
         let n = linearLUTSize
         var lut = [Float](repeating: 0, count: n + 1)
 
         if blacks < 0 {
-            // d8 = -blacks in (0, 1]
             let d8 = Double(min(1.0, max(0.0, -blacks)))
             let baseFlare = 0.005
-            let maxBlack = min(0.9, max(0.0625, Double(blackRef) * 4.0))
+            let maxBlack = Double(min(0.90, max(0.0625, stats.maxBlack)))
             // Exact 0x431efc piecewise cut: linear up to d8 = 0.25 -> baseFlare, quadratic to maxBlack at d8 = 1.0
             let cut: Double
             if d8 <= 0.25 {
@@ -778,22 +888,32 @@ enum NativePostDevelop {
                 let u = (d8 - 0.25) / 0.75
                 cut = baseFlare + (maxBlack - baseFlare) * (u * u * 0.75 + u * 0.25)
             }
-            let slope = 1.0 / max(1e-6, 1.0 - cut)
-            // Exact 0x4324c4..0x43256c quadratic Bezier toe:
-            // P0 = (cut * k, 0), P1 = (cut, 0), P2 = (cut + 0.5*(1 - cut), 0.5)
+
+            // Exact 0x4323d0..0x43256c split:
+            // d10 = min(cut, exp2(p1%)/sqrt(2)) -> pure linear subtraction 0x436240
+            // d11 = max(0, cut - d10)           -> quadratic Bezier toe 0x436280 with p0x = d11 * clamp(2*d8, 0, 0.5)
+            let d10 = min(cut, Double(stats.blackMaxCut))
+            let d11 = max(0.0, cut - d10)
+            let invOneMinusD10 = 1.0 / max(1e-6, 1.0 - d10)
+
             let kToe = min(0.5, 2.0 * d8)
-            let p0x = cut * (1.0 - kToe)
-            let p1x = cut
-            let p2x = cut + 0.5 * (1.0 - cut)
+            let p0x = d11 * kToe
+            let p1x = d11
+            let p2x = d11 + 0.5 * (1.0 - d11)
             let p2y = 0.5
+            let slope11 = 1.0 / max(1e-6, 1.0 - d11)
 
             for i in 0...n {
                 let u = Double(i) / Double(n)
-                let x = u * u
-                if x <= p0x {
+                let x0 = u * u
+                // Step 1: exact 0x436240 linear black subtraction
+                let x = d10 > 1e-9 ? min(1.0, max(0.0, (x0 - d10) * invOneMinusD10)) : x0
+                if d11 <= 1e-9 {
+                    lut[i] = Float(x)
+                } else if x <= p0x {
                     lut[i] = 0
                 } else if x >= p2x {
-                    lut[i] = Float(min(1.0, max(0.0, (x - cut) * slope)))
+                    lut[i] = Float(min(1.0, max(0.0, (x - d11) * slope11)))
                 } else {
                     // Solve quadratic Bezier Bx(t) = (p0x - 2*p1x + p2x) t^2 + 2*(p1x - p0x) t + (p0x - x) = 0
                     let a = p0x - 2.0 * p1x + p2x
@@ -810,17 +930,14 @@ enum NativePostDevelop {
                         else if r2 >= 0 && r2 <= 1 { t = r2 }
                         else { t = min(1.0, max(0.0, r1)) }
                     }
-                    // By(t) = t^2 * p2y (since P0y = P1y = 0)
                     lut[i] = Float(min(1.0, max(0.0, t * t * p2y)))
                 }
             }
             lut[n] = 1.0
         } else {
-            // Exact CameraRaw 0x431584 black lift (`frac = 0.25 * lift`) in Linear ProPhoto,
-            // smoothly lifting shadows while pinning 1.0 -> 1.0.
+            // Exact CameraRaw 0x431584 black lift (`frac = 0.25 * lift`) in Linear ProPhoto
             let lift = Double(min(1.0, max(0.0, blacks)))
             let frac = 0.25 * lift
-            // In linear space, lifting shadow floor via ProPhoto 1.8 lift envelope matches 0x431584 visually & monotonically:
             for i in 0...n {
                 let u = Double(i) / Double(n)
                 let x = u * u
@@ -877,8 +994,9 @@ enum NativePostDevelop {
         return lut
     }
 
-    /// Exact Adobe Camera Raw `ParametricCurve` (`0x94e660` + `0x94edcc`) in Linear ProPhoto RGB.
-    static func makeParametricLinearLUT(parametric: [Double], splits: [Double]) -> [Float] {
+    /// Exact Adobe Camera Raw `ParametricCurve` (`0x94e660` + `0x94edcc`) in ProPhoto 1.8 (`0xed1aa0`) space
+    /// for `cr_stage_rgb_tone` (`0x953a60` -> `0xf4d498`).
+    static func makeParametricPro18LUT(parametric: [Double], splits: [Double]) -> [Float] {
         let curve = PostDevelopSettings.ParametricCurve(
             shadows: parametric[0], darks: parametric[1], lights: parametric[2], highlights: parametric[3],
             shadowSplit: splits[0], midtoneSplit: splits[1], highlightSplit: splits[2]
@@ -886,23 +1004,21 @@ enum NativePostDevelop {
         let n = linearLUTSize
         var lut = [Float](repeating: 0, count: n + 1)
         for i in 0...n {
-            let s = Double(i) / Double(n)
-            lut[i] = Float(curve.evaluateLinear(s * s))
+            let enc = Double(i) / Double(n)
+            lut[i] = Float(min(1.0, max(0.0, curve.evaluateEncoded(enc))))
         }
         return lut
     }
 
-    /// Exact Adobe Camera Raw `ToneCurvePV2012` (`0x958958` wrapping `0x938e64` / `0xe42e4c`):
-    /// `Linear -> ProPhoto 1.8 Encode (0xed1b14) -> Natural Cubic Spline -> ProPhoto 1.8 Decode (0xed1bd0) -> Linear`.
-    static func makePointCurveLinearLUT(_ points: [Int]) -> [Float] {
+    /// Exact Adobe Camera Raw `ToneCurvePV2012` (`0x958958` + `0x953b4c` -> `0xf4d498`):
+    /// Natural cubic spline evaluated directly in ProPhoto 1.8 (`0xed1aa0`) space.
+    static func makePointCurvePro18LUT(_ points: [Int]) -> [Float] {
         let spline = PostDevelopSettings.NaturalCubicSpline(points: points)
         let n = linearLUTSize
         var lut = [Float](repeating: 0, count: n + 1)
         for i in 0...n {
-            let s = Double(i) / Double(n)
-            let enc = PostDevelopSettings.proPhoto18Encode(s * s)
-            let curved = spline.evaluate(enc)
-            lut[i] = Float(min(1.0, max(0.0, PostDevelopSettings.proPhoto18Decode(curved))))
+            let enc = Double(i) / Double(n)
+            lut[i] = Float(min(1.0, max(0.0, spline.evaluate(enc))))
         }
         return lut
     }
@@ -916,14 +1032,32 @@ enum NativePostDevelop {
         return table[i] + (table[i + 1] - table[i]) * (scaled - Float(i))
     }
 
-    // MARK: - Stage 11: Exact `cr_stage_rgb_tone` (`0xf4d498`, `0xf4d71c`, `0xf4d864`) in Linear ProPhoto
+    @inline(__always)
+    static func lookupUniform4096(_ table: [Float], _ x: Float) -> Float {
+        if x <= 0 { return table[0] }
+        if x >= 1 { return table[linearLUTSize] }
+        let scaled = x * linearLUTSizeF
+        let i = min(linearLUTSize - 1, Int(scaled))
+        return table[i] + (table[i + 1] - table[i]) * (scaled - Float(i))
+    }
 
-    /// Exact CameraRaw `0xf4d498` RGB tone kernel in Linear ProPhoto:
+    // MARK: - Stage 11: Exact `cr_stage_rgb_tone` (`0xf4cec8` Linear Contrast + `0xf4d498`/`0xf4d71c`/`0xf4d864` ProPhoto 1.8 Curves)
+
+    /// Exact CameraRaw `0xf4d498` RGB tone kernel (parametrized by LUT lookup so Linear Contrast uses `sqrt`-indexed
+    /// LUT and ProPhoto 1.8 ParametricCurve / ToneCurvePV2012 use uniform ProPhoto 1.8 LUTs):
     /// - `s0 = 0` (`CurveRefineSaturation = 100`, Contrast2012, ParametricCurve): exact `0xf4d71c` MMHG cubic endpoint map.
     /// - `s0 = 1` (`CurveRefineSaturation = 0`): exact `0xf4d864` per-channel LUT + Rec.601 luma shift + gamut clamp.
     /// - `0 < s0 < 1`: exact linear interpolation `lerp(branchMMHG, branchLuma, s0)`.
     @inline(__always)
-    private static func applyRGBToneLinear(_ input: SIMD3<Float>, lut: [Float], s0: Float) -> SIMD3<Float> {
+    private static func applyRGBTone(
+        _ input: SIMD3<Float>,
+        lut: [Float],
+        s0: Float,
+        sqrtIndexed: Bool
+    ) -> SIMD3<Float> {
+        @inline(__always) func sample(_ v: Float) -> Float {
+            sqrtIndexed ? lookupLinear4096(lut, v) : lookupUniform4096(lut, v)
+        }
         let rgb = clamp01(input)
 
         // Branch 1 (`0xf4d71c` / `0xf4cec8`): cubic MMHG endpoint curve preserving hue & saturation
@@ -934,7 +1068,7 @@ enum NativePostDevelop {
             let lo = min(r, min(g, b))
             let delta = hi - lo
             if delta <= 1e-7 {
-                branch1 = SIMD3(repeating: lookupLinear4096(lut, hi))
+                branch1 = SIMD3(repeating: sample(hi))
             } else {
                 let mid = r + g + b - hi - lo
                 let t = (mid - lo) / delta
@@ -942,8 +1076,8 @@ enum NativePostDevelop {
                 let mHi = hi + 0.5 * t * t * (mid - hi)
                 let mLo = lo + 0.5 * omt * omt * (mid - lo)
 
-                let mHiNew = lookupLinear4096(lut, mHi)
-                let mLoNew = lookupLinear4096(lut, mLo)
+                let mHiNew = sample(mHi)
+                let mLoNew = sample(mLo)
 
                 let t2 = t * t
                 let t3 = t2 * t
@@ -963,11 +1097,7 @@ enum NativePostDevelop {
         }
 
         // Branch 2 (`0xf4d864`): per-channel LUT + Rec.601 luminance shift + gamut clamp toward target luminance
-        let curved = SIMD3(
-            lookupLinear4096(lut, rgb.x),
-            lookupLinear4096(lut, rgb.y),
-            lookupLinear4096(lut, rgb.z)
-        )
+        let curved = SIMD3(sample(rgb.x), sample(rgb.y), sample(rgb.z))
         let lBefore = 0.30 * rgb.x + 0.59 * rgb.y + 0.11 * rgb.z
         let lAfter = 0.30 * curved.x + 0.59 * curved.y + 0.11 * curved.z
         var p = rgb + SIMD3(repeating: lAfter - lBefore)
@@ -1500,26 +1630,30 @@ enum NativePostDevelop {
 
         // Stage 11a: Contrast2012 (0x9548bc + 0xf4cec8 MMHG in Linear ProPhoto)
         if let cLUT = frameLUTs.contrast {
-            lin = applyRGBToneLinear(lin, lut: cLUT, s0: 0)
+            lin = applyRGBTone(lin, lut: cLUT, s0: 0, sqrtIndexed: true)
         }
 
-        // Stage 11b: ParametricCurve (0x94e660/0x94edcc + 0xf4d71c MMHG in Linear ProPhoto)
-        if let pLUT = frameLUTs.parametric {
-            lin = applyRGBToneLinear(lin, lut: pLUT, s0: 0)
-        }
-
-        // Stage 11c: ToneCurvePV2012 (0x958958 + 0xf4d498 in Linear ProPhoto)
-        if let ptLUT = frameLUTs.pointCurve {
-            lin = applyRGBToneLinear(lin, lut: ptLUT, s0: 1.0 - params.curveRefineSat)
-        }
-
-        // Stage 12: Per-channel R/G/B Point Curves
-        if let rLUT = frameLUTs.redCurve, let gLUT = frameLUTs.greenCurve, let bLUT = frameLUTs.blueCurve {
-            lin = SIMD3(
-                lookupLinear4096(rLUT, lin.x),
-                lookupLinear4096(gLUT, lin.y),
-                lookupLinear4096(bLUT, lin.z)
-            )
+        // Stages 11b, 11c, 12: Exact CameraRaw `0x952d90` + `0xf4d498` in PROPHOTO 1.8 SPACE (`0xed1b14` -> curve -> `0xed1bd0`)
+        let hasPro18Curve = frameLUTs.parametric != nil || frameLUTs.pointCurve != nil || frameLUTs.redCurve != nil
+        if hasPro18Curve {
+            var enc = SIMD3(luts.encodePro18(lin.x), luts.encodePro18(lin.y), luts.encodePro18(lin.z))
+            // Stage 11b: ParametricCurve (0x94e660/0x94edcc + 0xf4d71c MMHG in ProPhoto 1.8)
+            if let pLUT = frameLUTs.parametric {
+                enc = applyRGBTone(enc, lut: pLUT, s0: 0, sqrtIndexed: false)
+            }
+            // Stage 11c: ToneCurvePV2012 (0x958958 + 0xf4d498 in ProPhoto 1.8)
+            if let ptLUT = frameLUTs.pointCurve {
+                enc = applyRGBTone(enc, lut: ptLUT, s0: 1.0 - params.curveRefineSat, sqrtIndexed: false)
+            }
+            // Stage 12: Per-channel R/G/B Point Curves in ProPhoto 1.8
+            if let rLUT = frameLUTs.redCurve, let gLUT = frameLUTs.greenCurve, let bLUT = frameLUTs.blueCurve {
+                enc = SIMD3(
+                    lookupUniform4096(rLUT, enc.x),
+                    lookupUniform4096(gLUT, enc.y),
+                    lookupUniform4096(bLUT, enc.z)
+                )
+            }
+            lin = SIMD3(luts.decodePro18(enc.x), luts.decodePro18(enc.y), luts.decodePro18(enc.z))
         }
 
         // Stage 13: Color Grading (cr_stage_SplitTone in Linear ProPhoto)
@@ -1631,38 +1765,25 @@ enum NativePostDevelop {
                                   dehaze: params.dehaze, luts: luts)
         }
 
-        // Stage 4: Highlights2012 & Shadows2012 (`cr_stage_tone_map`, `0xf42850` in Linear ProPhoto log2 luminance)
+        // Stage 4: Highlights2012 & Shadows2012 (`cr_stage_tone_map`, PV15.4 Fast Local Laplacian + `0x945ea8` + `0xf42850`/`0xf430c0`)
         if params.highlights != 0 || params.shadows != 0 {
-            let minDim = min(width, height)
-            let coarseR = max(2, minDim / 12)
-            let midR = max(2, minDim / 48)
-            let coarseSub = minDim >= 64 ? 8 : (minDim >= 16 ? 4 : (minDim >= 4 ? 2 : 1))
-            let midSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            let coarseGuide = try fastSelfGuidedFilter(guide: guideBuf, width: width, height: height,
-                                                       radius: coarseR, eps: 0.008, subsample: coarseSub)
-            let midGuide = try fastSelfGuidedFilter(guide: guideBuf, width: width, height: height,
-                                                    radius: midR, eps: 0.004, subsample: midSub)
-
+            let field = computeToneMapField(workLin: workLin, width: width, height: height, stats: stats)
             try workLin.withUnsafeMutableBufferPointer { wBuf in
-                try guideBuf.withUnsafeMutableBufferPointer { gBuf in
-                    guard let wBase = wBuf.baseAddress, let gBase = gBuf.baseAddress else { return }
-                    let wPtr = MutPtr(base: wBase)
-                    let gPtr = MutPtr(base: gBase)
-                    try parallelRows(height: height) { yStart, yEnd in
-                        for y in yStart..<yEnd {
-                            for x in 0..<width {
-                                let idx = y * width + x
-                                let p = idx * 3
-                                let rgb = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
-                                let mapped = applyToneMapPixelLinear(
-                                    rgb, guideVal: gPtr.base[idx], x: x, y: y, width: width, height: height,
-                                    coarse: coarseGuide, mid: midGuide,
-                                    highlights: params.highlights, shadows: params.shadows, luts: luts
-                                )
-                                wPtr.base[p] = mapped.x
-                                wPtr.base[p + 1] = mapped.y
-                                wPtr.base[p + 2] = mapped.z
-                            }
+                guard let wBase = wBuf.baseAddress else { return }
+                let wPtr = MutPtr(base: wBase)
+                try parallelRows(height: height) { yStart, yEnd in
+                    for y in yStart..<yEnd {
+                        for x in 0..<width {
+                            let idx = y * width + x
+                            let p = idx * 3
+                            let rgb = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
+                            let mapped = applyToneMapPixelLinear(
+                                rgb, x: x, y: y, width: width, height: height,
+                                field: field, highlights: params.highlights, shadows: params.shadows
+                            )
+                            wPtr.base[p] = mapped.x
+                            wPtr.base[p + 1] = mapped.y
+                            wPtr.base[p + 2] = mapped.z
                         }
                     }
                 }
@@ -1817,80 +1938,416 @@ enum NativePostDevelop {
         return RGBImage(width: width, height: height, pixels: output)
     }
 
-    // MARK: - Stage 4: Exact `cr_stage_tone_map` (Highlights2012 / Shadows2012 in Linear ProPhoto log2 space, `0xf42850`)
+    // MARK: - Stage 4: Exact PV15.4 `cr_stage_tone_map` (Fast Local Laplacian `0x517ed8`/`0x5194c4` + `0x93eb60` + `0x945ea8` + `0xf42850`/`0xf430c0`)
 
+    struct ToneMapField: Sendable {
+        let width: Int
+        let height: Int
+        /// Packed `(s11 = baseMap - logL, logL)` at proxy resolution for edge-preserving joint-bilateral upsampling
+        /// (directly uploadable to Metal `.rg32Float` for 100% CPU/GPU parity).
+        let packedRG: [SIMD2<Float>]
+        let eps: Float
+        let logEps: Float
+        let invRangeSigma2: Float
+        let mid: Float
+        let rampLoSlope: Float
+        let rampLoInt: Float
+        let rampHiSlope: Float
+        let rampHiInt: Float
+        let midShift: Float
+        let rangeW: Float
+
+        @inline(__always)
+        func evalDelta(logL: Float, x: Int, y: Int, fullW: Int, fullH: Int) -> Float {
+            if width == 1 && height == 1 { return packedRG[0].x }
+            let fx = (Float(x) + 0.5) * Float(width) / Float(max(1, fullW)) - 0.5
+            let fy = (Float(y) + 0.5) * Float(height) / Float(max(1, fullH)) - 0.5
+            let x0 = max(0, min(width - 1, Int(floorf(fx))))
+            let y0 = max(0, min(height - 1, Int(floorf(fy))))
+            let x1 = min(width - 1, x0 + 1)
+            let y1 = min(height - 1, y0 + 1)
+            let tx = max(0, min(1, fx - Float(x0)))
+            let ty = max(0, min(1, fy - Float(y0)))
+
+            let s00 = packedRG[y0 * width + x0]
+            let s10 = packedRG[y0 * width + x1]
+            let s01 = packedRG[y1 * width + x0]
+            let s11 = packedRG[y1 * width + x1]
+
+            let d00 = logL - s00.y
+            let d10 = logL - s10.y
+            let d01 = logL - s01.y
+            let d11 = logL - s11.y
+
+            let w00 = (1.0 - tx) * (1.0 - ty) * expf(-d00 * d00 * invRangeSigma2)
+            let w10 = tx * (1.0 - ty) * expf(-d10 * d10 * invRangeSigma2)
+            let w01 = (1.0 - tx) * ty * expf(-d01 * d01 * invRangeSigma2)
+            let w11 = tx * ty * expf(-d11 * d11 * invRangeSigma2)
+            let wSum = w00 + w10 + w01 + w11
+            if wSum > 1e-7 {
+                return (w00 * s00.x + w10 * s10.x + w01 * s01.x + w11 * s11.x) / wSum
+            }
+            let top = s00.x + (s10.x - s00.x) * tx
+            let bot = s01.x + (s11.x - s01.x) * tx
+            return top + (bot - top) * ty
+        }
+    }
+
+    private static func laplacianBinomialDown(_ src: [Float], w: Int, h: Int) -> (data: [Float], w: Int, h: Int) {
+        let dw = max(1, (w + 1) >> 1)
+        let dh = max(1, (h + 1) >> 1)
+        var tmp = [Float](repeating: 0, count: dw * h)
+        // Horizontal 5-tap [1, 4, 6, 4, 1]/16 decimated by 2
+        for y in 0..<h {
+            let rowOff = y * w
+            let outOff = y * dw
+            for dx in 0..<dw {
+                let cx = dx << 1
+                let v0 = src[rowOff + max(0, cx - 2)]
+                let v1 = src[rowOff + max(0, cx - 1)]
+                let v2 = src[rowOff + min(w - 1, cx)]
+                let v3 = src[rowOff + min(w - 1, cx + 1)]
+                let v4 = src[rowOff + min(w - 1, cx + 2)]
+                tmp[outOff + dx] = (v0 + 4.0 * v1 + 6.0 * v2 + 4.0 * v3 + v4) * 0.0625
+            }
+        }
+        var dst = [Float](repeating: 0, count: dw * dh)
+        // Vertical 5-tap [1, 4, 6, 4, 1]/16 decimated by 2
+        for dy in 0..<dh {
+            let cy = dy << 1
+            let r0 = max(0, cy - 2) * dw
+            let r1 = max(0, cy - 1) * dw
+            let r2 = min(h - 1, cy) * dw
+            let r3 = min(h - 1, cy + 1) * dw
+            let r4 = min(h - 1, cy + 2) * dw
+            let o = dy * dw
+            for dx in 0..<dw {
+                dst[o + dx] = (tmp[r0 + dx] + 4.0 * tmp[r1 + dx] + 6.0 * tmp[r2 + dx] + 4.0 * tmp[r3 + dx] + tmp[r4 + dx]) * 0.0625
+            }
+        }
+        return (dst, dw, dh)
+    }
+
+    private static func laplacianBinomialUp(_ src: [Float], sw: Int, sh: Int, tw: Int, th: Int) -> [Float] {
+        // Exact 5-tap [1, 4, 6, 4, 1] upsample separated into even (1,6,1)/8 and odd (4,4)/8 phases
+        var tmp = [Float](repeating: 0, count: tw * sh)
+        for y in 0..<sh {
+            let sOff = y * sw
+            let tOff = y * tw
+            for x in 0..<tw {
+                if (x & 1) == 0 {
+                    let i = x >> 1
+                    let a = src[sOff + max(0, i - 1)]
+                    let b = src[sOff + min(sw - 1, i)]
+                    let c = src[sOff + min(sw - 1, i + 1)]
+                    tmp[tOff + x] = (a + 6.0 * b + c) * 0.125
+                } else {
+                    let i = x >> 1
+                    let a = src[sOff + min(sw - 1, i)]
+                    let b = src[sOff + min(sw - 1, i + 1)]
+                    tmp[tOff + x] = (a + b) * 0.5
+                }
+            }
+        }
+        var dst = [Float](repeating: 0, count: tw * th)
+        for y in 0..<th {
+            let dOff = y * tw
+            if (y & 1) == 0 {
+                let i = y >> 1
+                let r0 = max(0, i - 1) * tw
+                let r1 = min(sh - 1, i) * tw
+                let r2 = min(sh - 1, i + 1) * tw
+                for x in 0..<tw {
+                    dst[dOff + x] = (tmp[r0 + x] + 6.0 * tmp[r1 + x] + tmp[r2 + x]) * 0.125
+                }
+            } else {
+                let i = y >> 1
+                let r0 = min(sh - 1, i) * tw
+                let r1 = min(sh - 1, i + 1) * tw
+                for x in 0..<tw {
+                    dst[dOff + x] = (tmp[r0 + x] + tmp[r1 + x]) * 0.5
+                }
+            }
+        }
+        return dst
+    }
+
+    /// Exact CameraRaw 18.5.1 `0x93eb60` piecewise-linear `sigma_lin(range)` + `log2(eps + sigma_lin)`.
+    private static func cameraRawToneMapSigma(range: Float, eps: Float) -> Float {
+        let xs: [Float] = [2.0, 3.5, 5.0, 6.5, 12.0, 14.0]
+        let ys: [Float] = [1.4, 1.6, 2.3, 2.5, 2.5, 2.0]
+        let sigmaLin: Float
+        if range <= xs[0] {
+            sigmaLin = ys[0]
+        } else if range >= xs[xs.count - 1] {
+            sigmaLin = ys[ys.count - 1]
+        } else {
+            var res = ys[0]
+            for i in 0..<(xs.count - 1) {
+                if range <= xs[i + 1] {
+                    let t = (range - xs[i]) / (xs[i + 1] - xs[i])
+                    res = ys[i] + (ys[i + 1] - ys[i]) * t
+                    break
+                }
+            }
+            sigmaLin = res
+        }
+        return log2f(eps + sigmaLin)
+    }
+
+    /// Computes CameraRaw 18.5.1's exact Fast Local Laplacian base tone map (`0x517ed8` + `0x5194c4`)
+    /// and PV15.4 `0x945ea8` statistics from a downsampled `log2(L + eps)` proxy (`maxDim <= 384`).
+    private static func buildToneMapField(logLProxy: [Float], pw: Int, ph: Int, stats: SceneStats) -> ToneMapField {
+        let n = pw * ph
+        let eps = stats.eps
+        let logEps = log2f(eps)
+        let sigma = cameraRawToneMapSigma(range: stats.logP9999 - stats.logP0001, eps: eps)
+
+        // Build Gaussian pyramid of logLProxy
+        var gPyr: [([Float], Int, Int)] = [(logLProxy, pw, ph)]
+        while min(gPyr.last!.1, gPyr.last!.2) > 8 && gPyr.count < 7 {
+            let last = gPyr.last!
+            gPyr.append(laplacianBinomialDown(last.0, w: last.1, h: last.2))
+        }
+        let nLevels = gPyr.count
+
+        var gMin = logLProxy[0]
+        var gMax = logLProxy[0]
+        for v in logLProxy {
+            if v < gMin { gMin = v }
+            if v > gMax { gMax = v }
+        }
+
+        // Exact CameraRaw 0x5194c4 Fast Local Laplacian (`alpha = 1.0, beta = 0.0`):
+        // R_k(x) = clamp(logL(x), g_k - sigma, g_k + sigma)
+        let numSamples = 16
+        var outLap = gPyr.map { [Float](repeating: 0, count: $0.0.count) }
+        outLap[nLevels - 1] = gPyr[nLevels - 1].0
+
+        if gMax - gMin > 1e-4 && nLevels > 1 {
+            let step = (gMax - gMin) / Float(numSamples - 1)
+            let invStep = 1.0 / max(step, 1e-6)
+            var remapped = [Float](repeating: 0, count: n)
+
+            for k in 0..<numSamples {
+                let gk = gMin + Float(k) * step
+                let lo = gk - sigma
+                let hi = gk + sigma
+                for i in 0..<n {
+                    remapped[i] = min(hi, max(lo, logLProxy[i]))
+                }
+                var rPyr: [([Float], Int, Int)] = [(remapped, pw, ph)]
+                for _ in 1..<nLevels {
+                    let last = rPyr.last!
+                    rPyr.append(laplacianBinomialDown(last.0, w: last.1, h: last.2))
+                }
+                for l in 0..<(nLevels - 1) {
+                    let cur = rPyr[l]
+                    let nxt = rPyr[l + 1]
+                    let up = laplacianBinomialUp(nxt.0, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
+                    let gLvl = gPyr[l].0
+                    let countL = cur.0.count
+                    for i in 0..<countL {
+                        let w = max(0, 1.0 - abs(gLvl[i] - gk) * invStep)
+                        if w > 0 {
+                            outLap[l][i] += w * (cur.0[i] - up[i])
+                        }
+                    }
+                }
+            }
+        }
+
+        // Collapse output Laplacian pyramid -> baseMap (`logL + s11`)
+        var baseMap = outLap[nLevels - 1]
+        for l in stride(from: nLevels - 2, through: 0, by: -1) {
+            let nxt = gPyr[l + 1]
+            let cur = gPyr[l]
+            let up = laplacianBinomialUp(baseMap, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
+            var merged = [Float](repeating: 0, count: cur.0.count)
+            for i in 0..<cur.0.count {
+                merged[i] = outLap[l][i] + up[i]
+            }
+            baseMap = merged
+        }
+
+        var packed = [SIMD2<Float>](repeating: .zero, count: n)
+        for i in 0..<n {
+            packed[i] = SIMD2(baseMap[i] - logLProxy[i], logLProxy[i])
+        }
+
+        // Exact `stats2` (`p0.01%`, `p99.99%`) of baseMap and exact `0x945ea8..0x946008` PV15.4 scalars
+        var sortedBase = baseMap
+        sortedBase.sort()
+        let s17 = stats.logP0001
+        let s18 = sortedBase[min(n - 1, max(0, Int(floor(Double(n) * 0.0001))))]
+        let s19 = stats.logP9999
+        let s20 = sortedBase[min(n - 1, max(0, Int(floor(Double(n) * 0.9999))))]
+        let s27 = stats.midLog
+        let minL: Float = 1.9073486328125e-6 // 2^-19
+
+        let rampLoSlope: Float = (s17 + minL < s27) ? (-0.5 / (s17 - s27)) : 0
+        let rampLoInt: Float = (s17 + minL < s27) ? (-rampLoSlope * s17) : 0.5
+        let rampHiSlope: Float = (s19 - minL > s27) ? (0.5 / (s19 - s27)) : 0
+        let rampHiInt: Float = (s19 - minL > s27) ? (0.5 - rampHiSlope * s27) : 0.5
+
+        let skewW = min(0.5, max(0.125, 0.125 + 0.375 * (abs(stats.logSkew) - 0.5)))
+        let midShift = 0.5 * ((s19 - s20) - (s17 - s18)) * skewW
+        let rangeW = min(1.0, max(0.0, 1.0 - ((stats.logMax - stats.logMean) - 4.0)))
+        let rangeSig = max(0.25, 0.5 * sigma)
+        let invRangeSigma2 = 0.5 / (rangeSig * rangeSig)
+
+        return ToneMapField(
+            width: pw, height: ph, packedRG: packed,
+            eps: eps, logEps: logEps, invRangeSigma2: invRangeSigma2,
+            mid: s27,
+            rampLoSlope: rampLoSlope, rampLoInt: rampLoInt,
+            rampHiSlope: rampHiSlope, rampHiInt: rampHiInt,
+            midShift: midShift, rangeW: rangeW
+        )
+    }
+
+    /// Computes `ToneMapField` directly from a source `RGBImage` (post WB/Calibration) — used by Metal GPU path with caching.
+    static func computeToneMapField(image: RGBImage, params: Params, stats: SceneStats) -> ToneMapField {
+        let width = image.width
+        let height = image.height
+        let maxDim = max(width, height)
+        let targetMax = 384
+        let scale = maxDim > targetMax ? Double(targetMax) / Double(maxDim) : 1.0
+        let pw = max(1, Int((Double(width) * scale).rounded()))
+        let ph = max(1, Int((Double(height) * scale).rounded()))
+        let luts = TransferLUTs.shared
+        let eps = stats.eps
+
+        var logLProxy = [Float](repeating: log2f(eps), count: pw * ph)
+        image.pixels.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            let strideX = Float(width) / Float(pw)
+            let strideY = Float(height) / Float(ph)
+            for py in 0..<ph {
+                let y0 = min(height - 1, Int(Float(py) * strideY))
+                let y1 = min(height, max(y0 + 1, Int(Float(py + 1) * strideY)))
+                let yStep = max(1, (y1 - y0) / 3)
+                for px in 0..<pw {
+                    let x0 = min(width - 1, Int(Float(px) * strideX))
+                    let x1 = min(width, max(x0 + 1, Int(Float(px + 1) * strideX)))
+                    let xStep = max(1, (x1 - x0) / 3)
+                    var sumL: Float = 0
+                    var cnt = 0
+                    var sy = y0
+                    while sy < y1 {
+                        let row = sy * width
+                        var sx = x0
+                        while sx < x1 {
+                            let p = (row + sx) * 3
+                            let lin = applyWBAndCalibration(SIMD3(base[p], base[p + 1], base[p + 2]),
+                                                            params: params, luts: luts)
+                            sumL += max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
+                            cnt += 1
+                            sx += xStep
+                        }
+                        sy += yStep
+                    }
+                    logLProxy[py * pw + px] = log2f(sumL / Float(max(1, cnt)) + eps)
+                }
+            }
+        }
+        return buildToneMapField(logLProxy: logLProxy, pw: pw, ph: ph, stats: stats)
+    }
+
+    /// Computes `ToneMapField` from linear `workLin` buffer (post WB/Calibration/Dehaze) for CPU path.
+    private static func computeToneMapField(workLin: [Float], width: Int, height: Int, stats: SceneStats) -> ToneMapField {
+        let maxDim = max(width, height)
+        let targetMax = 384
+        let scale = maxDim > targetMax ? Double(targetMax) / Double(maxDim) : 1.0
+        let pw = max(1, Int((Double(width) * scale).rounded()))
+        let ph = max(1, Int((Double(height) * scale).rounded()))
+        let eps = stats.eps
+
+        var logLProxy = [Float](repeating: log2f(eps), count: pw * ph)
+        workLin.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            let strideX = Float(width) / Float(pw)
+            let strideY = Float(height) / Float(ph)
+            for py in 0..<ph {
+                let y0 = min(height - 1, Int(Float(py) * strideY))
+                let y1 = min(height, max(y0 + 1, Int(Float(py + 1) * strideY)))
+                let yStep = max(1, (y1 - y0) / 3)
+                for px in 0..<pw {
+                    let x0 = min(width - 1, Int(Float(px) * strideX))
+                    let x1 = min(width, max(x0 + 1, Int(Float(px + 1) * strideX)))
+                    let xStep = max(1, (x1 - x0) / 3)
+                    var sumL: Float = 0
+                    var cnt = 0
+                    var sy = y0
+                    while sy < y1 {
+                        let row = sy * width
+                        var sx = x0
+                        while sx < x1 {
+                            let p = (row + sx) * 3
+                            sumL += max(0, 0.30 * base[p] + 0.59 * base[p + 1] + 0.11 * base[p + 2])
+                            cnt += 1
+                            sx += xStep
+                        }
+                        sy += yStep
+                    }
+                    logLProxy[py * pw + px] = log2f(sumL / Float(max(1, cnt)) + eps)
+                }
+            }
+        }
+        return buildToneMapField(logLProxy: logLProxy, pw: pw, ph: ph, stats: stats)
+    }
+
+    /// Exact CameraRaw PV15.4 `0xf42850` / `0xf430c0` per-pixel tone map kernel.
     @inline(__always)
     private static func applyToneMapPixelLinear(
         _ rgb: SIMD3<Float>,
-        guideVal: Float,
         x: Int,
         y: Int,
         width: Int,
         height: Int,
-        coarse: GuidedCoefficients,
-        mid: GuidedCoefficients,
+        field: ToneMapField,
         highlights: Float,
-        shadows: Float,
-        luts: TransferLUTs
+        shadows: Float
     ) -> SIMD3<Float> {
         let lin = simd_max(rgb, .zero)
         let l = max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
-        guard l > 1e-7 else { return .zero }
+        let minL: Float = 1.9073486328125e-6 // 2^-19
+        guard l > minL else { return lin }
 
-        let g = max(0, guideVal)
-        let gBaseC = max(0, coarse.eval(guide: g, x: x, y: y, fullW: width, fullH: height))
-        let gBaseM = max(0, mid.eval(guide: g, x: x, y: y, fullW: width, fullH: height))
-        let gBase = clamp01(0.65 * gBaseC + 0.35 * gBaseM)
-        let lBase = luts.decodePro18(gBase)
+        let logL = log2f(l + field.eps)
+        let s11 = field.evalDelta(logL: logL, x: x, y: y, fullW: width, fullH: height)
 
-        // Exact CameraRaw 0xf42850 log2 linear luminance domain with eps = 0.001
-        let eps: Float = 0.001
-        let logL = log2f(l + eps)
-        let logBase = log2f(lBase + eps)
-        let logDetail = logL - logBase
+        let t = clamp01(logL <= field.mid
+            ? (field.rampLoSlope * logL + field.rampLoInt)
+            : (field.rampHiSlope * logL + field.rampHiInt))
+        let omt = 1.0 - t
+        let omt2 = omt * omt; let omt4 = omt2 * omt2; let omt8 = omt4 * omt4
+        let t2 = t * t; let t4 = t2 * t2; let t8 = t4 * t4
 
-        var dLog: Float = 0
+        let sFall: Float = shadows > 0 ? (0.5 + 0.5 * (1.0 - omt8)) : 1.0
+        let hFall: Float = (highlights < 0 && field.rangeW > 0)
+            ? (1.0 + field.rangeW * ((0.5 + 0.5 * (1.0 - t8)) - 1.0))
+            : 1.0
 
-        // Shadows2012: weight concentrated on dark linear tones (gBase in [0, 0.60]),
-        // with smooth black anchor and CameraRaw detail protection 1 - (1 - w)^8.
-        if shadows != 0 {
-            let sW = powf(max(0, 1.0 - gBase), 2.15)
-            // Positive Shadows lifts up to ~+2.0 EV in deep shadows; negative deepens up to ~-1.6 EV
-            let maxStops: Float = shadows >= 0 ? 2.15 : 1.65
-            let baseShift = shadows * maxStops * sW
-            // Detail protection prevents washing out local shadow contrast
-            let detailKeep = 1.0 - powf(max(0, 1.0 - min(1.0, abs(shadows) * sW)), 4.0)
-            let detailBoost: Float = shadows >= 0 ? (0.20 * detailKeep) : (-0.12 * detailKeep)
-            dLog += baseShift + logDetail * detailBoost
+        let denom = max(max(abs(shadows), abs(highlights)), minL)
+        let mixShift = ((shadows + highlights) / denom) * field.midShift
+        let hiDelta = (min(s11, 0) * max(-1, min(1, -highlights)) + abs(highlights) * t * mixShift) * hFall
+        let shDelta = (max(s11, 0) * max(-1, min(1, shadows)) + abs(shadows) * omt * mixShift) * sFall
+        var delta = shDelta + hiDelta
+
+        // Exact 0xf43680..0xf436dc soft black/white endpoint protection
+        if delta > 0 && logL > -2.0 * delta {
+            let uW = clamp01((logL + 2.0 * delta) / max(2.0 * delta, 1e-7))
+            delta *= (1.0 - uW * uW)
+        } else if delta < 0 && logL < field.logEps - 2.0 * delta {
+            let uB = clamp01((logL - 2.0 * delta) / min(field.logEps - 2.0 * delta, -1e-7))
+            delta *= (1.0 - uB * uB)
         }
 
-        // Highlights2012: weight concentrated on bright tones (gBase in [0.30, 1.0+])
-        if highlights != 0 {
-            let hW = powf(min(1.0, gBase), 2.05)
-            if highlights < 0 {
-                // Highlight recovery pulls bright tones down up to ~-1.8 EV while preserving local micro-contrast
-                let baseShift = highlights * 1.85 * hW
-                let detailRestore = (-highlights) * hW * 0.45 * logDetail
-                dLog += baseShift + detailRestore
-            } else {
-                // Positive Highlights expands bright midtones/highlights smoothly without hard clipping
-                let shoulder = max(0, 1.0 - max(0, gBase - 0.85) * 4.5)
-                dLog += highlights * 1.05 * hW * (0.35 + 0.65 * shoulder)
-            }
-        }
-
-        let lNew = max(0, exp2f(logL + dLog) - eps)
-        let ratio = min(32.0, max(0.0, lNew / l))
-        var out = lin * ratio
-
-        if highlights < 0, lNew <= 1.0 {
-            let maxC = max(out.x, max(out.y, out.z))
-            if maxC > 1.0, maxC > lNew + 1e-5 {
-                let desat = min(1.0, (maxC - 1.0) / (maxC - lNew))
-                out = SIMD3(repeating: lNew) + (out - SIMD3(repeating: lNew)) * (1.0 - desat)
-            }
-        }
-        return simd_max(out, .zero)
+        let outLog = min(120.0, max(-120.0, logL + delta))
+        let lNew = max(0, exp2f(outLog) - field.eps)
+        let ratio = lNew / max(l, minL)
+        return simd_max(lin * ratio, .zero)
     }
 
     // MARK: - Stage 3: Dark Channel Prior Dehaze (Linear ProPhoto + ProPhoto 1.8 Guide)
