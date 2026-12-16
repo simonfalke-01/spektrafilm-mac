@@ -5,14 +5,23 @@ struct CanvasView: View {
     @Bindable var session: PhotoSession
 
     var body: some View {
-        ZoomableCanvas(session: session)
+        ZStack {
+            ZoomableCanvas(session: session)
+                .opacity(session.isCropping ? 0 : 1)
+                .allowsHitTesting(!session.isCropping)
+            if session.isCropping {
+                CropOverlayView(session: session)
+                    .transition(.opacity)
+            }
+        }
+        .animation(Motion.fast, value: session.isCropping)
             .overlay(alignment: .top) {
                 HStack {
-                    if session.isPeekingOriginal || session.isSplitComparing {
+                    if !session.isCropping && (session.isPeekingOriginal || session.isSplitComparing) {
                         Chip(text: "Original")
                     }
                     Spacer()
-                    if session.isSplitComparing && !session.isPeekingOriginal {
+                    if !session.isCropping && session.isSplitComparing && !session.isPeekingOriginal {
                         Chip(text: session.film?.shortName ?? "")
                     }
                 }
@@ -21,8 +30,10 @@ struct CanvasView: View {
             }
             // status floats over the photo, so nothing in the window moves when it comes and goes
             .overlay(alignment: .bottomLeading) {
-                RenderStatusLabel(session: session)
-                    .padding(Space.s)
+                if !session.isCropping {
+                    RenderStatusLabel(session: session)
+                        .padding(Space.s)
+                }
             }
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Photo")
@@ -40,9 +51,14 @@ private struct RenderStatusLabel: View {
 
     private var text: String? {
         if let activity = session.activity { return activity.title }
-        if session.renderStatus == .developing { return "Developing RAW" }
-        if session.isRenderingDetail { return "Rendering full resolution" }
-        if session.renderStatus == .refining { return "Rendering grain and halation" }
+        if session.renderStatus == .developing { return "Developing RAW…" }
+        if session.isRenderingDetail { return "Rendering full resolution…" }
+        if session.renderStatus == .refining {
+            if session.postDevelop.isActive {
+                return PostRenderMode.current.usesLightroom ? "Rendering with Lightroom Classic…" : "Rendering post-develop…"
+            }
+            return "Rendering grain and halation…"
+        }
         return nil
     }
 
@@ -63,9 +79,21 @@ private struct RenderStatusLabel: View {
                     .capsule()
             }
             .buttonStyle(.plain)
-            .help("Show what went wrong")
+            .help("Show details")
             .popover(isPresented: $showsError) {
                 Text(error).font(TypeStyle.label).padding(Space.m).frame(width: 280, alignment: .leading)
+            }
+            .transition(.opacity)
+        } else if let notice = session.lightroomNotice {
+            Button { showsError = true } label: {
+                Label("Lightroom not connected", systemImage: "info.circle.fill")
+                    .foregroundStyle(Color.textSecondary)
+                    .capsule()
+            }
+            .buttonStyle(.plain)
+            .help("Lightroom Classic status")
+            .popover(isPresented: $showsError) {
+                Text(notice).font(TypeStyle.label).padding(Space.m).frame(width: 280, alignment: .leading)
             }
             .transition(.opacity)
         }

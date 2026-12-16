@@ -7,7 +7,9 @@ final class RenderPipeline {
     private let renderer = NativeRenderer()
     private var opening: Task<Void,Never>?
     private var rendering: Task<Void,Never>?
-    private var instruments: Task<Void,Never>?
+    private var draft: Task<Void, Never>?
+    private var cropPreviewTask: Task<Void, Never>?
+    private var pendingDraft: (Look, SourceSettings, Bool)?
     private var thumbs: Task<Void,Never>?
     private var currentFrame: CGImage?
     private var ready = false
@@ -20,7 +22,8 @@ final class RenderPipeline {
         guard let session = owner else { return }
         opening?.cancel()
         rendering?.cancel()
-        instruments?.cancel(); instruments = nil
+        cancelDraft()
+        cropPreviewTask?.cancel()
         thumbs?.cancel()
         ready = false
         currentFrame = nil
@@ -32,6 +35,10 @@ final class RenderPipeline {
                 let result = try await renderer.open(url, source: source)
                 guard !Task.isCancelled, let self, let session else { return }
                 session.original = NSImage(frameImage: result.original)
+                session.uncroppedOriginal = NSImage(frameImage: result.uncropped)
+                session.uncroppedSize = result.uncroppedSize
+                session.loupe = nil
+                session.halationLoupe = nil
                 session.highlights = result.highlights
                 session.highlightIndex = 0
                 session.lensInfo = result.lens
@@ -46,36 +53,29 @@ final class RenderPipeline {
         }
     }
 
-    func adjustmentsChanged(sourceChanged: Bool = false) {
-        if sourceChanged { open(); return }
-        guard ready, let session = owner else { return }
+    func reframe() {
+        guard ready, let session = owner else { open(); return }
+        opening?.cancel()
         rendering?.cancel()
-        instruments?.cancel(); instruments = nil
+        cancelDraft()
+        cropPreviewTask?.cancel()
         thumbs?.cancel()
-        currentGeneration += 1
-        let id = currentGeneration
         currentFrame = nil
-        session.detailTiles = [:]
-        session.renderStatus = .refining
-        var look = session.adjustments.look
-        look.camera.compensationEV = session.displayedExposure
-        let quality = exact
-        rendering = Task { [weak self, weak session, renderer] in
+        currentGeneration += 1
+        let source = session.sourceSettings
+        opening = Task { [weak self, weak session, renderer] in
             do {
-                let live = try await renderer.render(look, pass: .live, exact: quality)
-                guard !Task.isCancelled, let session, self?.currentGeneration == id else { return }
-                session.show(live, refined: false)
-                try await Task.sleep(for: .milliseconds(130))
-                let frame = try await renderer.render(look, pass: .full, exact: quality)
-                guard !Task.isCancelled, let self, currentGeneration == id else { return }
-                currentFrame = frame
-                session.show(frame, refined: true)
-                session.renderStatus = .idle
+                let result = try await renderer.reframe(source)
+                guard !Task.isCancelled, let self, let session else { return }
+                session.original = NSImage(frameImage: result.original)
+                session.loupe = nil
+                session.halationLoupe = nil
+                session.highlights = result.highlights
+                session.highlightIndex = 0
                 session.engineError = nil
-                refreshLoupesNow()
-                session.filmCurves = try await renderer.curves(look)
-                try Task.checkCancellation()
-                scheduleThumbnails(look)
+                adjustmentsChanged()
+            } catch is CancellationError {
+                return
             } catch {
                 guard !Task.isCancelled else { return }
                 session?.engineError = error.localizedDescription
@@ -84,24 +84,138 @@ final class RenderPipeline {
         }
     }
 
+    func adjustmentsChanged(sourceChanged: Bool = false, reframeOnly: Bool = false) {
+        if sourceChanged {
+            if reframeOnly { reframe() } else { open() }
+            return
+        }
+        guard ready, let session = owner else { return }
+        rendering?.cancel()
+        thumbs?.cancel()
+        currentGeneration += 1
+        let id = currentGeneration
+        currentFrame = nil
+        session.detailTiles = [:]
+        session.renderStatus = .refining
+        var look = session.adjustments.look
+        look.camera.compensationEV = session.displayedExposure
+        if !session.bypassedPostKeys.isEmpty {
+            for key in session.bypassedPostKeys {
+                look.post.values.removeValue(forKey: key)
+            }
+        }
+        let source = session.sourceSettings
+        let quality = exact
+        if look.post.isActive {
+            queueDraft(look, source: source, exact: quality)
+        } else {
+            cancelDraft()
+        }
+        rendering = Task { [weak self, weak session, renderer] in
+            do {
+                let wantsLightroom = look.post.isActive && PostRenderMode.current.usesLightroom
+                if look.post.isActive {
+                    // Instant native live preview is already running in queueDraft; wait briefly for gesture settle.
+                    try await Task.sleep(for: .milliseconds(wantsLightroom ? 220 : 120))
+                } else {
+                    let live = try await renderer.render(look, source: source, pass: .live, exact: quality)
+                    guard !Task.isCancelled, self?.currentGeneration == id else { return }
+                    session?.show(live, refined: false)
+                    try await Task.sleep(for: .milliseconds(130))
+                }
+                let frame: CGImage
+                if wantsLightroom && LightroomPostRenderer.isReady {
+                    // Wait for Lightroom outside the actor so subsequent drags never stall instant preview.
+                    let job = try await renderer.submitLightroomFull(look, source: source, exact: quality)
+                    let lrImage = try await LightroomPostRenderer.awaitJob(job)
+                    try Task.checkCancellation()
+                    frame = try await renderer.finishLightroomPicture(lrImage, look: look)
+                    session?.lightroomNotice = nil
+                } else {
+                    frame = try await renderer.render(look, source: source, pass: .full, exact: quality)
+                    session?.lightroomNotice = (wantsLightroom && !LightroomPostRenderer.isReady)
+                        ? "Lightroom Classic render catalog is not connected. Showing Native preview. Open the Spektrafilm Render catalog in Lightroom Classic, or set Renderer to Automatic in Settings."
+                        : nil
+                }
+                guard !Task.isCancelled, let self, let session, currentGeneration == id else { return }
+                cancelDraft()
+                currentFrame = frame
+                session.show(frame, refined: true)
+                session.renderStatus = .idle
+                session.engineError = nil
+                refreshLoupesNow()
+                session.filmCurves = try await renderer.curves(look, source: source)
+                try Task.checkCancellation()
+                scheduleThumbnails(look)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                session?.engineError = error.localizedDescription
+                session?.renderStatus = .idle
+            }
+        }
+    }
+
+    private func cancelDraft() {
+        draft?.cancel()
+        draft = nil
+        pendingDraft = nil
+    }
+
+    /// Finish each draft and then take the newest request. Repeated slider events cannot starve the canvas.
+    private func queueDraft(_ look: Look, source: SourceSettings, exact: Bool) {
+        pendingDraft = (look, source, exact)
+        guard draft == nil else { return }
+        draft = Task { [weak self, renderer] in
+            while !Task.isCancelled, let self, let (look, source, quality) = pendingDraft {
+                pendingDraft = nil
+                if let frame = try? await renderer.render(look, source: source, pass: .live, exact: quality),
+                   !Task.isCancelled {
+                    owner?.show(frame, refined: false)
+                }
+            }
+            if !Task.isCancelled { self?.draft = nil }
+        }
+    }
+
     func liveExposureChanged() { adjustmentsChanged() }
     func viewportChanged() { if owner?.loupeCenter == nil { loupeChanged() } }
     func loupeChanged() { refreshLoupesNow() }
 
+    func prepareCropPreview() {
+        guard ready, let session = owner else { return }
+        cropPreviewTask?.cancel()
+        var look = session.adjustments.look
+        look.camera.compensationEV = session.displayedExposure
+        if !session.bypassedPostKeys.isEmpty {
+            for key in session.bypassedPostKeys {
+                look.post.values.removeValue(forKey: key)
+            }
+        }
+        let source = session.sourceSettings
+        let quality = exact
+        cropPreviewTask = Task { [weak session, renderer] in
+            if let cg = try? await renderer.renderUncroppedPreview(look, source: source, exact: quality),
+               !Task.isCancelled {
+                session?.cropPreview = NSImage(frameImage: cg)
+            }
+        }
+    }
+
     func refreshLoupesNow() {
         guard let session = owner, let image = currentFrame else { return }
-        let turns = session.sourceSettings.quarterTurns
         let id = currentGeneration
         func crop(_ center: CGPoint, _ scale: CGFloat) -> LoupeImage? {
             let view = session.loupeViewSize
-            let w = min(image.width, max(1,Int((turns%2 == 0 ? view.width : view.height)*scale)))
-            let h = min(image.height, max(1,Int((turns%2 == 0 ? view.height : view.width)*scale)))
+            let w = min(image.width, max(1, Int(view.width * scale)))
+            let h = min(image.height, max(1, Int(view.height * scale)))
             let x = min(image.width-w, max(0,Int(center.x*CGFloat(image.width))-w/2))
             let y = min(image.height-h, max(0,Int(center.y*CGFloat(image.height))-h/2))
             let rect = CGRect(x:x,y:y,width:w,height:h)
             guard let pixels = image.cropping(to: rect) else { return nil }
             let relative = rect.applying(.init(scaleX: 1/CGFloat(image.width), y: 1/CGFloat(image.height)))
-            return LoupeImage(image: pixels.rotated(quarterTurns: turns) ?? pixels, rect: relative, generation:id)
+            return LoupeImage(image: pixels, rect: relative, generation: id)
         }
         let middle = CGPoint(x: 0.5,y: 0.5)
         if session.wantsHalationLoupe {
@@ -111,24 +225,12 @@ final class RenderPipeline {
         if session.wantsLoupe {
             let center = session.loupeCenter ?? session.viewport.map { CGPoint(x:$0.rect.midX,y:$0.rect.midY) } ?? middle
             session.loupe = crop(center, loupeOverscan * (session.loupeMagnification == 2 ? 1 : 2))
-            let width = Int(session.loupeViewSize.width)
-            if session.grainStrips?.generation == id && session.grainStrips?.size.width == width { return }
-            guard instruments == nil else { return }
-            let look = session.adjustments.look, quality = exact
-            instruments = Task { [weak self, weak session, renderer] in
-                defer { if self?.currentGeneration == id { self?.instruments = nil } }
-                do {
-                    let strips = try await renderer.strips(look,width:width,generation:id,exact:quality)
-                    guard !Task.isCancelled, self?.currentGeneration == id else { return }
-                    session?.grainStrips = strips
-                } catch { if !Task.isCancelled { session?.engineError = error.localizedDescription } }
-            }
         }
     }
 
     private func scheduleThumbnails(_ base: Look) {
         guard let session = owner else { return }
-        let catalog = session.catalog
+        let catalog = session.catalog, source = session.sourceSettings
         thumbs = Task(priority: .utility) { [weak session, renderer] in
             for stock in catalog.films + catalog.papers {
                 guard !Task.isCancelled, session != nil else { return }
@@ -143,7 +245,7 @@ final class RenderPipeline {
                     if catalog.film(look.film.stock)?.isSlide == true { look.film.stock = "kodak_portra_400" }
                 }
                 do {
-                    let image = try await renderer.render(look, pass: .thumbnail, exact: false)
+                    let image = try await renderer.render(look, source: source, pass: .thumbnail, exact: false)
                     guard !Task.isCancelled else { return }
                     session?.setThumbnail(NSImage(frameImage: image), key: (film ? "film:" : "paper:") + stock.id)
                 } catch { if !Task.isCancelled { session?.engineError = error.localizedDescription } }
@@ -162,23 +264,5 @@ final class RenderPipeline {
 extension NSImage {
     convenience init(frameImage image: CGImage) {
         self.init(cgImage: image, size: NSSize(width:image.width,height:image.height))
-    }
-}
-
-extension CGImage {
-    /// The image turned clockwise by quarter turns, as the canvas shows it.
-    func rotated(quarterTurns: Int) -> CGImage? {
-        let turns = ((quarterTurns % 4) + 4) % 4
-        guard turns != 0 else { return self }
-        let swaps = turns % 2 == 1
-        let width = swaps ? height : self.width, height = swaps ? self.width : self.height
-        guard let space = colorSpace,
-              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: bitsPerComponent,
-                                      bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue | (bitsPerComponent == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : 0)) else { return nil }
-        context.translateBy(x: CGFloat(width) / 2, y: CGFloat(height) / 2)
-        context.rotate(by: -CGFloat(turns) * .pi / 2)
-        context.draw(self, in: CGRect(x: -CGFloat(self.width) / 2, y: -CGFloat(self.height) / 2,
-                                      width: CGFloat(self.width), height: CGFloat(self.height)))
-        return context.makeImage()
     }
 }

@@ -4,13 +4,34 @@ import SwiftUI
 struct PhotoWindow: View {
     @Bindable var session: PhotoSession
     @Environment(\.undoManager) private var undoManager
+    @AppStorage("postRenderMode") private var postRenderMode = PostRenderMode.automatic
+    @AppStorage("panelWidth") private var savedPanelWidth: Double = Double(Size.panelWidth)
+    @State private var livePanelWidth: CGFloat?
+
+    private var activePanelWidth: CGFloat {
+        min(max(livePanelWidth ?? CGFloat(savedPanelWidth), Size.panelMinWidth), Size.panelMaxWidth)
+    }
 
     var body: some View {
-        HStack(alignment: .top, spacing: Size.panelInset) {
+        HStack(alignment: .top, spacing: 0) {
             CanvasView(session: session)
             if session.showsPanel {
-                ToolPanel(session: session)
+                PanelResizeHandle(
+                    width: activePanelWidth,
+                    onDrag: { livePanelWidth = $0 },
+                    onCommit: { final in
+                        savedPanelWidth = Double(final)
+                        livePanelWidth = nil
+                    },
+                    onReset: {
+                        savedPanelWidth = Double(Size.panelMinWidth)
+                        livePanelWidth = nil
+                    }
+                )
+                .padding(.vertical, Size.panelInset + Radius.panel)
+                ToolPanel(session: session, width: activePanelWidth)
                     .padding(.vertical, Size.panelInset)
+                    .padding(.trailing, Size.panelInset)
                     .transition(.move(edge: .trailing).combined(with: .opacity))
             }
             ToolStrip(session: session)
@@ -46,10 +67,13 @@ struct PhotoWindow: View {
                 .help("Zoom")
             }
             ToolbarItemGroup {
-                Button { session.rotate(clockwise: false) } label: { Label("Rotate Left", systemImage: "rotate.left") }
-                    .help("Rotate left (⌘[)")
+                Toggle(isOn: Binding { session.isCropping } set: { $0 ? session.beginCrop() : session.commitCrop() }) {
+                    Label("Crop", systemImage: "crop")
+                }
+                .help("Crop & Straighten (R)")
                 Toggle(isOn: $session.isSplitComparing) { Label("Compare", systemImage: "square.split.2x1") }
                     .help("Compare with the original. Hold \\ to see the whole original.")
+                    .disabled(session.isCropping)
             }
             ToolbarSpacer(.fixed)
             ToolbarItemGroup {
@@ -83,6 +107,7 @@ struct PhotoWindow: View {
             session.startRendering()
         }
         .onChange(of: undoManager) { _, manager in session.undoManager = manager }
+        .onChange(of: postRenderMode) { session.refreshPostDevelop() }
     }
 }
 
@@ -131,13 +156,96 @@ private struct OriginalPeekMonitor: NSViewRepresentable {
         }
 
         private func handle(keyCode: UInt16, flags: NSEvent.ModifierFlags, isDown: Bool, windowNumber: Int) -> Bool {
-            let backslash: UInt16 = 42
-            guard keyCode == backslash, flags.isEmpty,
+            guard flags.isEmpty,
                   let window = view?.window, window.windowNumber == windowNumber,
                   !(window.firstResponder is NSText) else { return false }
-            session.isPeekingOriginal = isDown
-            return true
+            let backslash: UInt16 = 42
+            if keyCode == backslash {
+                session.isPeekingOriginal = isDown
+                return true
+            }
+            guard isDown else { return false }
+            switch keyCode {
+            case 15: // R — toggle Crop & Straighten (Lightroom convention)
+                session.toggleCrop()
+                return true
+            case 38: // J — toggle shadow and highlight clipping overlay (Lightroom convention)
+                session.showsClipping.toggle()
+                return true
+            case 36 where session.isCropping, 76 where session.isCropping: // Return / Enter — apply crop
+                session.commitCrop()
+                return true
+            case 53 where session.isCropping: // Escape — cancel crop
+                session.cancelCrop()
+                return true
+            case 7 where session.isCropping: // X — swap crop aspect orientation
+                session.toggleCropAspectOrientation()
+                return true
+            case 31 where session.isCropping: // O — cycle crop grid overlay
+                session.cropGrid = session.cropGrid.next
+                return true
+            default:
+                return false
+            }
         }
+    }
+}
+
+/// Draggable left-edge resize handle for the inspector panel: visible hairline on hover, generous hit area,
+/// keyboard arrow support, double-click to reset to default width, persisted only on commit.
+private struct PanelResizeHandle: View {
+    let width: CGFloat
+    let onDrag: (CGFloat) -> Void
+    let onCommit: (CGFloat) -> Void
+    let onReset: () -> Void
+    @State private var startWidth: CGFloat?
+    @State private var hovering = false
+    @State private var detentTrigger = 0
+
+    var body: some View {
+        let dragging = startWidth != nil
+        Rectangle()
+            .fill(.clear)
+            .frame(width: Size.panelInset + 2)
+            .overlay {
+                Capsule()
+                    .fill(Color.textPrimary.opacity(dragging ? 0.42 : 0.24))
+                    .frame(width: dragging ? 3.5 : 3, height: dragging ? 48 : 40)
+                    .opacity(hovering || dragging ? 1 : 0)
+                    .animation(Motion.tactile, value: hovering)
+                    .animation(Motion.tactile, value: dragging)
+            }
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+            .pointerStyle(.columnResize)
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global).onChanged { drag in
+                if startWidth == nil { startWidth = width }
+                let proposed = (startWidth ?? width) - drag.translation.width
+                let clamped = min(max(proposed, Size.panelMinWidth), Size.panelMaxWidth)
+                if clamped == Size.panelMinWidth && width > Size.panelMinWidth {
+                    detentTrigger += 1
+                }
+                onDrag(clamped)
+            }.onEnded { drag in
+                let base = startWidth ?? width
+                startWidth = nil
+                let final = min(max(base - drag.translation.width, Size.panelMinWidth), Size.panelMaxWidth)
+                onCommit(final)
+            })
+            .onTapGesture(count: 2) {
+                if width != Size.panelMinWidth { detentTrigger += 1 }
+                onReset()
+            }
+            .sensoryFeedback(.alignment, trigger: detentTrigger)
+            .focusable(interactions: .activate)
+            .onMoveCommand { direction in
+                let delta: CGFloat = direction == .left ? 16 : (direction == .right ? -16 : 0)
+                guard delta != 0 else { return }
+                onCommit(min(max(width + delta, Size.panelMinWidth), Size.panelMaxWidth))
+            }
+            .help("Drag to resize panel (double-click to reset width)")
+            .accessibilityLabel("Resize panel")
+            .accessibilityValue("\(Int(width)) points")
     }
 }
 

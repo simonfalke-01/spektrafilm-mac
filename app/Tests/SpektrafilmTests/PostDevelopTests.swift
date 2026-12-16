@@ -1,0 +1,143 @@
+import Foundation
+import SpektraEngine
+import Testing
+@testable import Spektrafilm
+
+@Test func lightroomPresetReadsThePostDevelopSettingsAndCurves() throws {
+    let xmp = """
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                 xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/">
+          <rdf:Description crs:ProcessVersion="15.4" crs:IncrementalTemperature="+10"
+            crs:Exposure2012="+0.25" crs:HueAdjustmentRed="-29" crs:ColorGradeMidtoneSat="8"
+            crs:CropTop="0.1">
+            <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Print Finish</rdf:li></rdf:Alt></crs:Name>
+            <crs:ToneCurvePV2012><rdf:Seq><rdf:li>0, 20</rdf:li>
+                <rdf:li>77, 67</rdf:li><rdf:li>255, 255</rdf:li></rdf:Seq></crs:ToneCurvePV2012>
+            <crs:ToneCurvePV2012Blue><rdf:Seq><rdf:li>0, 4</rdf:li>
+                <rdf:li>255, 250</rdf:li></rdf:Seq></crs:ToneCurvePV2012Blue>
+          </rdf:Description>
+        </rdf:RDF>
+        """
+    let settings = try LightroomPreset.parse(Data(xmp.utf8), fallbackName: "Untitled")
+    #expect(settings.presetName == "Print Finish")
+    #expect(settings.values["ProcessVersion"] == .text("15.4"))
+    #expect(settings.number("IncrementalTemperature") == 10)
+    #expect(settings.number("Exposure2012") == 0.25)
+    #expect(settings.number("HueAdjustmentRed") == -29)
+    #expect(settings.number("ColorGradeMidtoneSat") == 8)
+    #expect(settings.values["CropTop"] == nil)
+    #expect(settings.curve("ToneCurvePV2012") == [0, 20, 77, 67, 255, 255])
+    #expect(settings.curve("ToneCurvePV2012Blue") == [0, 4, 255, 250])
+}
+
+@Test func postDevelopTravelsWithSavedAndPastedLooks() throws {
+    var look = Look()
+    look.post.setNumber(15, for: "Vibrance")
+    look.post.setCurve([0, 1, 255, 250], for: "ToneCurvePV2012Green")
+    let data = try JSONEncoder().encode(look)
+    #expect(try LookMigration.look(from: data) == look)
+    let saved = SavedLook(name: "Post Develop", look: look)
+    let restored = try #require(LookMigration.savedLooks(from: JSONEncoder().encode([saved])).first)
+    #expect(restored.applied(to: Adjustments()).look.post == look.post)
+
+    var legacy = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    legacy.removeValue(forKey: "post")
+    let migrated = try LookMigration.look(from: JSONSerialization.data(withJSONObject: legacy))
+    #expect(migrated.post == PostDevelopSettings())
+}
+
+@Test func loadsAnInstalledLightroomPreset() throws {
+    guard let path = ProcessInfo.processInfo.environment["SFM_TEST_LIGHTROOM_PRESET"] else {
+        try Test.cancel("No Lightroom preset supplied")
+    }
+    let url = URL(filePath: path)
+    let preset = try LightroomPreset.read(url)
+    #expect(preset.settings.isActive)
+    #expect(LightroomPreset.library(at: url.deletingLastPathComponent()).contains { $0.id.path == url.path })
+}
+
+@Test func installsAndUpdatesTheBundledLightroomPlugin() throws {
+    let fm = FileManager.default
+    let folder = fm.temporaryDirectory.appending(path: UUID().uuidString)
+    let bundle = folder.appending(path: "Plug-in")
+    let modules = folder.appending(path: "Modules")
+    let render = folder.appending(path: "Render")
+    try fm.createDirectory(at: bundle, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: folder) }
+    let info = bundle.appending(path: "Info.lua")
+    let worker = bundle.appending(path: "Worker.lua")
+    try Data("info".utf8).write(to: info)
+    try Data("worker v1".utf8).write(to: worker)
+
+    try LightroomPostRenderer.installPlugin(bundledPlugin: bundle, in: modules, renderFolder: render)
+    let installed = modules.appending(path: "SpektrafilmRender.lrplugin/Worker.lua")
+    #expect(try String(contentsOf: installed, encoding: .utf8) == "worker v1")
+    try LightroomPostRenderer.installPlugin(bundledPlugin: bundle, in: modules, renderFolder: render)
+
+    try Data("worker v2".utf8).write(to: worker)
+    try LightroomPostRenderer.installPlugin(bundledPlugin: bundle, in: modules, renderFolder: render)
+    #expect(try String(contentsOf: installed, encoding: .utf8) == "worker v2")
+}
+
+@Test func nativePostDevelopWorksWithoutLightroom() throws {
+    let pixels: [Float] = [0.1, 0.2, 0.3, 0.5, 0.4, 0.2, 0.71, 0.45, 0.24, 0.43, 0.82, 0.98]
+    let image = RGBImage(width: 2, height: 2, pixels: pixels)
+    var settings = PostDevelopSettings()
+    #expect(try NativePostDevelop.render(image, settings: settings).pixels == pixels)
+    for (key, value) in [
+        ("IncrementalTemperature", 10.0), ("Exposure2012", 0.5), ("Highlights2012", -30),
+        ("Shadows2012", 31), ("Whites2012", 39), ("Blacks2012", -20), ("Texture", 15),
+        ("Clarity2012", 20), ("Dehaze", 14), ("Vibrance", 15), ("Saturation", -15),
+        ("HueAdjustmentOrange", -20), ("SplitToningHighlightSaturation", 10)
+    ] {
+        settings.setNumber(value, for: key)
+    }
+    settings.setCurve([0, 20, 77, 67, 170, 174, 255, 255], for: "ToneCurvePV2012")
+    settings.setCurve([0, 4, 255, 251], for: "ToneCurvePV2012Red")
+    let rendered = try NativePostDevelop.render(image, settings: settings)
+    #expect(rendered.width == 2 && rendered.height == 2)
+    #expect(rendered.pixels != pixels)
+    #expect(rendered.pixels.allSatisfy { (0...1).contains($0) })
+}
+
+@Test func sampleCurveUsesSmoothNaturalCubicSplineMatchingLightroom() {
+    let identity = PostDevelopSettings.sampleCurve(PostDevelopSettings.identityCurve)
+    #expect(identity.count == 256)
+    #expect(abs(identity[0] - 0) < 1e-5)
+    #expect(abs(identity[128] - 128.0 / 255.0) < 1e-5)
+    #expect(abs(identity[255] - 1) < 1e-5)
+
+    // Matches the 5-point LrC curve: smooth cubic interpolation passes through all knots
+    // and clamps flat outside shifted endpoints.
+    let curve = PostDevelopSettings.sampleCurve([0, 0, 82, 118, 179, 143, 217, 179, 255, 255])
+    #expect(abs(curve[82] - 118.0 / 255.0) < 1e-4)
+    #expect(abs(curve[179] - 143.0 / 255.0) < 1e-4)
+    #expect(abs(curve[217] - 179.0 / 255.0) < 1e-4)
+    // Natural cubic spline lifts smoothly above the linear chord between (82,118) and (179,143).
+    let linearAt115 = (118.0 + (143.0 - 118.0) * (115.0 - 82.0) / (179.0 - 82.0)) / 255.0
+    #expect(curve[115] > Float(linearAt115) + 0.015)
+
+    let clipped = PostDevelopSettings.sampleCurve([20, 10, 230, 240])
+    #expect(abs(clipped[0] - 10.0 / 255.0) < 1e-5)
+    #expect(abs(clipped[20] - 10.0 / 255.0) < 1e-5)
+    #expect(abs(clipped[230] - 240.0 / 255.0) < 1e-5)
+    #expect(abs(clipped[255] - 240.0 / 255.0) < 1e-5)
+}
+
+@Test func displayCropRectRoundTripsAcrossAllQuarterTurns() {
+    let rect = CGRect(x: 0.12, y: 0.20, width: 0.54, height: 0.61)
+    for turns in 0..<4 {
+        var transform = SourceSettings.Transform()
+        SourceSettings.setDisplayCropRect(rect, on: &transform, quarterTurns: turns)
+        #expect(transform.crop)
+        let restored = SourceSettings.displayCropRect(from: transform, quarterTurns: turns)
+        #expect(abs(restored.minX - rect.minX) < 1e-6)
+        #expect(abs(restored.minY - rect.minY) < 1e-6)
+        #expect(abs(restored.width - rect.width) < 1e-6)
+        #expect(abs(restored.height - rect.height) < 1e-6)
+    }
+    let scale0 = SourceSettings.inscribedScale(degrees: 0, sourceSize: CGSize(width: 3000, height: 2000))
+    let scale10 = SourceSettings.inscribedScale(degrees: 10, sourceSize: CGSize(width: 3000, height: 2000))
+    #expect(scale0 == 1)
+    #expect(scale10 > 0.7 && scale10 < 0.9)
+}

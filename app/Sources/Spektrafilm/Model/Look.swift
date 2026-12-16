@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 
 /// Three per-channel values (red, green, blue).
@@ -22,6 +23,13 @@ struct KneeValue: Codable, Equatable, Sendable {
     var threshold: Double = 0
     var limit: Double = 1
     var power: Double = 6
+
+    init(threshold: Double = 0, limit: Double = 1, power: Double = 6) {
+        self.threshold = threshold; self.limit = limit; self.power = power
+    }
+    /// The engine's input gamut knee (`InputGamutCompressSpec.knee`) and output chroma and lightness knee.
+    static let input = KneeValue(threshold: 0.815, limit: 1, power: 1.2)
+    static let output = KneeValue(threshold: 0.95, limit: 1, power: 1.6)
 }
 
 extension Array {
@@ -41,11 +49,119 @@ struct SourceSettings: Codable, Equatable, Sendable {
     var inputIsLinear: Bool?
     /// Clockwise quarter turns.
     var quarterTurns = 0
+    /// Straightening, flips and crop in source space, before the quarter turns.
+    var transform = Transform()
+    /// A scene, or a scan of developed film for the engine to convert.
+    var kind = SourceKind.scene
+    var filmScan = FilmScan()
 
-    /// Whether the RAW has to be developed again (rotation and colour profile don't need it).
-    func needsDecode(from other: SourceSettings) -> Bool {
+    struct Transform: Codable, Equatable, Sendable {
+        /// Degrees, counter-clockwise; the frame shrinks to the largest upright rectangle inside.
+        var straighten: Double = 0
+        var flipHorizontal = false
+        var flipVertical = false
+        var crop = false
+        /// The crop's centre and size, as fractions of the straightened frame.
+        var cropCenter = PairValue(0.5, 0.5)
+        var cropSize = PairValue(1, 1)
+
+        var isIdentity: Bool { straighten == 0 && !flipHorizontal && !flipVertical && !crop }
+    }
+
+    /// `ConvertFilmParams`: how the film scan was made.
+    struct FilmScan: Codable, Equatable, Sendable {
+        var light = ScanLight.d55
+        var exposureEV: Double = 0
+        /// Row-major 3×3 matrix applied to the scan's RGB before the conversion.
+        var calibration = "1 0 0  0 1 0  0 0 1"
+    }
+
+    /// Whether the RAW/source file must be re-decoded from disk (WB, lens, input color profile).
+    func needsRawDecode(from other: SourceSettings) -> Bool {
         whiteBalance != other.whiteBalance || temperature != other.temperature || tint != other.tint
             || lens != other.lens || inputColorSpace != other.inputColorSpace || inputIsLinear != other.inputIsLinear
+    }
+
+    /// Whether only geometric framing (crop, straighten, flip, quarter-turns) changed.
+    func needsReframe(from other: SourceSettings) -> Bool {
+        transform != other.transform || quarterTurns != other.quarterTurns
+    }
+
+    /// Whether the renderer needs to prepare a new source frame.
+    func needsDecode(from other: SourceSettings) -> Bool {
+        needsRawDecode(from: other) || needsReframe(from: other)
+    }
+
+    /// The frame sent to the film engine. Keep crop coordinates in source space for saved edits.
+    func framed(_ image: CIImage) -> CIImage {
+        let cropped = transform.applied(to: image)
+        switch (quarterTurns % 4 + 4) % 4 {
+        case 1: return cropped.oriented(.right)
+        case 2: return cropped.oriented(.down)
+        case 3: return cropped.oriented(.left)
+        default: return cropped
+        }
+    }
+
+    mutating func setCropAspect(_ ratio: Double, sourceSize: CGSize) {
+        guard sourceSize.width > 0, sourceSize.height > 0 else { return }
+        let sourceRatio = quarterTurns % 2 == 0 ? ratio : 1 / ratio
+        let frameRatio = sourceSize.width / sourceSize.height
+        let width = min(transform.cropSize.first, sourceRatio / frameRatio)
+        transform.cropSize = PairValue(width, width * frameRatio / sourceRatio)
+    }
+
+    /// Scale factor of the largest upright rectangle inscribed inside a frame rotated by `degrees`.
+    static func inscribedScale(degrees: Double, sourceSize: CGSize) -> Double {
+        guard degrees != 0, sourceSize.width > 0, sourceSize.height > 0 else { return 1 }
+        let w = Double(sourceSize.width), h = Double(sourceSize.height)
+        let angle = degrees * .pi / 180
+        let c = abs(cos(angle)), s = abs(sin(angle))
+        return min(w / (w * c + h * s), h / (w * s + h * c))
+    }
+
+    /// Normalised crop rectangle in displayed orientation (top-left origin, 0...1).
+    static func displayCropRect(from transform: Transform, quarterTurns: Int) -> CGRect {
+        guard transform.crop else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let sw = min(max(transform.cropSize.first, 0.02), 1)
+        let sh = min(max(transform.cropSize.second, 0.02), 1)
+        let sx0 = min(max(transform.cropCenter.first - sw / 2, 0), 1 - sw)
+        let sy0 = min(max(transform.cropCenter.second - sh / 2, 0), 1 - sh)
+        let sx1 = sx0 + sw, sy1 = sy0 + sh
+        switch (quarterTurns % 4 + 4) % 4 {
+        case 1: return CGRect(x: 1 - sy1, y: sx0, width: sh, height: sw)
+        case 2: return CGRect(x: 1 - sx1, y: 1 - sy1, width: sw, height: sh)
+        case 3: return CGRect(x: sy0, y: 1 - sx1, width: sh, height: sw)
+        default: return CGRect(x: sx0, y: sy0, width: sw, height: sh)
+        }
+    }
+
+    /// Writes a normalised displayed crop rectangle (top-left origin, 0...1) back into source space.
+    static func setDisplayCropRect(_ rect: CGRect, on transform: inout Transform, quarterTurns: Int) {
+        let dw = min(max(Double(rect.width), 0.02), 1)
+        let dh = min(max(Double(rect.height), 0.02), 1)
+        let dx0 = min(max(Double(rect.minX), 0), 1 - dw)
+        let dy0 = min(max(Double(rect.minY), 0), 1 - dh)
+        let dx1 = dx0 + dw, dy1 = dy0 + dh
+        let sx0, sy0, sw, sh: Double
+        switch (quarterTurns % 4 + 4) % 4 {
+        case 1: (sx0, sy0, sw, sh) = (dy0, 1 - dx1, dh, dw)
+        case 2: (sx0, sy0, sw, sh) = (1 - dx1, 1 - dy1, dw, dh)
+        case 3: (sx0, sy0, sw, sh) = (1 - dy1, dx0, dh, dw)
+        default: (sx0, sy0, sw, sh) = (dx0, dy0, dw, dh)
+        }
+        let isFull = sw >= 0.999 && sh >= 0.999 && sx0 <= 0.001 && sy0 <= 0.001
+        transform.crop = !isFull
+        transform.cropSize = PairValue(isFull ? 1 : sw, isFull ? 1 : sh)
+        transform.cropCenter = PairValue(isFull ? 0.5 : sx0 + sw / 2, isFull ? 0.5 : sy0 + sh / 2)
+    }
+
+    /// Size of the straightened, quarter-turned frame in displayed pixels.
+    static func displayedFrameSize(sourceSize: CGSize, straighten: Double, quarterTurns: Int) -> CGSize {
+        let scale = inscribedScale(degrees: straighten, sourceSize: sourceSize)
+        let w = sourceSize.width * scale
+        let h = sourceSize.height * scale
+        return (quarterTurns % 2 == 0) ? CGSize(width: w, height: h) : CGSize(width: h, height: w)
     }
 }
 
@@ -116,6 +232,7 @@ struct Look: Codable, Equatable, Sendable {
     var film = FilmSettings()
     var print = PrintSettings()
     var scan = ScanSettings()
+    var post = PostDevelopSettings()
 }
 
 struct DiffusionSettings: Codable, Equatable, Sendable {
@@ -139,18 +256,45 @@ struct CameraSettings: Codable, Equatable, Sendable {
     var formatMM: Double = 36
     var lensBlurUM: Double = 0
     var diffusion = DiffusionSettings()
+    var colorFilter = CameraFilter.none
     var spectralMethod = SpectralMethod.hanatos2025
     var adaptationWindow = true
     var adaptationSurface = false
     var spectralBlurNM: Double = 0
     var inputGamutOn = true
     var inputGamutAlgorithm = InputGamutAlgorithm.xy
-    var inputGamutKnee = KneeValue()
+    var inputGamutBoundary = GamutBoundary.inscribedHull
+    var inputGamutHullDetail: Double = 5
+    var inputGamutKnee = KneeValue.input
+}
+
+/// `PrintCurvesMorph` / `FilmChemistryParams`: development, reshaping the density curves.
+struct Chemistry: Codable, Equatable, Sendable {
+    var on = false
+    /// Contrast: the slopes of every layer.
+    var gamma: Double = 1
+    var fastLayer: Double = 1
+    var slowLayers: Double = 1
+    var channelGamma = RGBValue(1, 1, 1)
+    var exhaustion: Double = 0
+}
+
+/// Base density tuning (`FilmBaseParams`, `PrintBaseParams`): the unexposed density's level and colour.
+struct BaseTuning: Codable, Equatable, Sendable {
+    var on = true
+    var scale: Double = 1
+    var cyan: Double = 1
+    var magenta: Double = 1
+    var yellow: Double = 1
+    /// Film only: tilts the base's spectrum from blue to red.
+    var tilt: Double = 0
 }
 
 struct FilmSettings: Codable, Equatable, Sendable {
     var stock = "kodak_portra_400"
-    var gamma: Double = 1
+    /// Always developed through the chemistry, as experimental does (identity at its defaults).
+    var chemistry = Chemistry(on: true)
+    var base = BaseTuning()
     var grain = Grain()
     var halation = Halation()
     var couplers = Couplers()
@@ -161,12 +305,47 @@ struct FilmSettings: Codable, Equatable, Sendable {
         var sublayers = true
         var particleArea: Double = 0.2
         var particleScale = RGBValue(1.6, 1.6, 3.2)
-        var sublayerScale = RGBValue(2.0, 1.0, 0.5)
-        var densityMin = RGBValue(0.03, 0.03, 0.03)
-        var uniformity = RGBValue(0.97, 0.99, 0.97)
-        var blur: Double = 0.65
-        var dyeCloudBlurUM: Double = 1
+        /// nil: the stock's, from its grain preset (``StockDefaults``).
+        var rmsGranularity: RGBValue?
+        var sublayerScale: RGBValue?
+        var densityMin: RGBValue?
+        var uniformity: RGBValue?
+        var blur: Double?
+        var dyeCloudBlurUM: Double?
         var microStructure = PairValue(0.2, 30)
+        /// The sharpening that keeps the grain's mass (`mult_usm_sigma`, `mult_usm_amount`).
+        var sharpenSigma: Double = 0.7
+        var sharpenAmount: Double = 1.5
+
+        init() {}
+
+        private enum CodingKeys: String, CodingKey {
+            case on, sublayers, particleArea, particleScale, rmsGranularity, sublayerScale, densityMin, uniformity, blur,
+                 dyeCloudBlurUM, microStructure, sharpenSigma, sharpenAmount
+        }
+
+        /// Looks saved before the engine's grain presets stored these values: the defaults of then
+        /// read as the stock's own.
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            on = try c.decode(Bool.self, forKey: .on)
+            sublayers = try c.decode(Bool.self, forKey: .sublayers)
+            particleArea = try c.decode(Double.self, forKey: .particleArea)
+            particleScale = try c.decode(RGBValue.self, forKey: .particleScale)
+            microStructure = try c.decode(PairValue.self, forKey: .microStructure)
+            rmsGranularity = try c.decodeIfPresent(RGBValue.self, forKey: .rmsGranularity)
+            sharpenSigma = try c.decodeIfPresent(Double.self, forKey: .sharpenSigma) ?? 0.7
+            sharpenAmount = try c.decodeIfPresent(Double.self, forKey: .sharpenAmount) ?? 1.5
+            func value<T: Decodable & Equatable>(_ key: CodingKeys, unless old: T) throws -> T? {
+                let value = try c.decodeIfPresent(T.self, forKey: key)
+                return value == old ? nil : value
+            }
+            sublayerScale = try value(.sublayerScale, unless: RGBValue(2.0, 1.0, 0.5))
+            densityMin = try value(.densityMin, unless: RGBValue(0.03, 0.03, 0.03))
+            uniformity = try value(.uniformity, unless: RGBValue(0.97, 0.99, 0.97))
+            blur = try value(.blur, unless: 0.65)
+            dyeCloudBlurUM = try value(.dyeCloudBlurUM, unless: 1.0)
+        }
     }
 
     struct Halation: Codable, Equatable, Sendable {
@@ -195,6 +374,11 @@ struct FilmSettings: Codable, Equatable, Sendable {
         var sameLayer: Double = 1
         var interLayer: Double = 1
         var diffusionUM: Double = 20
+        var diffusionTailUM: Double = 200
+        var diffusionTailWeight: Double = 0.03
+        /// Langmuir saturation of the inhibitors each layer releases and takes up (1: the model's).
+        var donorSaturation = RGBValue(1, 1, 1)
+        var receiverSaturation = RGBValue(1, 1, 1)
         /// nil: the stock's default (negative, slide and per-stock tunings differ).
         var gammaSameLayer: RGBValue?
         var redToGreenBlue: PairValue?
@@ -216,17 +400,12 @@ struct PrintSettings: Codable, Equatable, Sendable {
     var lensBlur: Double = 0
     var diffusion = DiffusionSettings()
     var chemistry = Chemistry()
+    var base = BaseTuning()
+    var lamp = EnlargerLamp.halogen
+    /// The lamp's temperature when it's a black body.
+    var lampKelvin: Double = 3200
     var glare = Glare()
     var channelOrder = ChannelOrder.rgb
-
-    struct Chemistry: Codable, Equatable, Sendable {
-        var on = false
-        var gamma: Double = 1
-        var fastLayer: Double = 1
-        var slowLayers: Double = 1
-        var channelGamma = RGBValue(1, 1, 1)
-        var exhaustion: Double = 0
-    }
 
     struct Glare: Codable, Equatable, Sendable {
         var on = true
@@ -246,12 +425,50 @@ struct ScanSettings: Codable, Equatable, Sendable {
     var sharpenAmount: Double = 0.7
     var lensBlur: Double = 0
     var resolution = ScanResolution.native
-    var outputGamut = OutputGamutAlgorithm.cam16ucs
-    var outputGamutKnee = KneeValue()
+    var outputGamut = OutputGamutAlgorithm.oklch
+    var outputGamutKnee = KneeValue.output
+    /// Compresses lightness above the white too (`lightness_compression`).
+    var outputLightnessOn = true
+    var outputLightnessKnee = KneeValue.output
 }
 
 /// Everything about one photo's rendering.
 struct Adjustments: Codable, Equatable, Sendable {
     var source = SourceSettings()
     var look = Look()
+}
+
+extension SourceSettings.Transform {
+    /// The photo flipped, straightened (rotated, then cut to the largest rectangle of its shape
+    /// inside) and cropped, with its origin at zero.
+    func applied(to image: CIImage) -> CIImage {
+        guard !isIdentity else { return image }
+        var out = image.transformed(by: .init(translationX: -image.extent.minX, y: -image.extent.minY))
+        switch (flipHorizontal, flipVertical) {
+        case (true, true): out = out.oriented(.down)
+        case (true, false): out = out.oriented(.upMirrored)
+        case (false, true): out = out.oriented(.downMirrored)
+        case (false, false): break
+        }
+        out = out.transformed(by: .init(translationX: -out.extent.minX, y: -out.extent.minY))
+        var frame = out.extent
+        if straighten != 0 {
+            let (w, h) = (frame.width, frame.height)
+            let angle = straighten * .pi / 180
+            let (c, s) = (abs(cos(angle)), abs(sin(angle)))
+            let scale = min(w / (w * c + h * s), h / (w * s + h * c))
+            let rotation = CGAffineTransform(translationX: w / 2, y: h / 2).rotated(by: angle).translatedBy(x: -w / 2, y: -h / 2)
+            out = out.clampedToExtent().transformed(by: rotation)
+            frame = CGRect(x: w * (1 - scale) / 2, y: h * (1 - scale) / 2, width: w * scale, height: h * scale)
+        }
+        if crop {
+            // The centre is measured from the top left, as the photo is seen.
+            let size = CGSize(width: frame.width * min(max(cropSize.first, 0.02), 1), height: frame.height * min(max(cropSize.second, 0.02), 1))
+            let x = min(max(frame.minX + frame.width * cropCenter.first - size.width / 2, frame.minX), frame.maxX - size.width)
+            let y = min(max(frame.maxY - frame.height * cropCenter.second - size.height / 2, frame.minY), frame.maxY - size.height)
+            frame = CGRect(origin: CGPoint(x: x, y: y), size: size)
+        }
+        frame = frame.integral.intersection(out.extent.isInfinite ? frame.integral : out.extent.integral)
+        return out.cropped(to: frame).transformed(by: .init(translationX: -frame.minX, y: -frame.minY))
+    }
 }

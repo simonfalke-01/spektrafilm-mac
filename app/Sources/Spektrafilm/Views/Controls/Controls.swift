@@ -33,8 +33,8 @@ extension EnvironmentValues {
 enum Compact {
     static let rowHeight: CGFloat = 20
     static let rowSpacing: CGFloat = 4
-    static let label: CGFloat = 86
-    static let value: CGFloat = 50
+    static let label: CGFloat = Size.labelColumn
+    static let value: CGFloat = Size.valueColumn
     static let cardPadding: CGFloat = 10
     static let cardSpacing: CGFloat = 6
 }
@@ -80,7 +80,7 @@ struct UnitFormat: Equatable {
         var text = abs(rounded).formatted(.number.precision(.fractionLength(decimals)).grouping(.never))
         if rounded < 0 { text = "−" + text } else if signed && rounded > 0 { text = "+" + text }
         if unit.isEmpty { return text }
-        return unit == "%" ? text + "%" : "\(text) \(unit)"
+        return (unit == "%" || unit == "°") ? text + unit : "\(text) \(unit)"
     }
 
     func parse(_ text: String) -> Double? {
@@ -105,6 +105,7 @@ struct EditableValue: View {
     let defaultValue: Double
     let format: UnitFormat
     var alignment: Alignment = .trailing
+    var isEmphasized = false
     @Environment(\.commitEdit) private var commitEdit
     @State private var isEditing = false
     @State private var draft = ""
@@ -118,14 +119,25 @@ struct EditableValue: View {
                 TextField("", text: $draft)
                     .textFieldStyle(.plain)
                     .multilineTextAlignment(alignment == .leading ? .leading : .trailing)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(Color.controlHover, in: RoundedRectangle(cornerRadius: Radius.small))
+                    .overlay(RoundedRectangle(cornerRadius: Radius.small)
+                        .strokeBorder(Color.textPrimary.opacity(0.35), lineWidth: 1))
                     .focused($focused)
                     .onSubmit(commit)
                     .onExitCommand { isEditing = false }
                     .onChange(of: focused) { _, isFocused in if !isFocused { commit() } }
-                    .onAppear { focused = true }
+                    .onAppear {
+                        focused = true
+                        DispatchQueue.main.async {
+                            NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+                        }
+                    }
             } else {
                 Text(format.string(value))
-                    .foregroundStyle(isChanged ? Color.textPrimary : Color.textMuted)
+                    .fontWeight(isEmphasized ? .medium : .regular)
+                    .foregroundStyle(isEmphasized || isChanged ? Color.textPrimary : Color.textMuted)
                     .contentShape(Rectangle())
                     .onTapGesture { draft = format.string(value); isEditing = true }
                     .help("Click to type a value")
@@ -158,6 +170,21 @@ enum TrackStyle {
     static let temperature = TrackStyle.gradient([Color(red: 0.3, green: 0.55, blue: 1), Color(red: 1, green: 0.78, blue: 0.3)])
     static let tint = TrackStyle.gradient([Color(red: 0.3, green: 0.78, blue: 0.4), Color(red: 0.9, green: 0.3, blue: 0.8)])
     static let warmth = TrackStyle.gradient([Color(red: 0.55, green: 0.72, blue: 1), Color(red: 1, green: 0.7, blue: 0.42)])
+    static let luminance = TrackStyle.gradient([Color(white: 0.16), Color(white: 0.46), Color(white: 0.84)])
+    static let vibrance = TrackStyle.gradient([
+        Color(white: 0.30), Color(white: 0.36),
+        Color(hue: 0.12, saturation: 0.58, brightness: 0.64),
+        Color(hue: 0.38, saturation: 0.54, brightness: 0.60),
+        Color(hue: 0.62, saturation: 0.60, brightness: 0.64),
+        Color(hue: 0.95, saturation: 0.62, brightness: 0.66)
+    ])
+    static let saturation = TrackStyle.gradient([
+        Color(white: 0.26), Color(white: 0.34),
+        Color(hue: 0.08, saturation: 0.70, brightness: 0.68),
+        Color(hue: 0.34, saturation: 0.66, brightness: 0.64),
+        Color(hue: 0.60, saturation: 0.70, brightness: 0.68),
+        Color(hue: 0.94, saturation: 0.72, brightness: 0.70)
+    ])
 }
 
 /// One compact row: label, track, value. Drag or click the track, Option for fine control,
@@ -171,40 +198,53 @@ struct SliderRow: View {
     var step: Double = 0.01
     var style: TrackStyle = .neutral
     var help: String?
+    var labelWidth: CGFloat = Compact.label
+    var valueWidth: CGFloat = Compact.value
+    var onEditingChanged: ((Bool) -> Void)?
 
     @Environment(\.dragRange) private var dragRange
     @Environment(\.commitEdit) private var commitEdit
     @Environment(\.isEnabled) private var isEnabled
     @State private var fineAnchor: CGFloat?
     @State private var fineStart: Double = 0
+    @State private var isDragging = false
+    @State private var isFineDragging = false
+    @State private var suppressDrag = false
+    @State private var isHoveringTrack = false
     @State private var snapTrigger = 0
+    @State private var resetTrigger = 0
 
     private var span: Double { range.upperBound - range.lowerBound }
+    private var isAtDefault: Bool { abs(value - defaultValue) <= span * 0.0005 }
 
     var body: some View {
         HStack(spacing: Space.xs) {
             Text(title)
                 .font(TypeStyle.label)
-                .foregroundStyle(Color.textPrimary)
+                .foregroundStyle(isDragging ? Color.textPrimary : Color.textPrimary.opacity(isHoveringTrack ? 1 : 0.92))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
-                .frame(width: Compact.label, alignment: .leading)
+                .frame(width: labelWidth, alignment: .leading)
                 .onTapGesture(count: 2, perform: reset)
             GeometryReader { geometry in
-                Track(fraction: fraction(value), origin: fraction(defaultValue), style: style)
+                Track(fraction: fraction(value), origin: fraction(defaultValue), style: style,
+                      isHovering: isHoveringTrack, isDragging: isDragging,
+                      isFine: isFineDragging, isAtOrigin: isAtDefault)
                     .contentShape(Rectangle())
+                    .onHover { isHoveringTrack = $0 }
                     .gesture(drag(width: geometry.size.width))
-                    .simultaneousGesture(TapGesture(count: 2).onEnded(reset))
             }
             .frame(height: Compact.rowHeight)
             .focusable(interactions: .activate)
             .onMoveCommand(perform: move)
-            EditableValue(value: $value, range: range, defaultValue: defaultValue, format: format)
-                .frame(width: Compact.value)
+            EditableValue(value: $value, range: range, defaultValue: defaultValue, format: format,
+                          isEmphasized: isDragging)
+                .frame(width: valueWidth)
         }
         .frame(height: Compact.rowHeight)
         .opacity(isEnabled ? 1 : 0.4)
         .sensoryFeedback(.alignment, trigger: snapTrigger)
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
         .help(help ?? "")
         .contextMenu { Button("Reset \(title)", action: reset) }
         .accessibilityElement(children: .ignore)
@@ -220,10 +260,23 @@ struct SliderRow: View {
     private func drag(width: CGFloat) -> some Gesture {
         DragGesture(minimumDistance: 0)
             .onChanged { drag in
+                if !isDragging {
+                    isDragging = true
+                    if NSApp.currentEvent?.clickCount == 2 {
+                        suppressDrag = true
+                        reset()
+                        return
+                    }
+                    suppressDrag = false
+                    onEditingChanged?(true)
+                }
+                guard !suppressDrag else { return }
                 dragRange(range)
                 let usable = max(width - Track.thumbWidth, 1)
+                let fine = NSEvent.modifierFlags.contains(.option)
+                isFineDragging = fine
                 var next: Double
-                if NSEvent.modifierFlags.contains(.option) {
+                if fine {
                     if fineAnchor == nil { fineAnchor = drag.location.x; fineStart = value }
                     next = fineStart + Double((drag.location.x - (fineAnchor ?? 0)) / usable) * span * 0.1
                 } else {
@@ -237,8 +290,15 @@ struct SliderRow: View {
                 value = min(max(next, range.lowerBound), range.upperBound)
             }
             .onEnded { _ in
+                let wasSuppressed = suppressDrag
+                isDragging = false
+                isFineDragging = false
+                suppressDrag = false
                 fineAnchor = nil
-                commitEdit()
+                if !wasSuppressed {
+                    onEditingChanged?(false)
+                    commitEdit()
+                }
             }
     }
 
@@ -257,41 +317,117 @@ struct SliderRow: View {
     }
 
     private func reset() {
-        value = defaultValue
+        let changed = !isAtDefault
+        withAnimation(Motion.detent) {
+            value = defaultValue
+        }
+        if changed { resetTrigger += 1 }
         commitEdit()
     }
 }
 
-/// Thin track with a small pill thumb. The fill runs from the default value to the current one.
-private struct Track: View {
+/// Thin studio track with a recessed bezel, precision origin detent, and machined pill thumb.
+struct Track: View {
     static let thumbWidth: CGFloat = 9
     static let thumbHeight: CGFloat = 14
-    static let line: CGFloat = 3
+    static let line: CGFloat = Size.sliderTrack
     let fraction: CGFloat
     let origin: CGFloat
     let style: TrackStyle
+    var isHovering = false
+    var isDragging = false
+    var isFine = false
+    var isAtOrigin = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var isActive: Bool { isDragging || isHovering }
 
     var body: some View {
         GeometryReader { geometry in
-            let usable = max(geometry.size.width - Self.thumbWidth, 1)
+            let width = geometry.size.width
+            let usable = max(width - Self.thumbWidth, 1)
             let x = Self.thumbWidth / 2 + usable * fraction
             let originX = Self.thumbWidth / 2 + usable * origin
+            let hasFill = abs(fraction - origin) > 0.002
+            let fillStart: CGFloat = origin <= 0.001 ? 0 : (origin >= 0.999 ? x : min(x, originX))
+            let fillEnd: CGFloat = origin >= 0.999 ? width : (origin <= 0.001 ? x : max(x, originX))
+            let activeThumbW: CGFloat = isDragging ? (isFine ? 8 : 8.5) : Self.thumbWidth
+            let activeThumbH: CGFloat = isDragging ? 15 : Self.thumbHeight
+            let detentLit = isActive && isAtOrigin
             ZStack(alignment: .leading) {
-                switch style {
-                case .neutral:
-                    Capsule().fill(Color.sliderTrack).frame(height: Self.line)
-                    Capsule().fill(Color.selection).frame(width: abs(x - originX), height: Self.line).offset(x: min(x, originX))
-                case .gradient(let colors):
-                    Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)).frame(height: Self.line)
-                case .channel(let color):
-                    Capsule().fill(LinearGradient(colors: [Color.sliderTrack, color], startPoint: .leading, endPoint: .trailing))
-                        .frame(height: Self.line)
+                // Recessed track body with subtle inner top edge
+                ZStack(alignment: .leading) {
+                    switch style {
+                    case .neutral:
+                        Capsule().fill(Color.sliderTrack)
+                        if hasFill {
+                            Capsule()
+                                .fill(isDragging ? Color.textPrimary.opacity(0.62) : Color.sliderFill)
+                                .frame(width: max(0, fillEnd - fillStart), height: Self.line)
+                                .offset(x: fillStart)
+                        }
+                    case .gradient(let colors):
+                        Capsule().fill(LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing))
+                    case .channel(let color):
+                        Capsule().fill(LinearGradient(colors: [Color.sliderTrack, color], startPoint: .leading, endPoint: .trailing))
+                    }
                 }
+                .frame(height: Self.line)
+                .clipShape(Capsule())
+                .overlay(Capsule().strokeBorder(Color.trackBorder, lineWidth: 0.5))
+
+                // Calibrated instrument scale notches (9 evenly spaced ticks across thumb travel)
+                // plus full-height center origin hairline peeking above and below the thumb at zero.
+                Canvas { context, size in
+                    let trackTop = size.height / 2 - Self.line / 2 - 1.5
+                    let steps = width < 96 ? 4 : 8
+                    let minorColor = isActive ? Color.textSecondary.opacity(0.45) : Color.tick.opacity(0.75)
+                    for step in 0...steps {
+                        let f = CGFloat(step) / CGFloat(steps)
+                        let tx = Self.thumbWidth / 2 + usable * f
+                        let isOriginTick = origin > 0.05 && origin < 0.95 && abs(f - origin) < 0.02
+                        if isOriginTick { continue }
+                        let tickH: CGFloat = 2.5
+                        let rect = CGRect(x: tx - 0.5, y: trackTop - tickH, width: 1, height: tickH)
+                        context.fill(Path(rect), with: .color(minorColor))
+                    }
+                    if origin > 0.05 && origin < 0.95 {
+                        let tickW: CGFloat = detentLit ? 1.5 : 1
+                        let topInset: CGFloat = detentLit ? 0.5 : 1.0
+                        let color = detentLit ? Color.textPrimary.opacity(0.85) : Color.tick
+                        // Peeks above and below the 14pt thumb so zero lock remains visible even when centered
+                        let rect = CGRect(x: originX - tickW / 2, y: topInset, width: tickW, height: max(4, size.height - topInset * 2))
+                        context.fill(Path(rect), with: .color(color))
+                    }
+                }
+                .allowsHitTesting(false)
+
+                // Machined studio thumb with subtle vertical bevel and vernier fine-mode groove
                 Capsule()
-                    .fill(Color.sliderThumb)
-                    .shadow(color: .black.opacity(0.35), radius: 1, y: 0.5)
-                    .frame(width: Self.thumbWidth, height: Self.thumbHeight)
-                    .offset(x: x - Self.thumbWidth / 2)
+                    .fill(
+                        LinearGradient(
+                            colors: isActive
+                                ? [Color.white, Color(white: colorScheme == .dark ? 0.92 : 0.97)]
+                                : [Color(white: colorScheme == .dark ? 0.95 : 1.0), Color(white: colorScheme == .dark ? 0.85 : 0.95)],
+                            startPoint: .top, endPoint: .bottom
+                        )
+                    )
+                    .overlay {
+                        if isFine {
+                            Capsule()
+                                .fill(Color.black.opacity(0.38))
+                                .frame(width: 1, height: 6)
+                        }
+                    }
+                    .overlay(Capsule().strokeBorder(isDragging ? Color.black.opacity(0.45) : Color.thumbBorder, lineWidth: 0.5))
+                    .shadow(color: .black.opacity(isDragging ? 0.48 : (isHovering ? 0.38 : 0.30)),
+                            radius: isDragging ? 2.2 : (isHovering ? 1.6 : 1),
+                            y: isDragging ? 1 : 0.5)
+                    .frame(width: activeThumbW, height: activeThumbH)
+                    .offset(x: x - activeThumbW / 2)
+                    .animation(Motion.tactile, value: isDragging)
+                    .animation(Motion.tactile, value: isHovering)
+                    .animation(Motion.tactile, value: isFine)
             }
             .frame(height: geometry.size.height)
         }
@@ -308,26 +444,38 @@ struct AdjustmentCard<Content: View, Accessory: View>: View {
     @ViewBuilder var accessory: () -> Accessory
     @ViewBuilder var content: () -> Content
     @Environment(\.commitEdit) private var commitEdit
+    @State private var headerHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Compact.cardSpacing + 2) {
             HStack(spacing: Space.xs) {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 8, weight: .bold))
-                    .foregroundStyle(Color.textMuted)
-                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
-                    .frame(width: 8)
-                Text(title)
-                    .font(TypeStyle.cardTitle)
-                    .foregroundStyle(isOn?.wrappedValue == false ? Color.textMuted : Color.textPrimary)
-                Spacer(minLength: 0)
+                Button {
+                    withAnimation(Motion.normal) { isExpanded.toggle() }
+                } label: {
+                    HStack(spacing: Space.xs) {
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(headerHovered ? Color.textPrimary : Color.textMuted)
+                            .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .frame(width: 8)
+                        Text(title)
+                            .font(TypeStyle.cardTitle)
+                            .foregroundStyle(isOn?.wrappedValue == false ? Color.textMuted : Color.textPrimary)
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { headerHovered = $0 }
+                .sensoryFeedback(.selection, trigger: isExpanded)
                 accessory()
                 if let isOn {
                     Toggle(title, isOn: Binding {
                         isOn.wrappedValue
                     } set: { on in
                         isOn.wrappedValue = on
-                        if on { withAnimation(Motion.normal) { isExpanded = true } }
+                        withAnimation(Motion.normal) { isExpanded = on }
                         commitEdit()
                     })
                     .toggleStyle(.switch)
@@ -336,8 +484,6 @@ struct AdjustmentCard<Content: View, Accessory: View>: View {
                 }
             }
             .frame(height: 18)
-            .contentShape(Rectangle())
-            .onTapGesture { withAnimation(Motion.normal) { isExpanded.toggle() } }
             .accessibilityElement(children: .contain)
             .accessibilityLabel(title)
             .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
@@ -366,6 +512,7 @@ extension AdjustmentCard where Accessory == EmptyView {
 struct AdvancedSection<Content: View>: View {
     @Binding var isExpanded: Bool
     @ViewBuilder var content: () -> Content
+    @State private var hovered = false
 
     var body: some View {
         PanelColumn(spacing: Compact.rowSpacing) {
@@ -373,18 +520,21 @@ struct AdvancedSection<Content: View>: View {
                 withAnimation(Motion.normal) { isExpanded.toggle() }
             } label: {
                 HStack(spacing: Space.xxs) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                        .frame(width: 8)
                     Text("Fine-tune")
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 8, weight: .bold))
-                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
                     Spacer()
                 }
                 .font(TypeStyle.caption)
-                .foregroundStyle(Color.textMuted)
+                .foregroundStyle(hovered ? Color.textPrimary : Color.textMuted)
                 .frame(height: 18)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .onHover { hovered = $0 }
+            .sensoryFeedback(.selection, trigger: isExpanded)
             .padding(.top, 2)
             if isExpanded {
                 content()
@@ -406,7 +556,188 @@ struct CardHeading: View {
 
 // MARK: - Choices
 
-/// Label and a compact menu on one row, or a full-width menu without a label.
+/// Full-width native macOS NSPopUpButton that fills the offered column width instead of
+/// hugging its text like SwiftUI's default Picker(.menu).
+struct NativePopUpButton<Option: Hashable>: NSViewRepresentable {
+    @Binding var selection: Option
+    let options: [Option]
+    let label: (Option) -> String
+    var onSelect: (() -> Void)?
+
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: false)
+        button.controlSize = .small
+        button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        button.lineBreakMode = .byTruncatingTail
+        button.isEnabled = context.environment.isEnabled
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        button.target = context.coordinator
+        button.action = #selector(Coordinator.changed(_:))
+        rebuild(button)
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.parent = self
+        button.isEnabled = context.environment.isEnabled
+        let titles = options.map(label)
+        if button.itemTitles != titles {
+            rebuild(button)
+        }
+        if let idx = options.firstIndex(of: selection), button.indexOfSelectedItem != idx {
+            button.selectItem(at: idx)
+        }
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        let fitting = nsView.fittingSize
+        let width = proposal.width ?? fitting.width
+        return CGSize(width: max(44, width), height: fitting.height)
+    }
+
+    private func rebuild(_ button: NSPopUpButton) {
+        button.removeAllItems()
+        for option in options {
+            button.addItem(withTitle: label(option))
+        }
+        if let idx = options.firstIndex(of: selection) {
+            button.selectItem(at: idx)
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var parent: NativePopUpButton
+        init(parent: NativePopUpButton) { self.parent = parent }
+
+        @MainActor @objc func changed(_ sender: NSPopUpButton) {
+            let idx = sender.indexOfSelectedItem
+            guard idx >= 0, idx < parent.options.count else { return }
+            let chosen = parent.options[idx]
+            if parent.selection != chosen {
+                parent.selection = chosen
+                parent.onSelect?()
+            }
+        }
+    }
+}
+
+/// Full-width native macOS NSPopUpButton for action menus with sections, checkmarks, and dividers.
+struct NativeActionPopUp: NSViewRepresentable {
+    struct Entry {
+        enum Kind {
+            case item(title: String, checked: Bool = false, action: @MainActor () -> Void)
+            case header(String)
+            case divider
+        }
+        let kind: Kind
+        static func item(_ title: String, checked: Bool = false, action: @escaping @MainActor () -> Void) -> Self {
+            Self(kind: .item(title: title, checked: checked, action: action))
+        }
+        static func header(_ title: String) -> Self { Self(kind: .header(title)) }
+        static let divider = Self(kind: .divider)
+    }
+
+    let title: String
+    let entries: [Entry]
+    var pullsDown = true
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = NSPopUpButton(frame: .zero, pullsDown: pullsDown)
+        button.controlSize = .small
+        button.font = .systemFont(ofSize: NSFont.systemFontSize(for: .small))
+        button.lineBreakMode = .byTruncatingTail
+        button.isEnabled = context.environment.isEnabled
+        button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        button.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        updateMenu(button, coordinator: context.coordinator)
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        button.isEnabled = context.environment.isEnabled
+        if button.pullsDown != pullsDown { button.pullsDown = pullsDown }
+        updateMenu(button, coordinator: context.coordinator)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        let fitting = nsView.fittingSize
+        let width = proposal.width ?? fitting.width
+        return CGSize(width: max(44, width), height: fitting.height)
+    }
+
+    private func updateMenu(_ button: NSPopUpButton, coordinator: Coordinator) {
+        var signature: [String] = [pullsDown ? "PD" : "PU", title]
+        var actions: [Int: @MainActor () -> Void] = [:]
+        var tag = 1
+        for entry in entries {
+            switch entry.kind {
+            case .divider:
+                signature.append("-")
+            case let .header(sectionTitle):
+                signature.append("H:" + sectionTitle)
+            case let .item(itemTitle, checked, action):
+                signature.append((checked ? "*" : "") + itemTitle)
+                actions[tag] = action
+                tag += 1
+            }
+        }
+        coordinator.actions = actions
+        guard coordinator.lastSignature != signature else { return }
+        coordinator.lastSignature = signature
+
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        var selectedItem: NSMenuItem?
+        if pullsDown {
+            menu.addItem(NSMenuItem(title: title, action: nil, keyEquivalent: ""))
+        }
+        var currentTag = 1
+        for entry in entries {
+            switch entry.kind {
+            case .divider:
+                menu.addItem(.separator())
+            case let .header(sectionTitle):
+                menu.addItem(.sectionHeader(title: sectionTitle))
+            case let .item(itemTitle, checked, _):
+                let item = NSMenuItem(title: itemTitle, action: #selector(Coordinator.triggered(_:)), keyEquivalent: "")
+                item.target = coordinator
+                item.tag = currentTag
+                item.state = checked ? .on : .off
+                if checked { selectedItem = item }
+                currentTag += 1
+                menu.addItem(item)
+            }
+        }
+        if !pullsDown && selectedItem == nil {
+            let custom = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            custom.isEnabled = false
+            custom.state = .on
+            menu.insertItem(.separator(), at: 0)
+            menu.insertItem(custom, at: 0)
+            selectedItem = custom
+        }
+        button.menu = menu
+        if !pullsDown, let selectedItem {
+            button.select(selectedItem)
+        }
+    }
+
+    final class Coordinator: NSObject {
+        var actions: [Int: @MainActor () -> Void] = [:]
+        var lastSignature: [String] = []
+
+        @MainActor @objc func triggered(_ sender: NSMenuItem) {
+            actions[sender.tag]?()
+        }
+    }
+}
+
+/// Label and a compact full-width native macOS menu on one row, or a full-width menu without a label.
 struct MenuRow<Option: Hashable>: View {
     var title: String?
     @Binding var selection: Option
@@ -419,14 +750,10 @@ struct MenuRow<Option: Hashable>: View {
             if let title {
                 Text(title).font(TypeStyle.label).frame(width: Compact.label, alignment: .leading)
             }
-            Picker(title ?? "", selection: $selection) {
-                ForEach(options, id: \.self) { Text(label($0)).tag($0) }
+            NativePopUpButton(selection: $selection, options: options, label: label) {
+                commitEdit()
             }
-            .labelsHidden()
-            .pickerStyle(.menu)
-            .controlSize(.small)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onChange(of: selection) { commitEdit() }
+            .frame(maxWidth: .infinity)
         }
         .frame(minHeight: Compact.rowHeight)
     }
@@ -467,7 +794,7 @@ struct CompactSegments<Option: Hashable>: View {
     @Namespace private var namespace
 
     var body: some View {
-        HStack(spacing: 0) {
+        HStack(spacing: 2) {
             ForEach(Array(options.enumerated()), id: \.offset) { index, option in
                 let isSelected = option == selection
                 Text(label(option))
@@ -475,30 +802,40 @@ struct CompactSegments<Option: Hashable>: View {
                     .foregroundStyle(isSelected ? Color.textPrimary : Color.textSecondary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
-                    .frame(maxWidth: .infinity, minHeight: Compact.rowHeight)
+                    .frame(maxWidth: .infinity, minHeight: Compact.rowHeight - 2)
                     .background {
                         if isSelected {
                             RoundedRectangle(cornerRadius: Radius.control - 1)
                                 .fill(Color.segmentSelected)
-                                .shadow(color: .black.opacity(0.25), radius: 1, y: 0.5)
+                                .overlay(RoundedRectangle(cornerRadius: Radius.control - 1)
+                                    .strokeBorder(Color.segmentBorder, lineWidth: 0.5))
                                 .matchedGeometryEffect(id: "selection", in: namespace)
                         } else if hovered == option {
                             RoundedRectangle(cornerRadius: Radius.control - 1).fill(Color.controlHover)
                         }
                     }
                     .overlay(alignment: .leading) {
-                        // hairline dividers between unselected neighbours only
-                        if index > 0, !isSelected, options[index - 1] != selection {
-                            Rectangle().fill(Color.separator).frame(width: 1, height: 10)
-                        }
+                        // hairline dividers centered inside the 2pt gap between idle neighbours only
+                        let showDivider = index > 0
+                            && !isSelected && options[index - 1] != selection
+                            && hovered != option && hovered != options[index - 1]
+                        Rectangle()
+                            .fill(Color.separator)
+                            .frame(width: 1, height: 10)
+                            .offset(x: -1.5)
+                            .opacity(showDivider ? 1 : 0)
                     }
                     .contentShape(Rectangle())
-                    .onTapGesture { withAnimation(Motion.fast) { selection = option } }
+                    .onTapGesture {
+                        guard option != selection else { return }
+                        withAnimation(Motion.detent) { selection = option }
+                    }
                     .onHover { inside in hovered = inside ? option : (hovered == option ? nil : hovered) }
             }
         }
-        .padding(1)
+        .padding(2)
         .background(Color.control, in: RoundedRectangle(cornerRadius: Radius.control))
+        .sensoryFeedback(.selection, trigger: selection)
         .accessibilityRepresentation {
             Picker("", selection: $selection) {
                 ForEach(options, id: \.self) { Text(label($0)).tag($0) }
@@ -576,36 +913,57 @@ struct ChannelSelector: View {
     var includesAll = true
     /// Dye colours (cyan, magenta, yellow) for settings of the dyes rather than of the light.
     var dyes = false
+    /// When non-nil, always reserves the quiet indicator dot slot underneath so height never jumps mid-drag.
+    var modified: Set<ChannelChoice>? = nil
+    @State private var hovered: ChannelChoice?
 
     var body: some View {
         HStack {
             Text(title).font(TypeStyle.captionStrong).foregroundStyle(Color.textMuted)
             Spacer()
-            HStack(spacing: 2) {
+            HStack(spacing: 3) {
                 // dyes follow the layers as coated and as the dye-layer view shows them: yellow, magenta, cyan
                 ForEach((dyes ? [.all, .blue, .green, .red] : ChannelChoice.allCases).filter { includesAll || $0 != .all }) { channel in
+                    let isSelected = selection == channel
+                    let isHovered = hovered == channel
                     Button {
-                        selection = channel
+                        withAnimation(Motion.detent) { selection = channel }
                     } label: {
-                        Circle()
-                            .fill(channel == .all
-                                  ? AnyShapeStyle(AngularGradient(colors: dyes ? [.cyan, .pink, .yellow, .cyan] : [.red, .green, .blue, .red],
-                                                                  center: .center))
-                                  : AnyShapeStyle(dyes ? channel.dyeColor : channel.color))
-                            .frame(width: 10, height: 10)
-                            .padding(3)
-                            .overlay(Circle().strokeBorder(Color.textPrimary, lineWidth: selection == channel ? 1.5 : 0))
-                            .contentShape(Circle())
+                        VStack(spacing: 2) {
+                            Circle()
+                                .fill(channel == .all
+                                      ? AnyShapeStyle(AngularGradient(colors: dyes ? [.cyan, .pink, .yellow, .cyan] : [.red, .green, .blue, .red],
+                                                                      center: .center))
+                                      : AnyShapeStyle(dyes ? channel.dyeColor : channel.color))
+                                .frame(width: 10, height: 10)
+                                .padding(3)
+                                .overlay(
+                                    Circle().strokeBorder(
+                                        isSelected ? Color.textPrimary : (isHovered ? Color.textPrimary.opacity(0.38) : .clear),
+                                        lineWidth: isSelected ? 1.5 : 1
+                                    )
+                                )
+                                .animation(Motion.tactile, value: isSelected)
+                                .animation(Motion.tactile, value: isHovered)
+                            if let modified {
+                                Circle()
+                                    .fill(modified.contains(channel) ? Color.textSecondary : .clear)
+                                    .frame(width: 3, height: 3)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressFeedbackStyle())
+                    .onHover { inside in hovered = inside ? channel : (hovered == channel ? nil : hovered) }
                     .help(dyes ? channel.dyeLabel : channel.label)
                     .accessibilityLabel(dyes ? channel.dyeLabel : channel.label)
-                    .accessibilityAddTraits(selection == channel ? .isSelected : [])
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
         }
-        .frame(height: 18)
+        .frame(minHeight: 18)
         .padding(.top, 2)
+        .sensoryFeedback(.selection, trigger: selection)
     }
 }
 
@@ -649,12 +1007,19 @@ struct FiltrationPad: View {
     @Environment(\.dragRange) private var dragRange
     @Environment(\.isEnabled) private var isEnabled
     @State private var anchor: (point: CGPoint, y: Double, m: Double)?
+    @State private var isDragging = false
+    @State private var isHovering = false
+    @State private var suppressDrag = false
     @State private var snapTrigger = 0
+    @State private var resetTrigger = 0
+
+    private var isCentered: Bool { abs(yellow) < 0.01 && abs(magenta) < 0.01 }
 
     var body: some View {
         VStack(spacing: Compact.rowSpacing) {
             GeometryReader { geometry in
                 let size = geometry.size
+                let active = isDragging || isHovering
                 ZStack {
                     LinearGradient(colors: [Color(red: 0.25, green: 0.42, blue: 0.9), Color(white: 0.5), Color(red: 0.92, green: 0.78, blue: 0.2)],
                                    startPoint: .leading, endPoint: .trailing)
@@ -665,17 +1030,37 @@ struct FiltrationPad: View {
                         path.move(to: CGPoint(x: size.width / 2, y: 0)); path.addLine(to: CGPoint(x: size.width / 2, y: size.height))
                         path.move(to: CGPoint(x: 0, y: size.height / 2)); path.addLine(to: CGPoint(x: size.width, y: size.height / 2))
                     }
-                    .stroke(Color.white.opacity(0.35), lineWidth: 0.5)
+                    .stroke(Color.white.opacity(active && isCentered ? 0.65 : 0.35), lineWidth: 0.5)
                     Circle()
-                        .strokeBorder(Color.white, lineWidth: 2)
+                        .strokeBorder(Color.white, lineWidth: isDragging ? 2.2 : 2)
                         .background(Circle().fill(Color.black.opacity(0.2)))
-                        .shadow(color: .black.opacity(0.5), radius: 2)
-                        .frame(width: 12, height: 12)
+                        .shadow(color: .black.opacity(0.55), radius: isDragging ? 3 : 2)
+                        .frame(width: isDragging ? 14 : (isHovering ? 13 : 12),
+                               height: isDragging ? 14 : (isHovering ? 13 : 12))
                         .position(x: size.width / 2 * (1 + yellow / limit), y: size.height / 2 * (1 - magenta / limit))
+                        .animation(Motion.tactile, value: isDragging)
+                        .animation(Motion.tactile, value: isHovering)
                 }
                 .clipShape(RoundedRectangle(cornerRadius: Radius.small))
+                .overlay(RoundedRectangle(cornerRadius: Radius.small)
+                    .strokeBorder(Color.white.opacity(active ? 0.24 : 0.10), lineWidth: 0.5))
                 .contentShape(Rectangle())
+                .onHover { isHovering = $0 }
+                .pointerStyle(isDragging ? .grabActive : .grabIdle)
                 .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                    if !isDragging {
+                        isDragging = true
+                        if NSApp.currentEvent?.clickCount == 2 {
+                            suppressDrag = true
+                            let wasOff = !isCentered
+                            withAnimation(Motion.detent) { yellow = 0; magenta = 0 }
+                            if wasOff { resetTrigger += 1 }
+                            commitEdit()
+                            return
+                        }
+                        suppressDrag = false
+                    }
+                    guard !suppressDrag else { return }
                     dragRange(-limit...limit, -limit...limit)
                     if NSEvent.modifierFlags.contains(.option) {
                         if anchor == nil { anchor = (drag.location, yellow, magenta) }
@@ -693,24 +1078,26 @@ struct FiltrationPad: View {
                         yellow = clamp(y.rounded())
                         magenta = clamp(m.rounded())
                     }
-                }.onEnded { _ in anchor = nil; commitEdit() })
-                .simultaneousGesture(TapGesture(count: 2).onEnded { yellow = 0; magenta = 0; commitEdit() })
+                }.onEnded { _ in
+                    let wasSuppressed = suppressDrag
+                    isDragging = false
+                    suppressDrag = false
+                    anchor = nil
+                    if !wasSuppressed { commitEdit() }
+                })
             }
             .frame(height: 88)
             .sensoryFeedback(.alignment, trigger: snapTrigger)
+            .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
             .accessibilityElement()
-            .accessibilityLabel("Print colour")
+            .accessibilityLabel("Print color")
             .accessibilityValue("Yellow \(Int(yellow)), magenta \(Int(magenta))")
 
-            HStack(spacing: Space.xs) {
-                Text("Yellow").font(TypeStyle.label)
-                EditableValue(value: $yellow, range: -limit...limit, defaultValue: 0, format: .cc, alignment: .leading)
-                Spacer()
-                Text("Magenta").font(TypeStyle.label)
-                EditableValue(value: $magenta, range: -limit...limit, defaultValue: 0, format: .cc, alignment: .leading)
-                    .frame(width: 30)
+            ReadoutRow {
+                ScrubValue(title: "Yellow", value: $yellow, range: -limit...limit, defaultValue: 0, format: .cc, sensitivity: 0.4)
+                Spacer(minLength: 0)
+                ScrubValue(title: "Magenta", value: $magenta, range: -limit...limit, defaultValue: 0, format: .cc, sensitivity: 0.4, alignment: .trailing)
             }
-            .frame(height: Compact.rowHeight)
         }
         .opacity(isEnabled ? 1 : 0.4)
     }
@@ -730,7 +1117,10 @@ struct LevelsControl: View {
     @Environment(\.commitEdit) private var commitEdit
     @Environment(\.dragRange) private var dragRange
     @State private var dragging: Point?
+    @State private var hovered: Point?
+    @State private var suppressDrag = false
     @State private var snapTrigger = 0
+    @State private var resetTrigger = 0
 
     private enum Point { case black, white }
     static let blackDefault = 0.01, whiteDefault = 0.98
@@ -763,26 +1153,46 @@ struct LevelsControl: View {
                         handle(.white, x: bar.minX + bar.width * white, y: bar.maxY + 1)
                     }
                     .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        if case .active(let pt) = phase {
+                            let val = Double((pt.x - bar.minX) / bar.width)
+                            hovered = abs(val - black) <= abs(val - white) ? .black : .white
+                        } else {
+                            hovered = nil
+                        }
+                    }
                     .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                         let value = Double((drag.location.x - bar.minX) / bar.width)
-                        if dragging == nil {
+                        if dragging == nil && !suppressDrag {
+                            if NSApp.currentEvent?.clickCount == 2 {
+                                suppressDrag = true
+                                withAnimation(Motion.detent) {
+                                    black = Self.blackDefault; white = Self.whiteDefault
+                                    blackOn = false; whiteOn = false
+                                }
+                                resetTrigger += 1
+                                commitEdit()
+                                return
+                            }
                             // the nearer handle, so a click anywhere moves the right one
                             dragging = abs(value - black) <= abs(value - white) ? .black : .white
                         }
+                        guard !suppressDrag, let dragging else { return }
                         dragRange(dragging == .black ? 0...0.3 : 0.7...1)
-                        set(dragging!, to: value)
-                    }.onEnded { _ in dragging = nil; commitEdit() })
-                    .onTapGesture(count: 2) {
-                        black = Self.blackDefault; white = Self.whiteDefault
-                        blackOn = false; whiteOn = false
-                        commitEdit()
-                    }
+                        set(dragging, to: value)
+                    }.onEnded { _ in
+                        let wasSuppressed = suppressDrag
+                        dragging = nil
+                        suppressDrag = false
+                        if !wasSuppressed { commitEdit() }
+                    })
                     .pointerStyle(.columnResize)
                 }
             }
             .frame(height: 104)
             .sensoryFeedback(.alignment, trigger: snapTrigger)
-            .help("Drag the handles to set where the paper's black and white fall. Double-click to reset.")
+            .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
+            .help("Drag handles to set black and white points. Double-click to reset.")
             ReadoutRow {
                 ScrubValue(title: blackOn ? "Black" : "Black (paper)", value: Binding { black } set: { black = $0; blackOn = true },
                            range: 0...0.3, defaultValue: Self.blackDefault, format: .with(3), sensitivity: 0.001)
@@ -813,13 +1223,16 @@ struct LevelsControl: View {
     private func handle(_ point: Point, x: CGFloat, y: CGFloat) -> some View {
         let on = point == .black ? blackOn : whiteOn
         let active = dragging == point
+        let near = hovered == point && dragging == nil
         return Triangle()
             .fill(point == .black ? Color.black : Color.white)
-            .overlay(Triangle().stroke(Color.white.opacity(active ? 1 : 0.7), lineWidth: 1))
-            .frame(width: active ? 15 : 13, height: active ? 12 : 11)
+            .overlay(Triangle().stroke(Color.white.opacity(active ? 1 : (near ? 0.9 : 0.7)), lineWidth: 1))
+            .frame(width: active ? 15 : (near ? 14 : 13), height: active ? 12 : 11)
             .shadow(color: .black.opacity(0.5), radius: 1.5)
-            .opacity(on ? 1 : 0.55)
+            .opacity(on || active || near ? 1 : 0.55)
             .position(x: x, y: y + 6)
+            .animation(Motion.tactile, value: active)
+            .animation(Motion.tactile, value: near)
             .allowsHitTesting(false)
     }
 }
@@ -868,8 +1281,10 @@ struct PresetTile: View {
                     }
                     .overlay {
                         RoundedRectangle(cornerRadius: Radius.tile + 2)
-                            .strokeBorder(isSelected ? Color.selection : Color.clear, lineWidth: 2)
+                            .strokeBorder(isSelected ? Color.selection : (isHovered ? Color.textPrimary.opacity(0.28) : Color.clear),
+                                          lineWidth: isSelected ? 2 : 1)
                             .padding(-2)
+                            .animation(Motion.tactile, value: isHovered)
                     }
                 Text(title)
                     .font(isSelected ? TypeStyle.captionStrong : TypeStyle.caption)
@@ -882,44 +1297,69 @@ struct PresetTile: View {
         }
         .buttonStyle(PressFeedbackStyle())
         .onHover { isHovered = $0 }
+        .sensoryFeedback(.selection, trigger: isSelected)
         .accessibilityLabel(title)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }
 
-/// Immediate contact feedback with fixed geometry.
+/// Immediate tactile press feedback with strictly fixed layout geometry.
 struct PressFeedbackStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .opacity(configuration.isPressed ? 0.7 : 1)
-            .animation(configuration.isPressed ? nil : Motion.fast, value: configuration.isPressed)
+            .opacity(configuration.isPressed ? 0.76 : 1)
+            .animation(configuration.isPressed ? nil : Motion.tactile, value: configuration.isPressed)
             .contentShape(Rectangle())
     }
 }
 
 // MARK: - Histogram
 
-/// Luminance as a soft fill with smoothed RGB lines over it.
+/// Luminance as a soft fill with smoothed RGB lines over it, plus optional corner clipping indicators.
 struct HistogramGraph: View {
     let histogram: Histogram?
     var lumaOnly = false
     /// Without its own well, for drawing inside an instrument.
     var plain = false
+    var showsShadowClipping: Binding<Bool>?
+    var showsHighlightClipping: Binding<Bool>?
+    var onHoverShadows: ((Bool) -> Void)?
+    var onHoverHighlights: ((Bool) -> Void)?
 
     var body: some View {
-        Canvas { context, size in
-            guard let histogram else { return }
-            context.fill(area(histogram.luminance, size), with: .color(Color.textMuted.opacity(lumaOnly ? 0.5 : 0.3)))
-            guard !lumaOnly else { return }
-            for (values, color) in [(histogram.red, ChannelChoice.red.color),
-                                    (histogram.green, ChannelChoice.green.color),
-                                    (histogram.blue, ChannelChoice.blue.color)] {
-                context.stroke(line(values, size), with: .color(color), lineWidth: 1)
+        ZStack(alignment: .top) {
+            Canvas { context, size in
+                guard let histogram else { return }
+                context.fill(area(histogram.luminance, size), with: .color(Color.textMuted.opacity(lumaOnly ? 0.5 : 0.3)))
+                guard !lumaOnly else { return }
+                for (values, color) in [(histogram.red, ChannelChoice.red.color),
+                                        (histogram.green, ChannelChoice.green.color),
+                                        (histogram.blue, ChannelChoice.blue.color)] {
+                    context.stroke(line(values, size), with: .color(color), lineWidth: 1)
+                }
+            }
+            if !plain, let showsShadowClipping, let showsHighlightClipping {
+                HStack {
+                    ClippingIndicator(
+                        channels: histogram?.shadowChannels,
+                        isOn: showsShadowClipping,
+                        onHover: onHoverShadows,
+                        help: "Shadow clipping overlay (J)"
+                    )
+                    Spacer()
+                    ClippingIndicator(
+                        channels: histogram?.highlightChannels,
+                        isOn: showsHighlightClipping,
+                        onHover: onHoverHighlights,
+                        help: "Highlight clipping overlay (J)"
+                    )
+                }
+                .padding(4)
             }
         }
         .background(plain ? Color.clear : Color.well, in: RoundedRectangle(cornerRadius: Radius.small))
         .overlay { if histogram == nil { ProgressView().controlSize(.mini) } }
-        .accessibilityElement()
+        .accessibilityElement(children: plain ? .ignore : .contain)
         .accessibilityLabel("Histogram")
     }
 
@@ -942,5 +1382,58 @@ struct HistogramGraph: View {
         path.addLine(to: CGPoint(x: 0, y: size.height))
         path.closeSubpath()
         return path
+    }
+}
+
+private struct ClippingIndicator: View {
+    let channels: Histogram.ClippedChannels?
+    @Binding var isOn: Bool
+    var onHover: ((Bool) -> Void)?
+    let help: String
+    @State private var hovering = false
+
+    private var indicatorColor: Color {
+        guard let c = channels, c.any else {
+            return isOn || hovering ? Color.textSecondary : Color.textSubtle.opacity(0.6)
+        }
+        switch (c.red, c.green, c.blue) {
+        case (true, true, true): return Color.textPrimary
+        case (true, true, false): return Color(red: 1.0, green: 0.84, blue: 0.25)
+        case (false, true, true): return Color(red: 0.30, green: 0.86, blue: 0.96)
+        case (true, false, true): return Color(red: 0.96, green: 0.38, blue: 0.82)
+        case (true, false, false): return ChannelChoice.red.color
+        case (false, true, false): return ChannelChoice.green.color
+        case (false, false, true): return ChannelChoice.blue.color
+        default: return Color.textSubtle.opacity(0.6)
+        }
+    }
+
+    var body: some View {
+        Button {
+            isOn.toggle()
+        } label: {
+            Image(systemName: "triangle.fill")
+                .font(.system(size: 7.5))
+                .foregroundStyle(indicatorColor)
+                .frame(width: 16, height: 16)
+                .background(
+                    isOn ? Color.segmentSelected : (hovering ? Color.controlHover : .clear),
+                    in: RoundedRectangle(cornerRadius: Radius.small)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: Radius.small)
+                        .strokeBorder(isOn ? Color.segmentBorder : .clear, lineWidth: 0.5)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(PressFeedbackStyle())
+        .onHover { inside in
+            hovering = inside
+            onHover?(inside)
+        }
+        .sensoryFeedback(.selection, trigger: isOn)
+        .help(help)
+        .accessibilityLabel(help)
+        .accessibilityAddTraits(isOn ? .isSelected : [])
     }
 }

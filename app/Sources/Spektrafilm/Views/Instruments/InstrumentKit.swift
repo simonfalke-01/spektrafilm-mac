@@ -42,25 +42,37 @@ struct ScrubValue: View {
     @Environment(\.dragRange) private var dragRange
     @Environment(\.isEnabled) private var isEnabled
     @State private var start: Double?
+    @State private var isHovering = false
     @State private var snapTrigger = 0
+    @State private var resetTrigger = 0
 
     private var isChanged: Bool { abs(value - defaultValue) > (range.upperBound - range.lowerBound) * 0.0005 }
+    private var isScrubbing: Bool { start != nil }
 
     var body: some View {
         VStack(alignment: alignment, spacing: 1) {
             Text(title)
                 .font(TypeStyle.caption)
-                .foregroundStyle(Color.textMuted)
+                .foregroundStyle(isScrubbing || isHovering ? Color.textPrimary : Color.textMuted)
                 .lineLimit(1)
                 .contentShape(Rectangle())
+                .onHover { isHovering = $0 }
+                .onTapGesture(count: 2) {
+                    let wasChanged = isChanged
+                    withAnimation(Motion.detent) { value = defaultValue }
+                    if wasChanged { resetTrigger += 1 }
+                    commitEdit()
+                }
                 .gesture(scrub)
                 .pointerStyle(isEnabled ? .columnResize : nil)
             EditableValue(value: $value, range: range, defaultValue: defaultValue, format: format,
-                          alignment: alignment == .trailing ? .trailing : .leading)
+                          alignment: alignment == .trailing ? .trailing : .leading,
+                          isEmphasized: isScrubbing)
                 .gesture(scrub)
         }
         .fixedSize(horizontal: false, vertical: true)
         .sensoryFeedback(.alignment, trigger: snapTrigger)
+        .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
         .contextMenu {
             Button("Reset \(title)") { value = defaultValue; commitEdit() }.disabled(!isChanged)
         }
@@ -144,5 +156,23 @@ struct ScopeLabel: View {
             .font(.system(size: 9, weight: emphasis ? .semibold : .regular).monospacedDigit())
             .foregroundStyle(emphasis ? Color.scopeText : Color.scopeLabel)
             .lineLimit(1)
+    }
+}
+
+/// Unified translucent overlay chip for controls and live readouts drawn inside instrument scopes.
+struct ScopeChip<Content: View>: View {
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        HStack(spacing: Space.xxs, content: content)
+            .font(.system(size: 9.5, weight: .medium).monospacedDigit())
+            .foregroundStyle(Color.scopeText)
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(Color.scope.opacity(0.78), in: RoundedRectangle(cornerRadius: Radius.small))
+            .overlay(RoundedRectangle(cornerRadius: Radius.small)
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5))
+            .contentShape(RoundedRectangle(cornerRadius: Radius.small))
+            .fixedSize()
     }
 }

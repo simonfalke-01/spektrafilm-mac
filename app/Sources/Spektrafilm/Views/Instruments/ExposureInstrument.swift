@@ -23,49 +23,17 @@ struct ExposureInstrument: View {
     var body: some View {
         let camera = $session.cameraSettings
         VStack(alignment: .leading, spacing: Space.xs) {
-            CharacteristicCurve(curves: session.filmCurves, exposure: session.exposureBinding, contrast: $session.filmTone.gamma)
-                .frame(height: 138)
-            ReadoutRow {
-                ScrubValue(title: "Exposure", value: session.exposureBinding, range: -5...5, defaultValue: 0,
-                           format: .ev, sensitivity: 0.02)
-                ScrubValue(title: "Contrast", value: $session.filmTone.gamma, range: 0.5...1.5, defaultValue: 1,
-                           format: .with(2), sensitivity: 0.004)
-                Spacer(minLength: 0)
-                MeteringControl(camera: camera)
+            CharacteristicCurve(curves: session.filmCurves, exposure: session.exposureBinding, contrast: $session.filmTone.chemistry.gamma)
+                .frame(height: 132)
+            VStack(alignment: .leading, spacing: Compact.rowSpacing) {
+                SliderRow(title: "Exposure", value: session.exposureBinding, range: -5...5, defaultValue: 0,
+                          format: .ev, step: 0.05,
+                          help: "Film exposure compensation in stops.")
+                CheckRow(title: "Auto exposure", isOn: camera.autoExposure,
+                         detail: "Automatically meters the scene to set base film exposure.")
+                MenuRow("Metering", selection: camera.metering)
+                    .disabled(!session.cameraSettings.autoExposure)
             }
-        }
-    }
-}
-
-/// Auto exposure on or off, and how the meter reads the scene.
-private struct MeteringControl: View {
-    @Binding var camera: CameraSettings
-    @Environment(\.commitEdit) private var commitEdit
-
-    var body: some View {
-        VStack(alignment: .trailing, spacing: 1) {
-            Toggle(isOn: Binding { camera.autoExposure } set: { camera.autoExposure = $0; commitEdit() }) {
-                Text("Auto")
-            }
-            .toggleStyle(.button)
-            .buttonStyle(.borderless)
-            .controlSize(.mini)
-            .font(TypeStyle.captionStrong)
-            .foregroundStyle(camera.autoExposure ? Color.accentColor : Color.textMuted)
-            .help("Meter the scene and expose for it, as a camera's automatic mode does")
-            Menu {
-                Picker("Metering", selection: Binding { camera.metering } set: { camera.metering = $0; commitEdit() }) {
-                    ForEach(MeteringMethod.allCases, id: \.self) { Text($0.label).tag($0) }
-                }
-                .pickerStyle(.inline)
-            } label: {
-                Text(camera.metering.label).font(TypeStyle.value)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.visible)
-            .fixedSize()
-            .disabled(!camera.autoExposure)
-            .help("Metering pattern")
         }
     }
 }
@@ -103,8 +71,10 @@ struct CharacteristicCurve: View {
                 .contentShape(Rectangle())
                 .gesture(drag(plot))
                 .onTapGesture(count: 2) {
-                    exposure = 0
-                    contrast = 1
+                    withAnimation(Motion.detent) {
+                        exposure = 0
+                        contrast = 1
+                    }
                     commitEdit()
                 }
                 .pointerStyle(anchor == nil ? .grabIdle : .grabActive)
@@ -188,7 +158,7 @@ struct CharacteristicCurve: View {
             }
         }
         if curves == nil {
-            ScopeLabel(text: "Reading the film's curves")
+            ScopeLabel(text: "Loading curves…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
@@ -379,11 +349,8 @@ private struct CurvePlot: Equatable {
                 if started { path.addLine(to: point) } else { path.move(to: point); started = true }
             }
             let color = Color.layer(channel)
-            // a soft halo under the line, drawn as a wide faint stroke (a blur filter costs far more)
-            context.stroke(path, with: .color(color.opacity(0.18)), style: StrokeStyle(lineWidth: 4.5, lineCap: .round, lineJoin: .round))
-            context.blendMode = .plusLighter
-            context.stroke(path, with: .color(color), style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-            context.blendMode = .normal
+            context.stroke(path, with: .color(color.opacity(0.92)),
+                           style: StrokeStyle(lineWidth: 1.4, lineCap: .round, lineJoin: .round))
         }
     }
 }

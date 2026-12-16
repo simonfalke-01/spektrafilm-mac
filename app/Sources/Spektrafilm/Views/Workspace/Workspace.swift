@@ -41,88 +41,115 @@ enum Tool: String, CaseIterable, Identifiable {
 /// Vertical strip of tools floating beside the panel.
 struct ToolStrip: View {
     @Bindable var session: PhotoSession
+    @State private var hovered: Tool?
+    @Namespace private var activeTool
 
     var body: some View {
         GlassEffectContainer {
             VStack(spacing: Space.xxs) {
                 ForEach(Tool.allCases) { tool in
+                    let isSelected = session.tool == tool
                     Button {
-                        withAnimation(Motion.fast) { session.tool = tool }
+                        if session.isCropping && tool != .develop { session.commitCrop() }
+                        withAnimation(Motion.detent) { session.tool = tool }
                     } label: {
                         Image(systemName: tool.symbol)
                             .font(.system(size: 13, weight: .medium))
                             .frame(width: Size.toolButton, height: Size.toolButton)
-                            .foregroundStyle(session.tool == tool ? Color.textPrimary : Color.textMuted)
+                            .foregroundStyle(isSelected ? Color.textPrimary : (hovered == tool ? Color.textPrimary.opacity(0.85) : Color.textMuted))
                             .background {
-                                if session.tool == tool {
-                                    Circle().fill(Color.controlHover)
+                                if isSelected {
+                                    Circle()
+                                        .fill(Color.controlHover)
+                                        .matchedGeometryEffect(id: "activeTool", in: activeTool)
+                                } else if hovered == tool {
+                                    Circle().fill(Color.controlHover.opacity(0.5))
                                 }
                             }
                             .contentShape(Circle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PressFeedbackStyle())
+                    .onHover { inside in hovered = inside ? tool : (hovered == tool ? nil : hovered) }
                     .help("\(tool.title) (⌘\(String(tool.shortcut.character)))")
                     .accessibilityLabel(tool.title)
-                    .accessibilityAddTraits(session.tool == tool ? .isSelected : [])
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
             .padding(Space.xxs)
             .glassEffect(.regular, in: Capsule())
         }
+        .sensoryFeedback(.selection, trigger: session.tool)
     }
 }
 
 /// The floating panel for the current tool.
 struct ToolPanel: View {
     @Bindable var session: PhotoSession
+    var width: CGFloat = Size.panelWidth
     @AppStorage("showsHistogram") private var showsHistogram = true
     @State private var scrollPosition = ScrollPosition()
+    @State private var menuHovered = false
 
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Text(session.tool.title)
+                Text(session.isCropping ? "Crop & Straighten" : session.tool.title)
                     .font(TypeStyle.panelTitle)
                 Spacer()
-                Menu {
-                    Button("Copy Settings") { session.copyLook() }
-                    Button("Paste Settings") { session.pasteLook() }
-                    Divider()
-                    Button("Reset \(session.tool.title)") { session.reset(tool: session.tool) }
-                    Button("Reset All Adjustments") { session.resetAll() }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .semibold))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                if !session.isCropping {
+                    Menu {
+                        Button("Copy Settings") { session.copyLook() }
+                        Button("Paste Settings") { session.pasteLook() }
+                        Divider()
+                        Button("Reset \(session.tool.title)") { session.reset(tool: session.tool) }
+                        Button("Reset All Adjustments") { session.resetAll() }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(menuHovered ? Color.textPrimary : Color.textSecondary)
+                            .frame(width: 24, height: 24)
+                            .background(menuHovered ? Color.controlHover : .clear, in: RoundedRectangle(cornerRadius: Radius.small))
+                            .contentShape(Rectangle())
+                    }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .onHover { menuHovered = $0 }
+                    .accessibilityLabel("More")
                 }
-                .menuStyle(.button)
-                .buttonStyle(.plain)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .accessibilityLabel("More")
             }
             .padding(.horizontal, Compact.cardPadding + 2)
             .frame(height: 36)
 
-            Rectangle().fill(Color.separator).frame(height: 1)
+            Rectangle().fill(Color.panelBorder).frame(height: 0.5)
 
             ScrollView {
                 PanelColumn(spacing: Compact.cardSpacing) {
-                    if session.tool.showsHistogram {
-                        AdjustmentCard(title: "Histogram", isExpanded: $showsHistogram) {
-                            HistogramGraph(histogram: session.histogram)
+                    if session.isCropping {
+                        CropInspectorPanel(session: session)
+                    } else {
+                        if session.tool.showsHistogram {
+                            AdjustmentCard(title: "Histogram", isExpanded: $showsHistogram) {
+                                HistogramGraph(
+                                    histogram: session.histogram,
+                                    showsShadowClipping: $session.showsShadowClipping,
+                                    showsHighlightClipping: $session.showsHighlightClipping,
+                                    onHoverShadows: { session.isPeekingShadowClipping = $0 },
+                                    onHoverHighlights: { session.isPeekingHighlightClipping = $0 }
+                                )
                                 .frame(height: Size.histogramHeight)
-                            CaptureLine(info: session.info)
+                                CaptureLine(info: session.info)
+                            }
                         }
-                    }
-                    switch session.tool {
-                    case .film: FilmPanel(session: session)
-                    case .print: PrintPanel(session: session)
-                    case .scan: ScanPanel(session: session)
-                    case .develop: DevelopPanel(session: session)
-                    case .looks: LooksPanel(session: session)
-                    case .science: SciencePanel(session: session)
+                        switch session.tool {
+                        case .film: FilmPanel(session: session)
+                        case .print: PrintPanel(session: session)
+                        case .scan: ScanPanel(session: session)
+                        case .develop: DevelopPanel(session: session)
+                        case .looks: LooksPanel(session: session)
+                        case .science: SciencePanel(session: session)
+                        }
                     }
                 }
                 .padding(Compact.cardSpacing + 2)
@@ -136,23 +163,14 @@ struct ToolPanel: View {
                 }
             }
 
-            Rectangle().fill(Color.separator).frame(height: 1)
-            HStack(spacing: Space.s) {
-                Toggle(isOn: $session.isSplitComparing) {
-                    Image(systemName: "square.split.2x1")
-                        .frame(maxWidth: .infinity)
-                }
-                .toggleStyle(.button)
-                .help("Compare with the original. Hold \\ to see the whole original.")
-                .accessibilityLabel("Compare")
-                ResetToolButton(session: session)
-            }
-            .controlSize(.regular)
-            .padding(Compact.cardSpacing + 2)
+            Rectangle().fill(Color.panelBorder).frame(height: 0.5)
+            ResetToolButton(session: session)
+                .controlSize(.regular)
+                .padding(Compact.cardSpacing + 2)
         }
-        .frame(width: Size.panelWidth)
+        .frame(width: width)
         .background(Color.panel, in: RoundedRectangle(cornerRadius: Radius.panel))
-        .overlay(RoundedRectangle(cornerRadius: Radius.panel).strokeBorder(Color.panelBorder))
+        .overlay(RoundedRectangle(cornerRadius: Radius.panel).strokeBorder(Color.panelBorder, lineWidth: 0.5))
         .environment(\.commitEdit, CommitAction(owner: ObjectIdentifier(session)) { [session] in session.commitNow(named: nil) })
         .environment(\.dragRange, DragRangeHint(owner: ObjectIdentifier(session)) { [session] ranges in session.dragRanges = ranges })
     }

@@ -123,16 +123,49 @@ struct AppCommands: Commands {
                 .keyboardShortcut("v", modifiers: [.command, .shift])
             Divider()
             Button("Reset \(session?.tool.title ?? "Tool")") { if let session { session.reset(tool: session.tool) } }
+                .keyboardShortcut("r", modifiers: [.command, .control])
                 .disabled(session.map { !$0.canReset(tool: $0.tool) } ?? true)
             Button("Reset All Adjustments") { session?.resetAll() }
                 .keyboardShortcut("r", modifiers: [.command, .option])
+                .disabled(session == nil)
         }
 
         CommandMenu("Image") {
+            Button(session?.isCropping == true ? "Done Cropping" : "Crop & Straighten") {
+                session?.toggleCrop()
+            }
+            .keyboardShortcut("k", modifiers: [.command, .option])
+            .disabled(session == nil)
+            Divider()
             Button("Rotate Left") { session?.rotate(clockwise: false) }
                 .keyboardShortcut("[")
             Button("Rotate Right") { session?.rotate(clockwise: true) }
                 .keyboardShortcut("]")
+            Button("Flip Horizontally") {
+                session?.flipHorizontal()
+            }
+            .keyboardShortcut("[", modifiers: [.command, .shift])
+            .disabled(session == nil)
+            Button("Flip Vertically") {
+                session?.flipVertical()
+            }
+            .keyboardShortcut("]", modifiers: [.command, .shift])
+            .disabled(session == nil)
+            Divider()
+            Picker("Source Input", selection: binding(\.sourceSettings.kind, default: .scene)) {
+                ForEach(SourceKind.allCases) { Text($0.label).tag($0) }
+            }
+            .disabled(session == nil)
+            Divider()
+            Button("Increase Film Exposure") { stepExposure(by: 1.0 / 6) }
+                .keyboardShortcut("=", modifiers: [.command, .option])
+                .disabled(session == nil)
+            Button("Decrease Film Exposure") { stepExposure(by: -1.0 / 6) }
+                .keyboardShortcut("-", modifiers: [.command, .option])
+                .disabled(session == nil)
+            Toggle("Auto Film Exposure", isOn: binding(\.cameraSettings.autoExposure, default: false))
+                .keyboardShortcut("a", modifiers: [.command, .option])
+                .disabled(session == nil)
             Divider()
             Button("Next Film") { step(film: 1) }
                 .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
@@ -163,6 +196,7 @@ struct AppCommands: Commands {
         CommandMenu("Tools") {
             ForEach(Tool.allCases) { tool in
                 Button {
+                    if let session, session.isCropping, tool != .develop { session.commitCrop() }
                     session?.tool = tool
                     session?.showsPanel = true
                 } label: {
@@ -177,6 +211,11 @@ struct AppCommands: Commands {
             Button("Zoom Out") { session?.zoom(.zoomOut) }.keyboardShortcut("-")
             Button("Zoom to Fit") { session?.zoom(.fit) }.keyboardShortcut("0")
             Button("Actual Pixels") { session?.zoom(.actualPixels) }.keyboardShortcut("0", modifiers: [.command, .option])
+            Button("Switch Between Fit and Actual Pixels") {
+                if let session { session.zoom(session.isFitting ? .actualPixels : .fit) }
+            }
+            .keyboardShortcut("z", modifiers: [.command, .option])
+            .disabled(session == nil)
             Divider()
             Toggle("Split Comparison", isOn: binding(\.isSplitComparing, default: false))
                 .keyboardShortcut("c", modifiers: [.command, .option])
@@ -186,6 +225,8 @@ struct AppCommands: Commands {
             Toggle("Show Clipping", isOn: binding(\.showsClipping, default: false))
                 .keyboardShortcut("j", modifiers: [.command, .option])
             Toggle("Show Print Border", isOn: binding(\.showsPrintBorder, default: false))
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+                .disabled(session == nil)
             Picker("Surround", selection: binding(\.surround, default: .dark)) {
                 ForEach(Surround.allCases) { Text($0.label).tag($0) }
             }
@@ -195,6 +236,13 @@ struct AppCommands: Commands {
 
     private func binding<Value>(_ path: ReferenceWritableKeyPath<PhotoSession, Value>, default fallback: Value) -> Binding<Value> {
         Binding { session?[keyPath: path] ?? fallback } set: { session?[keyPath: path] = $0 }
+    }
+
+    private func stepExposure(by stops: Double) {
+        guard let session else { return }
+        let exposure = session.exposureBinding
+        exposure.wrappedValue = min(max(exposure.wrappedValue + stops, -5), 5)
+        session.commitNow(named: "Change Film Exposure")
     }
 
     private func step(paper offset: Int) {
@@ -215,11 +263,17 @@ struct AppCommands: Commands {
 struct SettingsView: View {
     var body: some View {
         TabView {
-            Tab("General", systemImage: "gearshape") { GeneralSettings() }
-            Tab("Lightroom", systemImage: "camera.aperture") { LightroomSettings() }
+            Tab("General", systemImage: "gearshape") {
+                GeneralSettings()
+                    .frame(width: 500)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Tab("Lightroom", systemImage: "camera.aperture") {
+                LightroomSettings()
+                    .frame(width: 500)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .frame(width: 520)
-        .scenePadding()
     }
 }
 
@@ -230,45 +284,156 @@ private struct GeneralSettings: View {
 
     var body: some View {
         Form {
-            Picker("Default look", selection: $looks.defaultLookID) {
-                Text("None").tag(UUID?.none)
-                if !looks.looks.isEmpty { Divider() }
-                ForEach(looks.looks) { Text($0.name).tag(Optional($0.id)) }
+            Section("Workspace") {
+                Picker("Default Look", selection: $looks.defaultLookID) {
+                    Text("None").tag(UUID?.none)
+                    if !looks.looks.isEmpty { Divider() }
+                    ForEach(looks.looks) { Text($0.name).tag(Optional($0.id)) }
+                }
+                Picker("Surround", selection: $surround) {
+                    ForEach(Surround.allCases) { Text($0.label).tag($0) }
+                }
             }
-            Toggle("Use full spectral integration", isOn: $exact)
-            Picker("Surround", selection: $surround) {
-                ForEach(Surround.allCases) { Text($0.label).tag($0) }
+            Section {
+                Toggle("Use full spectral integration", isOn: $exact)
+            } header: {
+                Text("Rendering")
+            } footer: {
+                Text("Uses direct spectral calculation for the enlarger and scanner in final renders.")
+                    .foregroundStyle(Color.textMuted)
             }
         }
         .formStyle(.grouped)
+        .scrollDisabled(true)
     }
 }
 
 private struct LightroomSettings: View {
     @AppStorage("lightroom.prefersRaw") private var prefersRaw = true
     @State private var presetTarget: String?
+    @State private var pluginInstalled = false
+    @State private var pluginReady = false
+    @State private var scratchCatalog: URL?
+    @State private var installationMessage: String?
+    @State private var installationError: String?
+    @AppStorage("postRenderMode") private var postRenderMode = PostRenderMode.automatic
+
+    private var canSelectLightroom: Bool {
+        pluginInstalled && scratchCatalog != nil
+    }
+
+    private var postDevelopFooter: String {
+        if let installationMessage {
+            return installationMessage
+        }
+        let base = "Automatic uses Lightroom Classic when the render catalog is connected, and Native otherwise."
+        if !canSelectLightroom {
+            return "\(base) Install the render plug-in and create a Lightroom Classic catalog named Spektrafilm Render inside the Render folder to enable Lightroom Classic rendering."
+        }
+        return base
+    }
 
     var body: some View {
         Form {
             Section {
-                LabeledContent("Edit In entry") {
-                    if let presetTarget {
-                        Label("Installed", systemImage: "checkmark.circle.fill").foregroundStyle(.green).help("Opens \(presetTarget)")
-                    } else {
-                        Text("Not installed").foregroundStyle(Color.textMuted)
+                Picker("Renderer", selection: $postRenderMode) {
+                    ForEach(PostRenderMode.allCases) { mode in
+                        Text(mode.label)
+                            .tag(mode)
+                            .disabled(mode == .lightroom && !canSelectLightroom)
+                    }
+                }
+                LabeledContent("Render Plug-in") {
+                    HStack(spacing: Space.s) {
+                        SettingsStatusBadge(
+                            text: pluginInstalled ? "Installed" : "Not installed",
+                            isPositive: pluginInstalled
+                        )
+                        Button(pluginInstalled ? "Reinstall" : "Install") {
+                            do {
+                                try LightroomPostRenderer.installPlugin()
+                                refreshStatus()
+                                installationError = nil
+                                installationMessage = "Render plug-in installed. Reopen Lightroom Classic to load it."
+                            } catch {
+                                installationMessage = nil
+                                installationError = error.localizedDescription
+                            }
+                        }
+                    }
+                }
+                LabeledContent("Render Catalog") {
+                    HStack(spacing: Space.s) {
+                        SettingsStatusBadge(
+                            text: pluginReady ? "Connected" : (scratchCatalog != nil ? "Idle" : "Setup required"),
+                            isPositive: pluginReady
+                        )
+                        if let catalog = scratchCatalog {
+                            Button("Open") { NSWorkspace.shared.open(catalog) }
+                        } else {
+                            Button("Show Folder") {
+                                Self.revealExisting(LightroomPostRenderer.folder)
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Post-Develop")
+            } footer: {
+                if let installationError {
+                    Text(installationError).foregroundStyle(.red)
+                } else {
+                    Text(postDevelopFooter).foregroundStyle(Color.textMuted)
+                }
+            }
+
+            Section {
+                LabeledContent("External Editor Preset") {
+                    HStack(spacing: Space.s) {
+                        SettingsStatusBadge(
+                            text: presetTarget != nil ? "Installed" : "Not installed",
+                            isPositive: presetTarget != nil
+                        )
+                        .help(presetTarget.map { "Opens \($0)" } ?? "")
+                        Button("Show Folder") {
+                            Self.revealExisting(Lightroom.presetFile)
+                        }
                     }
                 }
                 Toggle("Start from the original RAW", isOn: $prefersRaw)
+            } header: {
+                Text("Edit In Lightroom")
             } footer: {
-                Text("Photo > Edit In > Spektrafilm in Lightroom Classic sends a 16-bit ProPhoto TIFF. With this on, the app develops the original RAW instead and saves the result back to that TIFF.")
+                Text("Edit In sends a 16-bit ProPhoto TIFF. With RAW enabled, Spektrafilm develops the original file and saves back to that TIFF.")
                     .foregroundStyle(Color.textMuted)
-            }
-            Section {
-                Button("Show Presets Folder in Finder") { NSWorkspace.shared.activateFileViewerSelecting([Lightroom.presetFile]) }
             }
         }
         .formStyle(.grouped)
-        .task { presetTarget = Self.readPresetTarget() }
+        .scrollDisabled(true)
+        .task { refreshStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshStatus()
+        }
+    }
+
+    private func refreshStatus() {
+        presetTarget = Self.readPresetTarget()
+        pluginInstalled = LightroomPostRenderer.pluginInstalled
+        scratchCatalog = LightroomPostRenderer.scratchCatalog
+        pluginReady = LightroomPostRenderer.isReady
+        if postRenderMode == .lightroom && !canSelectLightroom {
+            postRenderMode = .automatic
+        }
+    }
+
+    private static func revealExisting(_ url: URL) {
+        var current = url
+        while !FileManager.default.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent == current { break }
+            current = parent
+        }
+        NSWorkspace.shared.activateFileViewerSelecting([current])
     }
 
     private static func readPresetTarget() -> String? {
@@ -276,6 +441,23 @@ private struct LightroomSettings: View {
               let range = text.range(of: #"externalEditorFullPath = "([^"]+)""#, options: .regularExpression)
         else { return nil }
         return String(text[range]).components(separatedBy: "\"").dropFirst().first
+    }
+}
+
+private struct SettingsStatusBadge: View {
+    let text: String
+    let isPositive: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            if isPositive {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.green)
+            }
+            Text(text)
+                .foregroundStyle(Color.textMuted)
+        }
     }
 }
 
@@ -297,8 +479,7 @@ enum PhotoDocument {
     }
 
     static func makeSession(file: URL) -> PhotoSession {
-        let catalogData = (try? Data(contentsOf: Bundle.main.resourceURL!.appendingPathComponent("catalog.json"))) ?? Data()
-        let catalog = (try? JSONDecoder().decode(Catalog.self, from: catalogData)) ?? Catalog(films: [], papers: [], diffusionFilters: [])
+        let catalog = Catalog.bundled
         let stem = file.deletingPathExtension().lastPathComponent
         let original = stem.replacingOccurrences(of: #"-Edit(-[0-9]+)?$"#, with:"", options:[.regularExpression,.caseInsensitive])
         let lightroom = ["tiff","tif"].contains(file.pathExtension.lowercased()) && original != stem

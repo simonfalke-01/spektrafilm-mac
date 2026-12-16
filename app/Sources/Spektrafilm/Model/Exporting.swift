@@ -163,13 +163,13 @@ extension PhotoSession {
         }
     }
 
-    /// The exported image's size, after rotation and the scan resolution.
+    /// The exported image's size after framing and scan resolution.
     var exportPixelSize: String? {
-        guard let width = info.pixelWidth, let height = info.pixelHeight else { return nil }
+        guard let size = original?.size else { return nil }
         let factor = scanSettings.resolution.rawValue
-        var size = (Int((Double(width) * factor).rounded()), Int((Double(height) * factor).rounded()))
-        if sourceSettings.quarterTurns % 2 == 1 { size = (size.1, size.0) }
-        return "\(size.0.formatted()) × \(size.1.formatted()) pixels"
+        let width = Int((size.width * factor).rounded())
+        let height = Int((size.height * factor).rounded())
+        return "\(width.formatted()) × \(height.formatted()) pixels"
     }
 
     private func write(to url: URL, settings: ExportSettings, title: String, metadataSource: URL? = nil,

@@ -17,24 +17,23 @@ enum Radius {
     static let medium: CGFloat = 8
     static let tile: CGFloat = 4
     static let control: CGFloat = 5
-    static let card: CGFloat = 9
-    static let panel: CGFloat = 14
+    static let card: CGFloat = 8
+    static let panel: CGFloat = 16
 }
 
 enum Size {
-    /// Fixed. Content adapts to the column, never the reverse.
-    static let inspectorWidth: CGFloat = 340
-    static let panelWidth: CGFloat = 292
+    /// Fixed minimum/default panel width; user can resize up to panelMaxWidth.
+    static let panelWidth: CGFloat = 336
+    static let panelMinWidth: CGFloat = 336
+    static let panelMaxWidth: CGFloat = 480
     static let panelInset: CGFloat = 8
     static let toolButton: CGFloat = 30
-    static let inspectorPadding: CGFloat = 16
     static let labelColumn: CGFloat = 92
-    static let valueColumn: CGFloat = 68
+    static let valueColumn: CGFloat = 56
     static let fieldHeight: CGFloat = 22
-    static let histogramHeight: CGFloat = 56
+    static let histogramHeight: CGFloat = 84
     static let sliderTrack: CGFloat = 4
     static let sliderThumb: CGFloat = 14
-    static let sliderHitHeight: CGFloat = 22
     static let thumbnailHeight: CGFloat = 64
     static let selectionRing: CGFloat = 2
     static let selectionGap: CGFloat = 2
@@ -42,7 +41,9 @@ enum Size {
 }
 
 enum Motion {
+    static let tactile = Animation.timingCurve(0.2, 0, 0, 1, duration: 0.09)
     static let fast = Animation.timingCurve(0.2, 0, 0, 1, duration: 0.12)
+    static let detent = Animation.spring(duration: 0.16, bounce: 0.0)
     static let normal = Animation.timingCurve(0.2, 0, 0, 1, duration: 0.18)
     static let enter = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.22)
 }
@@ -55,6 +56,10 @@ extension Color {
     static let support = Color(nsColor: .dynamic(light: 0.93, dark: 0.155))
     static let sliderTrack = Color(nsColor: .dynamic(light: 0.0, dark: 1.0, alpha: 0.16))
     static let sliderThumb = Color(nsColor: .dynamic(light: 1.0, dark: 0.92))
+    static let trackBorder = Color(nsColor: .dynamic(light: 0.0, lightAlpha: 0.14, dark: 0.0, darkAlpha: 0.42))
+    static let thumbBorder = Color(nsColor: .dynamic(light: 0.0, lightAlpha: 0.22, dark: 0.0, darkAlpha: 0.45))
+    static let segmentBorder = Color(nsColor: .dynamic(light: 0.0, lightAlpha: 0.10, dark: 1.0, darkAlpha: 0.10))
+    static let wheelCenter = Color(nsColor: .dynamic(light: 0.50, dark: 0.42))
     static let thumbnailPlaceholder = Color(nsColor: .dynamic(light: 0.80, dark: 0.22))
     /// Resting fill for scrubbable fields, distinct from the inspector plane.
     static let control = Color(nsColor: .dynamic(light: 0.0, dark: 1.0, alpha: 0.07))
@@ -80,7 +85,7 @@ extension Color {
     static let separator = Color(nsColor: .separatorColor)
     static let textSecondary = Color(nsColor: .dynamic(light: 0.0, dark: 1.0, alpha: 0.62))
     /// The raised thumb of a segmented choice.
-    static let segmentSelected = Color(nsColor: .dynamic(light: 1.0, dark: 0.38))
+    static let segmentSelected = Color(nsColor: .dynamic(light: 1.0, dark: 0.30))
 
     // Instruments: plots and specimens that are also controls.
     /// The recessed glass an instrument is drawn on.
@@ -103,9 +108,13 @@ extension Color {
 
 extension NSColor {
     static func dynamic(light: CGFloat, dark: CGFloat, alpha: CGFloat = 1) -> NSColor {
+        dynamic(light: light, lightAlpha: alpha, dark: dark, darkAlpha: alpha)
+    }
+
+    static func dynamic(light: CGFloat, lightAlpha: CGFloat, dark: CGFloat, darkAlpha: CGFloat) -> NSColor {
         NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-            return NSColor(white: isDark ? dark : light, alpha: alpha)
+            return NSColor(white: isDark ? dark : light, alpha: isDark ? darkAlpha : lightAlpha)
         }
     }
 }

@@ -9,6 +9,39 @@ private extension RGBValue { var values: [Double] { [r,g,b] } }
 private extension PairValue { var values: [Double] { [first,second] } }
 private extension KneeValue { var values: [Double] { [threshold, max(limit,threshold+0.0001), max(power,0.001)] } }
 
+private extension BaseTuning {
+    var native: Parameters.BaseDensity {
+        var b = Parameters().filmRender.base
+        b.active = on
+        b.scale = scale
+        b.cyan = cyan
+        b.magenta = magenta
+        b.yellow = yellow
+        b.tilt = tilt
+        return b
+    }
+}
+
+private extension Chemistry {
+    func applied(to morph: Parameters.PrintCurvesMorph) -> Parameters.PrintCurvesMorph {
+        var m = morph
+        m.active = on
+        m.gammaFactor = gamma
+        m.gammaFactorFast = fastLayer
+        m.gammaFactorSlow = slowLayers
+        m.gammaFactorRed = channelGamma.r
+        m.gammaFactorGreen = channelGamma.g
+        m.gammaFactorBlue = channelGamma.b
+        m.developerExhaustion = exhaustion
+        return m
+    }
+}
+
+extension PrintSettings {
+    /// `enlarger.illuminant` for the lamp: a named source, or `BB<kelvin>`.
+    var illuminant: String { lamp == .blackBody ? "BB\(Int(lampKelvin.rounded()))" : lamp.rawValue }
+}
+
 private extension DiffusionSettings {
     var native: Parameters.DiffusionFilter {
         var d = Parameters().camera.diffusionFilter
@@ -28,19 +61,36 @@ private extension DiffusionSettings {
 }
 
 extension Look {
+    /// The engine's parameters for this look, and for `source`, the photo it's on: a film scan is
+    /// converted (`workflow.route` through `convert-film`).
     func parameters(for pipeline: FilmPipeline, exact: Bool, preview: Bool = false,
-                    output: ColorSpaceOption = .displayP3, linear: Bool = false) throws -> Parameters {
+                    output: ColorSpaceOption = .displayP3, linear: Bool = false,
+                    source: SourceSettings = SourceSettings()) throws -> Parameters {
         var p = Parameters()
         p.io.inputColorSpace = "ITU-R BT.2020"
         p.io.inputCctfDecoding = false
         p.io.outputColorSpace = output.rawValue
         p.io.outputCctfEncoding = !linear
-        p.io.scanFilm = pipeline.film.info.type == .positive || scan.scansNegative
+        let scansFilm = pipeline.film.info.type == .positive || scan.scansNegative
+        if source.kind == .scene {
+            p.workflow.route = scansFilm ? "input > film > scan" : "input > film > print > scan"
+        } else {
+            // A slide can't be printed: its scan is inverted to the slide itself.
+            p.workflow.route = source.kind == .negativePrinted && pipeline.film.info.type == .positive
+                ? SourceKind.negativeScanned.route : source.kind.route
+            p.filmRender.convert.scanIlluminant = source.filmScan.light.rawValue
+            p.filmRender.convert.exposureCompensationEv = source.filmScan.exposureEV
+            p.filmRender.convert.calibration = source.filmScan.calibration
+        }
+        p.io.scanFilm = !p.workflow.route.contains(" > print > ")
         p.io.inputGamutCompress.active = camera.inputGamutOn
         p.io.inputGamutCompress.algorithm = camera.inputGamutAlgorithm.rawValue
+        p.io.inputGamutCompress.boundary = camera.inputGamutBoundary.rawValue
+        p.io.inputGamutCompress.hullDetail = camera.inputGamutHullDetail
         p.io.inputGamutCompress.knee = camera.inputGamutKnee.values
         p.io.outputGamutCompress.algorithm = scan.outputGamut.rawValue
         p.io.outputGamutCompress.knee = scan.outputGamutKnee.values
+        p.io.outputGamutCompress.lightnessCompression = scan.outputLightnessOn ? scan.outputLightnessKnee.values : nil
         p.settings.rgbToRawMethod = camera.spectralMethod.rawValue
         p.settings.applyHanatos2025AdaptationWindow = camera.adaptationWindow
         p.settings.applyHanatos2025AdaptationSurface = camera.adaptationSurface
@@ -54,19 +104,28 @@ extension Look {
         p.camera.lensBlurUm = camera.lensBlurUM
         p.camera.filmFormatMm = camera.formatMM
         p.camera.diffusionFilter = camera.diffusion.native
+        p.camera.colorFilter = camera.colorFilter.rawValue
+        // Before the digest: the neutral print filters are the lamp's.
+        p.enlarger.illuminant = print.illuminant
         try p.digest(film: pipeline.film, paper: pipeline.paper)
-        p.filmRender.densityCurveGamma = film.gamma
+        p.filmRender.chemistry = film.chemistry.applied(to: p.filmRender.chemistry)
+        p.filmRender.base = film.base.native
+        p.printRender.base = print.base.native
         let g = film.grain
         var grain = p.filmRender.grain
         grain.active = g.on
         grain.sublayersActive = g.sublayers
         grain.particleAreaUm2 = g.particleArea
         grain.particleScale = g.particleScale.values
-        grain.particleScaleLayers = g.sublayerScale.values
-        grain.densityMin = g.densityMin.values
-        grain.uniformity = g.uniformity.values
-        grain.blur = g.blur
-        grain.blurDyeCloudsUm = g.dyeCloudBlurUM
+        // Left alone, these keep what the engine's presets gave the stock.
+        if let v = g.sublayerScale { grain.particleScaleLayers = v.values }
+        if let v = g.densityMin { grain.densityMin = v.values }
+        if let v = g.uniformity { grain.uniformity = v.values }
+        if let v = g.blur { grain.blur = v }
+        if let v = g.dyeCloudBlurUM { grain.blurDyeCloudsUm = v }
+        if let v = g.rmsGranularity { grain.rmsGranularity = v.values }
+        grain.multUsmSigma = g.sharpenSigma
+        grain.multUsmAmount = g.sharpenAmount
         grain.microStructure = g.microStructure.values
         p.filmRender.grain = grain
         let h = film.halation
@@ -95,6 +154,10 @@ extension Look {
         dir.inhibitionSamelayer = c.sameLayer
         dir.inhibitionInterlayer = c.interLayer
         dir.diffusionSizeUm = c.diffusionUM
+        dir.diffusionTailUm = c.diffusionTailUM
+        dir.diffusionTailWeight = c.diffusionTailWeight
+        dir.langmuirDonorKRgb = c.donorSaturation.values
+        dir.langmuirReceiverKRgb = c.receiverSaturation.values
         if let v = c.gammaSameLayer { dir.gammaSamelayerRgb = v.values }
         if let v = c.redToGreenBlue { dir.gammaInterlayerRToGb = v.values }
         if let v = c.greenToRedBlue { dir.gammaInterlayerGToRb = v.values }
@@ -109,17 +172,7 @@ extension Look {
         p.enlarger.preflashMFilterShift = -print.preflashM
         p.enlarger.lensBlur = print.lensBlur
         p.enlarger.diffusionFilter = print.diffusion.native
-        let chem = print.chemistry
-        var morph = p.printRender.densityCurvesMorph
-        morph.active = chem.on
-        morph.gammaFactor = chem.gamma
-        morph.gammaFactorFast = chem.fastLayer
-        morph.gammaFactorSlow = chem.slowLayers
-        morph.gammaFactorRed = chem.channelGamma.r
-        morph.gammaFactorGreen = chem.channelGamma.g
-        morph.gammaFactorBlue = chem.channelGamma.b
-        morph.developerExhaustion = chem.exhaustion
-        p.printRender.densityCurvesMorph = morph
+        p.printRender.densityCurvesMorph = print.chemistry.applied(to: p.printRender.densityCurvesMorph)
         p.printRender.glare.active = print.glare.on
         p.printRender.glare.percent = print.glare.amount
         p.printRender.glare.roughness = print.glare.roughness

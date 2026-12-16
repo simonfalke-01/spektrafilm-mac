@@ -8,35 +8,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_160",
@@ -46,35 +18,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 160,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_400",
@@ -84,35 +28,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_400nc",
@@ -122,35 +38,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_400vc",
@@ -160,35 +48,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_800",
@@ -198,35 +58,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 800,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_800_push1",
@@ -236,35 +68,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 800,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_800_push2",
@@ -274,35 +78,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 800,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_gold_200",
@@ -312,35 +88,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 200,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_ultramax_400",
@@ -350,35 +98,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_kodacolor_100",
@@ -388,35 +108,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_aerocolor_2460",
@@ -426,35 +118,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_vision3_50d",
@@ -464,35 +128,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_vision3_250d",
@@ -502,35 +138,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_verita_200d",
@@ -540,35 +148,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_vision3_200t",
@@ -578,35 +158,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_vision3_500t",
@@ -616,35 +168,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_exr_100t",
@@ -654,35 +178,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_pro_160ns",
@@ -692,35 +188,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 160,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_pro_160s",
@@ -730,35 +198,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 160,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_pro_160c",
@@ -768,35 +208,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 160,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_pro_400h",
@@ -806,35 +218,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_pro_800z",
@@ -844,35 +228,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 800,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_c200",
@@ -882,35 +238,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 200,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_superia_200",
@@ -920,35 +248,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 200,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_reala_100",
@@ -958,35 +258,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_reala_ace",
@@ -996,35 +268,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_xtra_400",
@@ -1034,35 +278,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_true_definition_400",
@@ -1072,35 +288,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_superia_1600",
@@ -1110,35 +298,7 @@
    "use": "still",
    "targetPrint": "fujifilm_crystal_archive_typeii",
    "speed": 1600,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_f64d",
@@ -1148,35 +308,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_250d",
@@ -1186,35 +318,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_vivid_250d",
@@ -1224,35 +328,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_reala_500d",
@@ -1262,35 +338,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_vivid_160",
@@ -1300,35 +348,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_250",
@@ -1338,35 +358,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_400",
@@ -1376,35 +368,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_500",
@@ -1414,35 +378,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_vivid_500",
@@ -1452,35 +388,7 @@
    "use": "cine",
    "targetPrint": "kodak_2383",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     50.0,
-     50.0,
-     50.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "agfa_portrait_xps_160",
@@ -1490,35 +398,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 160,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "konica_professional_160",
@@ -1528,35 +408,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 160,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "cinestill_400d",
@@ -1566,35 +418,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.3,
-     0.1,
-     0.015
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "cinestill_800t",
@@ -1604,35 +428,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 800,
-   "defaults": {
-    "halationStrength": [
-     0.3,
-     0.1,
-     0.015
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "lomography_color_100",
@@ -1642,35 +438,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "lomography_lomochrome_metropolis",
@@ -1680,35 +448,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "lomography_lomochrome_turquoise",
@@ -1718,35 +458,7 @@
    "use": "still",
    "targetPrint": "kodak_portra_endura",
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.336,
-     0.319,
-     0.273
-    ],
-    "couplerRToGB": [
-     0.353,
-     0.302
-    ],
-    "couplerGToRB": [
-     0.154,
-     0.353
-    ],
-    "couplerBToRG": [
-     0.168,
-     0.226
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_ektachrome_100",
@@ -1756,35 +468,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_kodachrome_25",
@@ -1794,35 +478,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 25,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_kodachrome_64",
@@ -1832,35 +488,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 64,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_kodachrome_200",
@@ -1870,35 +498,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 200,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "kodak_aerochrome_1443",
@@ -1908,35 +508,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_velvia_50",
@@ -1946,35 +518,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 50,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_velvia_100",
@@ -1984,35 +528,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.108,
-     0.072,
-     0.054
-    ],
-    "couplerRToGB": [
-     0.108,
-     0.054
-    ],
-    "couplerGToRB": [
-     0.072,
-     0.054
-    ],
-    "couplerBToRG": [
-     0.054,
-     0.054
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_velvia_100f",
@@ -2022,35 +538,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_provia_100f",
@@ -2060,35 +548,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.156,
-     0.104,
-     0.078
-    ],
-    "couplerRToGB": [
-     0.156,
-     0.078
-    ],
-    "couplerGToRB": [
-     0.104,
-     0.078
-    ],
-    "couplerBToRG": [
-     0.078,
-     0.078
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_provia_400f",
@@ -2098,35 +558,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_provia_400x",
@@ -2136,35 +568,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_astia_100f",
@@ -2174,35 +578,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_sensia_100",
@@ -2212,35 +588,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_sensia_200",
@@ -2250,35 +598,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 200,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_sensia_400",
@@ -2288,35 +608,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 400,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_64t_type_ii",
@@ -2326,35 +618,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 64,
-   "defaults": {
-    "halationStrength": [
-     0.015,
-     0.005,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "agfa_agfachrome_50",
@@ -2364,35 +628,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 50,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "agfa_agfachrome_100",
@@ -2402,35 +638,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 100,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "agfa_agfachrome_200",
@@ -2440,35 +648,7 @@
    "use": "still",
    "targetPrint": null,
    "speed": 200,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
   },
   {
    "id": "fotufilm_infrared_color",
@@ -2478,35 +658,27 @@
    "use": "still",
    "targetPrint": null,
    "speed": null,
-   "defaults": {
-    "halationStrength": [
-     0.08,
-     0.02,
-     0.0
-    ],
-    "halationFirstSigma": [
-     65.0,
-     65.0,
-     65.0
-    ],
-    "couplerGammaSame": [
-     0.12,
-     0.08,
-     0.06
-    ],
-    "couplerRToGB": [
-     0.12,
-     0.06
-    ],
-    "couplerGToRB": [
-     0.08,
-     0.06
-    ],
-    "couplerBToRG": [
-     0.06,
-     0.06
-    ]
-   }
+   "channelModel": "color"
+  },
+  {
+   "id": "kodak_doublex",
+   "name": "Kodak Double-X 5222",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": "kodak_2302",
+   "speed": 250,
+   "channelModel": "bw"
+  },
+  {
+   "id": "kodak_trix",
+   "name": "Kodak Tri-X Reversal 7266",
+   "type": "positive",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": null,
+   "speed": 200,
+   "channelModel": "bw"
   }
  ],
  "papers": [
@@ -2517,7 +689,8 @@
    "support": "paper",
    "use": "still",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "kodak_ektacolor_edge",
@@ -2526,7 +699,8 @@
    "support": "paper",
    "use": "still",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "kodak_supra_endura",
@@ -2535,7 +709,8 @@
    "support": "paper",
    "use": "still",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "kodak_portra_endura",
@@ -2544,7 +719,8 @@
    "support": "paper",
    "use": "still",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "kodak_ultra_endura",
@@ -2553,7 +729,8 @@
    "support": "paper",
    "use": "still",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_crystal_archive_typeii",
@@ -2562,7 +739,8 @@
    "support": "paper",
    "use": "still",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "kodak_2383",
@@ -2571,7 +749,8 @@
    "support": "film",
    "use": "cine",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "kodak_2393",
@@ -2580,7 +759,8 @@
    "support": "film",
    "use": "cine",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_cp_3513di",
@@ -2589,7 +769,8 @@
    "support": "film",
    "use": "cine",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_cp_3514di",
@@ -2598,7 +779,8 @@
    "support": "film",
    "use": "cine",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_cp_3521xd",
@@ -2607,7 +789,8 @@
    "support": "film",
    "use": "cine",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "fujifilm_eterna_cp_3523xd",
@@ -2616,7 +799,8 @@
    "support": "film",
    "use": "cine",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
   },
   {
    "id": "agfa_print_cp30",
@@ -2625,7 +809,18 @@
    "support": "film",
    "use": "cine",
    "targetPrint": null,
-   "speed": null
+   "speed": null,
+   "channelModel": "color"
+  },
+  {
+   "id": "kodak_2302",
+   "name": "Kodak Print Film 2302",
+   "type": "negative",
+   "support": "film",
+   "use": "cine",
+   "targetPrint": null,
+   "speed": null,
+   "channelModel": "bw"
   }
  ],
  "diffusionFilters": [

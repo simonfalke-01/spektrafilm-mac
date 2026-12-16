@@ -63,7 +63,7 @@ final class LooksStore {
     }()
 
     private init() {
-        if let data = try? Data(contentsOf: fileURL), let decoded = try? JSONDecoder().decode([SavedLook].self, from: data) {
+        if let data = try? Data(contentsOf: fileURL), let decoded = try? LookMigration.savedLooks(from: data) {
             looks = decoded
         }
         defaultLookID = UserDefaults.standard.string(forKey: "defaultLookID").flatMap(UUID.init(uuidString:))

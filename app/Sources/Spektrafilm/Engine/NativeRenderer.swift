@@ -4,6 +4,8 @@ import SpektraEngine
 
 struct OpenedSource: Sendable {
     let original: CGImage
+    let uncropped: CGImage
+    let uncroppedSize: CGSize
     let highlights: [CGPoint]
     let lens: LensInfo?
 }
@@ -15,10 +17,24 @@ actor NativeRenderer {
     private var selection: [String] = []
     private var full: RGBImage?
     private var preview: RGBImage?
+    private var uncroppedProxy: RGBImage?
     private var small: RGBImage?
-    private var meters: [MeteringMethod:Double] = [:]
+    private var decodedLinear: CIImage?
+    private var decodedDisplay: CIImage?
+    private var cachedLens: LensInfo?
+    private var cachedUncropped: CGImage?
+    private var cachedUncroppedSize: CGSize = .zero
     private var settings: SourceSettings?
     private var openedURL: URL?
+    /// The long side of the transformed frame over the decoded photo's: crops magnify the film.
+    private var frameFraction = 1.0
+    private struct PostPreviewKey: Equatable {
+        let look: Look
+        let source: SourceSettings
+        let exact: Bool
+    }
+    private var postPreview: (key: PostPreviewKey, image: RGBImage)?
+    private var postFullCache: (key: PostPreviewKey, image: RGBImage)?
 
     private func selected(_ look: Look) throws -> FilmPipeline {
         if engine == nil { engine = try FilmPipeline() }
@@ -45,53 +61,185 @@ actor NativeRenderer {
         try Task.checkCancellation()
         let pipe = try selected(Look())
         let lens = url.isRawImage ? NativeLens.info(url) : nil
-        let image = try source.decode(url, lens: lens, gpu: pipe.gpu)
+        let decoded = try source.decode(url, lens: lens, gpu: pipe.gpu)
+        let image = source.framed(decoded)
         try Task.checkCancellation()
         let frame = RGBImage(rendering: image)
         let proxy = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1440))
+        let uncroppedSmall = RGBImage(rendering: RGBImage.scaledDown(decoded, maxPixels: 1440))
         let thumb = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 256))
         // the original as the RAW is normally seen, not the engine's flat linear input
-        let shown = url.isRawImage ? try source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: true) : image
+        let shownUncropped = url.isRawImage
+            ? try source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: true) : decoded
+        let shown = source.framed(shownUncropped)
         try Task.checkCancellation()
         let context = CIContext()
         guard let original = context.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
         else { throw PipelineError.invalid("Could not display the original photo.") }
-        let color = try Tables.load().colourSpaces["ITU-R BT.2020"]!
-        let readings = Dictionary(uniqueKeysWithValues: MeteringMethod.allCases.map {
-            ($0, autoExposureEV(of: thumb, colourSpace: color, cctfDecoding: false, method: $0.rawValue))
-        })
+        let uncroppedCI = RGBImage.scaledDown(shownUncropped, maxPixels: 2048)
+        guard let uncropped = context.createCGImage(uncroppedCI, from: uncroppedCI.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
+        else { throw PipelineError.invalid("Could not prepare the uncropped photo.") }
         try Task.checkCancellation()
         full = frame
         preview = proxy
+        uncroppedProxy = uncroppedSmall
+        decodedLinear = decoded
+        decodedDisplay = shownUncropped
+        cachedLens = lens
+        cachedUncropped = uncropped
+        cachedUncroppedSize = decoded.extent.size
+        postPreview = nil
+        postFullCache = nil
         small = thumb
-        meters = readings
         settings = source
         openedURL = url
-        return OpenedSource(original: original, highlights: thumb.brightSpots, lens: lens)
+        frameFraction = max(image.extent.width, image.extent.height) / max(decoded.extent.width, decoded.extent.height)
+        return OpenedSource(original: original, uncropped: uncropped, uncroppedSize: decoded.extent.size, highlights: thumb.brightSpots, lens: lens)
+    }
+
+    /// Fast geometric re-framing (rotate, flip, crop, straighten) reusing the already-decoded RAW image.
+    func reframe(_ source: SourceSettings) throws -> OpenedSource {
+        try Task.checkCancellation()
+        guard let decoded = decodedLinear, let shownUncropped = decodedDisplay, let uncropped = cachedUncropped else {
+            guard let openedURL else { throw PipelineError.invalid("Open a photo first.") }
+            return try open(openedURL, source: source)
+        }
+        let old = settings
+        let pureQuarterTurn = old != nil && old?.transform == source.transform && old?.quarterTurns != source.quarterTurns
+        let deltaTurns = pureQuarterTurn ? (((source.quarterTurns - (old?.quarterTurns ?? 0)) % 4) + 4) % 4 : 0
+
+        if pureQuarterTurn, let existingFull = full, let existingPreview = preview, let existingSmall = small {
+            full = existingFull.rotated(quarterTurns: deltaTurns)
+            preview = existingPreview.rotated(quarterTurns: deltaTurns)
+            small = existingSmall.rotated(quarterTurns: deltaTurns)
+        } else {
+            let image = source.framed(decoded)
+            try Task.checkCancellation()
+            full = RGBImage(rendering: image)
+            preview = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 1440))
+            small = RGBImage(rendering: RGBImage.scaledDown(image, maxPixels: 256))
+            frameFraction = max(image.extent.width, image.extent.height) / max(decoded.extent.width, decoded.extent.height)
+        }
+
+        let shown = source.framed(shownUncropped)
+        try Task.checkCancellation()
+        let context = CIContext()
+        guard let original = context.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
+        else { throw PipelineError.invalid("Could not display the original photo.") }
+
+        postPreview = nil
+        postFullCache = nil
+        settings = source
+        return OpenedSource(original: original, uncropped: uncropped, uncroppedSize: cachedUncroppedSize,
+                            highlights: small?.brightSpots ?? [], lens: cachedLens)
     }
 
     enum Pass { case live, full, thumbnail }
 
-    func render(_ look: Look, pass: Pass, exact: Bool) throws -> CGImage {
+    /// The engine's parameters for `look` on the open photo, as `source` has it now.
+    private func parameters(_ look: Look, _ pipe: FilmPipeline, source: SourceSettings?, exact: Bool, preview: Bool = false,
+                            output: ColorSpaceOption = .displayP3, linear: Bool = false) throws -> Parameters {
+        var p = try look.parameters(for: pipe, exact: exact, preview: preview, output: output, linear: linear,
+                                    source: source ?? settings ?? SourceSettings())
+        p.camera.filmFormatMm *= frameFraction
+        return p
+    }
+
+    func render(_ look: Look, source: SourceSettings? = nil, pass: Pass, exact: Bool) throws -> CGImage {
         try Task.checkCancellation()
         let pipe = try selected(look)
         let input = switch pass { case .live: preview; case .full: full; case .thumbnail: small }
         guard let input else { throw PipelineError.invalid("Open a photo first.") }
         let quick = pass != .full
-        let p = try look.parameters(for: pipe, exact: exact, preview: quick)
-        let out = try pipe.process(input, parameters: p, fast: quick, digested: true, meteredEV: meters[look.camera.metering])
+        // Keep Lightroom passes on the canvas; thumbnails show the film and paper stocks.
+        let post = pass == .thumbnail ? PostDevelopSettings() : look.post
+        let p = try parameters(look, pipe, source: source, exact: exact, preview: quick,
+                               output: post.isActive ? .proPhoto : .displayP3)
+        let scanned: RGBImage
+        if post.isActive && (pass == .live || pass == .full) {
+            var baseLook = look
+            baseLook.post = PostDevelopSettings()
+            let key = PostPreviewKey(look: baseLook, source: source ?? settings ?? SourceSettings(), exact: exact)
+            if pass == .live {
+                if let postPreview, postPreview.key == key {
+                    scanned = postPreview.image
+                } else {
+                    scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
+                    postPreview = (key, scanned)
+                }
+            } else {
+                if let postFullCache, postFullCache.key == key {
+                    scanned = postFullCache.image
+                } else {
+                    scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
+                    postFullCache = (key, scanned)
+                }
+            }
+        } else {
+            scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
+        }
+        let out = try finishPost(scanned, settings: post, output: .displayP3, linear: false,
+                                 pipeline: pipe, draft: pass == .live || !LightroomPostRenderer.isReady)
         try Task.checkCancellation()
         return try pipe.picture(out, bits: quick ? 8 : 16)
     }
 
-    func curves(_ look: Look) throws -> FilmCurves {
+    /// Submits a full-resolution Lightroom Classic post-develop job and returns immediately so the
+    /// actor stays completely free to serve instant live previews while Lightroom processes.
+    func submitLightroomFull(_ look: Look, source: SourceSettings? = nil, exact: Bool) throws -> LightroomPostRenderer.PendingJob {
+        try Task.checkCancellation()
+        let pipe = try selected(look)
+        guard let full else { throw PipelineError.invalid("Open a photo first.") }
+        let p = try parameters(look, pipe, source: source, exact: exact, preview: false, output: .proPhoto)
+        var baseLook = look
+        baseLook.post = PostDevelopSettings()
+        let key = PostPreviewKey(look: baseLook, source: source ?? settings ?? SourceSettings(), exact: exact)
+        let scanned: RGBImage
+        if let postFullCache, postFullCache.key == key {
+            scanned = postFullCache.image
+        } else {
+            scanned = try pipe.process(full, parameters: p, fast: false, digested: true)
+            postFullCache = (key, scanned)
+        }
+        return try LightroomPostRenderer.submitJob(scanned, adjustments: look.post.values,
+                                                   output: .displayP3, linear: false, pipeline: pipe)
+    }
+
+    func finishLightroomPicture(_ rendered: RGBImage, look: Look) throws -> CGImage {
+        try Task.checkCancellation()
+        let pipe = try selected(look)
+        let converted = try LightroomPostRenderer.convertProPhoto(rendered, output: .displayP3,
+                                                                  linear: false, pipeline: pipe)
+        return try pipe.picture(converted, bits: 16)
+    }
+
+    /// Renders the full uncropped proxy through the active film, print, and post-develop pipeline
+    /// so interactive Crop & Straighten shows the actual look instead of raw un-developed pixels.
+    func renderUncroppedPreview(_ look: Look, source: SourceSettings, exact: Bool) throws -> CGImage {
+        try Task.checkCancellation()
+        let pipe = try selected(look)
+        guard let uncroppedProxy else { throw PipelineError.invalid("Open a photo first.") }
+        var uncroppedSource = source
+        uncroppedSource.transform = SourceSettings.Transform()
+        uncroppedSource.quarterTurns = 0
+        var p = try look.parameters(for: pipe, exact: exact, preview: true,
+                                    output: look.post.isActive ? .proPhoto : .displayP3,
+                                    linear: false, source: uncroppedSource)
+        p.camera.filmFormatMm = look.camera.formatMM
+        let scanned = try pipe.process(uncroppedProxy, parameters: p, fast: true, digested: true)
+        let out = try finishPost(scanned, settings: look.post, output: .displayP3, linear: false,
+                                 pipeline: pipe, draft: true)
+        try Task.checkCancellation()
+        return try pipe.picture(out, bits: 8)
+    }
+
+    func curves(_ look: Look, source: SourceSettings? = nil) throws -> FilmCurves {
         try Task.checkCancellation()
         let pipe = try selected(look)
         guard let small else { throw PipelineError.invalid("Missing source") }
-        var p = try look.parameters(for: pipe, exact: true)
+        var p = try parameters(look, pipe, source: source, exact: true)
         p.camera.exposureCompensationEv = 0
-        p.filmRender.densityCurveGamma = 1
-        let raw = try pipe.process(small, parameters: p, collect: "log_e_film", digested: true, meteredEV: meters[look.camera.metering])
+        let raw = try pipe.process(small, parameters: p, collect: "log_e_film", digested: true)
         var bins = Array(repeating: Array(repeating: 0, count: 180), count: 3)
         for (i, x) in raw.pixels.enumerated() where x.isFinite {
             bins[i%3][Int(min(179,max(0,(x+3)*30)))] += 1
@@ -102,11 +250,13 @@ actor NativeRenderer {
                           positive: pipe.film.info.type == .positive, histogram: .init(lo: -3, hi: 3, bins: bins))
     }
 
-    func strips(_ look: Look, width: Int, generation: Int, exact: Bool) throws -> GrainStrips {
+    func strips(_ look: Look, source: SourceSettings? = nil, width: Int, generation: Int, exact: Bool) throws -> GrainStrips {
         let pipe = try selected(look)
         guard let full else { throw PipelineError.invalid("Missing source") }
         let w = max(32,width), h = 26
-        var p = try look.parameters(for: pipe, exact: exact)
+        var p = try parameters(look, pipe, source: source, exact: exact)
+        p.workflow.route = "input > film > print > scan"
+        p.io.scanFilm = false
         p.camera.filmFormatMm *= Double(w) / Double(max(full.width,full.height))
         p.filmRender.grain.active = true
         p.settings.useEnlargerLut = false
@@ -151,12 +301,26 @@ actor NativeRenderer {
         guard let full else { throw PipelineError.invalid("Missing full-resolution source") }
         let look = edits.look, pipe = try selected(look)
         let isLinear = format == .exr || (format.supportsLinear && linear)
-        var p = try look.parameters(for: pipe, exact: exact, output: space, linear: isLinear)
+        let post = look.post
+        var p = try parameters(look, pipe, source: edits.source, exact: exact,
+                               output: post.isActive ? .proPhoto : space, linear: !post.isActive && isLinear)
         p.io.upscaleFactor = look.scan.resolution.rawValue
-        let pixels = try pipe.process(full, parameters: p, digested: true, meteredEV: meters[look.camera.metering])
+        let scanned = try pipe.process(full, parameters: p, digested: true)
+        let pixels = try finishPost(scanned, settings: post, output: space, linear: isLinear, pipeline: pipe)
         try Task.checkCancellation()
-        try pixels.writePhoto(url, format: format, space: space, linear: isLinear, turns: edits.source.quarterTurns,
-                              metadata: metadata, pipeline: pipe)
+        try pixels.writePhoto(url, format: format, space: space, linear: isLinear, metadata: metadata, pipeline: pipe)
+    }
+
+    private func finishPost(_ scanned: RGBImage, settings: PostDevelopSettings, output: ColorSpaceOption,
+                            linear: Bool, pipeline: FilmPipeline, draft: Bool = false) throws -> RGBImage {
+        guard settings.isActive else { return scanned }
+        // Give the canvas feedback during a gesture. Lightroom renders the settled frame and export.
+        if !draft && PostRenderMode.current.usesLightroom {
+            return try LightroomPostRenderer.render(scanned, adjustments: settings.values, output: output,
+                                                    linear: linear, pipeline: pipeline)
+        }
+        let graded = try NativePostDevelop.render(scanned, settings: settings)
+        return try LightroomPostRenderer.convertProPhoto(graded, output: output, linear: linear, pipeline: pipeline)
     }
 }
 
@@ -183,5 +347,38 @@ extension RGBImage {
             if peak.isFinite { points.append(point) }
         }
         return points
+    }
+
+    /// O(N) clockwise 90° quarter-turn rotation directly in memory (zero RAW re-decode).
+    func rotated(quarterTurns: Int) -> RGBImage {
+        let turns = ((quarterTurns % 4) + 4) % 4
+        guard turns != 0 else { return self }
+        let outW = turns % 2 == 0 ? width : height
+        let outH = turns % 2 == 0 ? height : width
+        var out = [Float](repeating: 0, count: pixels.count)
+        let w = width, h = height
+        pixels.withUnsafeBufferPointer { src in
+            out.withUnsafeMutableBufferPointer { dst in
+                guard let srcBase = src.baseAddress, let dstBase = dst.baseAddress else { return }
+                nonisolated(unsafe) let s = srcBase
+                nonisolated(unsafe) let d = dstBase
+                DispatchQueue.concurrentPerform(iterations: h) { y in
+                    for x in 0..<w {
+                        let dx: Int, dy: Int
+                        switch turns {
+                        case 1: dx = h - 1 - y; dy = x
+                        case 2: dx = w - 1 - x; dy = h - 1 - y
+                        default: dx = y; dy = w - 1 - x
+                        }
+                        let si = (y * w + x) * 3
+                        let di = (dy * outW + dx) * 3
+                        d[di] = s[si]
+                        d[di + 1] = s[si + 1]
+                        d[di + 2] = s[si + 2]
+                    }
+                }
+            }
+        }
+        return RGBImage(width: outW, height: outH, pixels: out)
     }
 }

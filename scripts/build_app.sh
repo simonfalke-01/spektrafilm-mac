@@ -19,6 +19,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/Spektrafilm"
 cp -R "$root/app/Resources/." "$app/Contents/Resources/"
+cp -R "$root/lightroom/SpektrafilmRender.lrplugin" "$app/Contents/Resources/"
 cp -R "${binary:h}/SpektraEngine_SpektraEngine.bundle" "$app/Contents/Resources/"
 cp "$root/../spektrafilm-swift/"{LICENSE,SPEKTRAFILM_LICENSE.txt} "$app/Contents/Resources/"
 # the Fotufilm profiles' licence (the engine bundle above also carries it, with CHANGELOG.txt)

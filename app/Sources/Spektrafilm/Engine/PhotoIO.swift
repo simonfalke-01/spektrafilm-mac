@@ -17,6 +17,13 @@ extension ColorSpaceOption {
             // ACES2065-1 uses AP0 primaries and the D60 white point.
             return CGColorSpace(calibratedRGBWhitePoint: [0.952646,1,1.008825], blackPoint: nil, gamma: [1,1,1],
                 matrix: [0.9525524,0.34396645,0, 0,0.7281661,0, 0.00009368,-0.07213255,1.008825])!
+        case .davinci, .vGamut:
+            // Log-encoded for grading: tagged with the gamut's primaries, the values passed through as written.
+            let space = try! Tables.load().colourSpaces[rawValue]!
+            let m = space.rgbToXYZ, white = space.whitepoint
+            return CGColorSpace(calibratedRGBWhitePoint: [CGFloat(white.x / white.y), 1, CGFloat((1 - white.x - white.y) / white.y)],
+                                blackPoint: nil, gamma: [1, 1, 1],
+                                matrix: (0..<3).flatMap { column in (0..<3).map { CGFloat(m[$0][column]) } })!
         }
         return CGColorSpace(name: name)!
     }
@@ -64,7 +71,7 @@ extension SourceSettings {
 }
 
 extension RGBImage {
-    func writePhoto(_ url: URL, format: ExportFormat, space: ColorSpaceOption, linear: Bool, turns: Int,
+    func writePhoto(_ url: URL, format: ExportFormat, space: ColorSpaceOption, linear: Bool,
                     metadata: URL?, pipeline: FilmPipeline) throws {
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).\(format.fileExtension)")
         let fm = FileManager.default
@@ -72,14 +79,11 @@ extension RGBImage {
         let color = linear ? CGColorSpaceCreateLinearized(space.space) ?? space.space : space.space
         if format == .exr {
             let context = CIContext(options: [.workingColorSpace:NSNull(), .outputColorSpace:NSNull()])
-            let orientation: [CGImagePropertyOrientation] = [.up,.right,.down,.left]
-            let image = ciImage.oriented(orientation[(turns%4+4)%4])
-            try context.writeOpenEXRRepresentation(of: image, to: temporary, options: [:])
+            try context.writeOpenEXRRepresentation(of: ciImage, to: temporary, options: [:])
         } else {
             let type: UTType = format == .jpeg ? .jpeg : (format == .png ? .png : .tiff)
-            let source = try pipeline.picture(self, bits: format == .tiff16 ? 16 : 8, space: color)
-            guard let image = source.rotated(quarterTurns: turns),
-                  let dest = CGImageDestinationCreateWithURL(temporary as CFURL, type.identifier as CFString,1,nil)
+            let image = try pipeline.picture(self, bits: format == .tiff16 ? 16 : 8, space: color)
+            guard let dest = CGImageDestinationCreateWithURL(temporary as CFURL, type.identifier as CFString,1,nil)
             else { throw PipelineError.invalid("Cannot create export") }
             var properties: [CFString:Any] = [:]
             if let metadata, let src = CGImageSourceCreateWithURL(metadata as CFURL,nil),

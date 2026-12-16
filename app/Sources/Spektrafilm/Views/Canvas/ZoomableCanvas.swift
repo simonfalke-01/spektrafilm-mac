@@ -212,27 +212,22 @@ final class CanvasHostView: NSView {
     // MARK: state from the session
 
     func sync() {
-        let turns = session.sourceSettings.quarterTurns % 4
         let base = imageSize()
-        let rotated = turns % 2 == 1 ? CGSize(width: base.height, height: base.width) : base
-        let margin = session.showsPrintBorder ? min(rotated.width, rotated.height) * 0.04 : 0
-        let size = CGSize(width: rotated.width + margin * 2, height: rotated.height + margin * 2)
+        let margin = session.showsPrintBorder ? min(base.width, base.height) * 0.04 : 0
+        let size = CGSize(width: base.width + margin * 2, height: base.height + margin * 2)
         if size != documentSize {
             documentSize = size
             document.frame = NSRect(origin: .zero, size: size)
             if isFitting { fit() }
         }
 
-        let photoRect = CGRect(x: margin, y: margin, width: rotated.width, height: rotated.height)
+        let photoRect = CGRect(x: margin, y: margin, width: base.width, height: base.height)
         document.layer?.backgroundColor = session.showsPrintBorder ? NSColor(Color.printPaper).cgColor : NSColor.clear.cgColor
         for container in [document.filmContainer, document.originalContainer] {
             container.frame = photoRect
         }
-        let angle = -CGFloat(turns) * .pi / 2
         for content in [document.filmLayer, document.originalLayer, document.shadowClipLayer, document.highlightClipLayer] {
-            content.bounds = CGRect(origin: .zero, size: base)
-            content.position = CGPoint(x: photoRect.width / 2, y: photoRect.height / 2)
-            content.setAffineTransform(CGAffineTransform(rotationAngle: angle))
+            content.frame = CGRect(origin: .zero, size: base)
         }
 
         // the live preview is a GPU surface shown as is; otherwise the last exact render
@@ -244,8 +239,8 @@ final class CanvasHostView: NSView {
         document.detailLayer.frame = CGRect(origin: .zero, size: base)
         document.syncTiles(session.detailTiles, imageSize: base, magnification: scrollView.magnification)
         document.originalLayer.contents = cgImage(session.original)
-        document.shadowClipLayer.contents = session.showsClipping ? session.histogram?.shadowMask : nil
-        document.highlightClipLayer.contents = session.showsClipping ? session.histogram?.highlightMask : nil
+        document.shadowClipLayer.contents = session.showsShadowClippingOverlay ? session.histogram?.shadowMask : nil
+        document.highlightClipLayer.contents = session.showsHighlightClippingOverlay ? session.histogram?.highlightMask : nil
 
         let showsOriginal = session.isPeekingOriginal || session.isSplitComparing
         document.originalContainer.isHidden = !showsOriginal || session.original == nil
@@ -263,14 +258,7 @@ final class CanvasHostView: NSView {
     }
 
     private func imageSize() -> CGSize {
-        if let width = session.info.pixelWidth, let height = session.info.pixelHeight, width > 0, height > 0 {
-            // EXIF dimensions are pre-rotation for some cameras; follow the rendered image's orientation.
-            if let rendered = session.rendered?.size, (rendered.width > rendered.height) != (width > height) {
-                return CGSize(width: height, height: width)
-            }
-            return CGSize(width: width, height: height)
-        }
-        return session.rendered?.size ?? session.previewSize ?? CGSize(width: 3000, height: 2000)
+        session.original?.size ?? session.rendered?.size ?? session.previewSize ?? CGSize(width: 3000, height: 2000)
     }
 
     private func cgImage(_ image: NSImage?) -> CGImage? {
@@ -353,24 +341,16 @@ final class CanvasHostView: NSView {
         window?.invalidateCursorRects(for: seam)
     }
 
-    /// Tells the session which part of the photo is visible, unrotated, and at what density.
+    /// Tells the session which part of the rendered frame is visible and at what density.
     private func reportViewport() {
         let photo = document.filmContainer.frame
         guard photo.width > 0, photo.height > 0 else { return }
         let visible = scrollView.contentView.bounds.intersection(photo)
         guard !visible.isEmpty else { return }
-        // display-oriented, top-left origin
-        let dx = (visible.minX - photo.minX) / photo.width
-        let dy = 1 - (visible.maxY - photo.minY) / photo.height
-        let dw = visible.width / photo.width
-        let dh = visible.height / photo.height
-        let rect: CGRect
-        switch session.sourceSettings.quarterTurns % 4 {
-        case 1: rect = CGRect(x: dy, y: 1 - dx - dw, width: dh, height: dw)
-        case 2: rect = CGRect(x: 1 - dx - dw, y: 1 - dy - dh, width: dw, height: dh)
-        case 3: rect = CGRect(x: 1 - dy - dh, y: dx, width: dh, height: dw)
-        default: rect = CGRect(x: dx, y: dy, width: dw, height: dh)
-        }
+        let rect = CGRect(x: (visible.minX - photo.minX) / photo.width,
+                          y: 1 - (visible.maxY - photo.minY) / photo.height,
+                          width: visible.width / photo.width,
+                          height: visible.height / photo.height)
         let scale = window?.backingScaleFactor ?? 2
         let longEdge = max(imageSize().width, imageSize().height)
         let fitLongEdge = Int((fitMagnification * scale * longEdge / 256).rounded(.up) * 256)
@@ -399,7 +379,7 @@ private extension PhotoDocumentView {
         magnification >= 1 ? .nearest : .linear
     }
 
-    /// One layer per full-resolution tile. The film layer is unrotated with a bottom-left
+    /// One layer per full-resolution tile. The film layer has a bottom-left
     /// origin; tile rects are normalised with a top-left origin.
     func syncTiles(_ tiles: [String: DetailTile], imageSize base: CGSize, magnification: CGFloat) {
         var existing: [String: CALayer] = [:]

@@ -11,7 +11,7 @@ import SpektraEngine
     let input = dir.appendingPathComponent("input.png")
     let pipeline = try FilmPipeline()
     let sample = RGBImage(width:128,height:96,pixels:(0..<128*96*3).map { Float($0%255)/255 })
-    try sample.writePhoto(input,format:.png,space:.sRGB,linear:false,turns:0,metadata:nil,pipeline:pipeline)
+    try sample.writePhoto(input,format:.png,space:.sRGB,linear:false,metadata:nil,pipeline:pipeline)
     let renderer = NativeRenderer()
     let opened = try await renderer.open(input,source:SourceSettings())
     #expect(opened.original.width == 128)
@@ -37,14 +37,24 @@ import SpektraEngine
         #expect(thumb.width == 128)
     }
     edits.source.quarterTurns = 1
+    edits.source.transform.crop = true
+    edits.source.transform.cropSize = PairValue(0.75, 0.5)
+    edits.source.transform.flipHorizontal = true
     edits.look.scan.resolution = .oneAndHalf
     for format in ExportFormat.allCases {
         let url = dir.appendingPathComponent("export-"+format.rawValue+"."+format.fileExtension)
         try await renderer.export(url,input:input,edits:edits,exact:true,format:format,space:.proPhoto,
                                   linear:format.supportsLinear,metadata:input)
         let decoded = try RGBImage(contentsOf:url)
-        #expect(decoded.width == 144 && decoded.height == 192)
+        #expect(decoded.width == 72 && decoded.height == 144)
         #expect(decoded.pixels.allSatisfy { $0.isFinite })
+    }
+    let turned = try await renderer.open(input, source: edits.source)
+    #expect(turned.uncroppedSize == CGSize(width: 128, height: 96))
+    #expect(turned.original.width == 48 && turned.original.height == 96)
+    for pass in [NativeRenderer.Pass.live, .full, .thumbnail] {
+        let rendered = try await renderer.render(edits.look, pass: pass, exact: true)
+        #expect(rendered.width == 48 && rendered.height == 96)
     }
 }
 
@@ -70,12 +80,161 @@ import SpektraEngine
     let pipeline = try FilmPipeline()
     func identity() throws -> Int { try FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber] as! Int }
     try RGBImage(width: 64, height: 48, pixels: Array(repeating: 0.2, count: 64 * 48 * 3))
-        .writePhoto(url, format: .tiff16, space: .proPhoto, linear: false, turns: 0, metadata: nil, pipeline: pipeline)
+        .writePhoto(url, format: .tiff16, space: .proPhoto, linear: false, metadata: nil, pipeline: pipeline)
     let before = try identity()
     try RGBImage(width: 64, height: 48, pixels: Array(repeating: 0.7, count: 64 * 48 * 3))
-        .writePhoto(url, format: .tiff16, space: .proPhoto, linear: false, turns: 0, metadata: nil, pipeline: pipeline)
+        .writePhoto(url, format: .tiff16, space: .proPhoto, linear: false, metadata: nil, pipeline: pipeline)
     #expect(try identity() == before)
     let written = try RGBImage(contentsOf: url)
     #expect(written.width == 64 && written.pixels.allSatisfy { $0 > 0.5 })
     #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path) == ["photo-Edit.tif"])
+}
+
+/// Each film's defaults come from the engine's presets, and a look that leaves grain alone keeps them.
+@Test func stockDefaultsFollowTheEngine() throws {
+    var catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: URL(filePath: #filePath).deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().appending(path: "Resources/catalog.json")))
+    catalog.loadDefaults()
+    #expect(catalog.films.allSatisfy { $0.defaults != nil })
+    let portra = try #require(catalog.film("kodak_portra_400")?.defaults)
+    #expect(portra.couplerGammaSame == [0.5159, 0.5934, 0.2829])
+    #expect(portra.grainSublayerScale == [1.0, 0.4, 0.25] && portra.grainBlur == 0.89 && portra.grainDyeCloudBlur == 2)
+    // Negs' presets for its stocks.
+    #expect(catalog.film("fujifilm_superia_200")?.defaults?.couplerGammaSame == [0.4632, 0.5328, 0.2540])
+    #expect(catalog.film("cinestill_800t")?.defaults?.grainUniformity == [0.93, 0.97, 0.99])
+
+    let pipeline = try FilmPipeline()
+    var look = Look()
+    look.film.stock = "cinestill_800t"
+    pipeline.select(film: try Profile.load("cinestill_800t"), paper: try Profile.load("kodak_portra_endura"))
+    let p = try look.parameters(for: pipeline, exact: true)
+    #expect(p.filmRender.grain.uniformity == [0.93, 0.97, 0.99])
+    #expect(p.filmRender.grain.particleScaleSublayers == [1.0, 0.3, 0.25])
+    #expect(p.filmRender.grain.blur == 0.89 && p.filmRender.grain.blurDyeCloudsUm == 2)
+}
+
+@MainActor
+@Test func reopeningStockCardsShowsTheStocksFromAnAppliedLook() throws {
+    let catalogURL = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appending(path: "Resources/catalog.json")
+    let catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: catalogURL))
+    let session = PhotoSession(catalog: catalog, fileURL: catalogURL, isLightroomSession: false, isRaw: false)
+    let filmCard = session.cardExpanded("film.stocks")
+    let paperCard = session.cardExpanded("print.papers")
+    filmCard.wrappedValue = false
+    paperCard.wrappedValue = false
+
+    var look = Look()
+    look.film.stock = "kodak_trix"
+    look.print.paper = "kodak_2383"
+    session.apply(look, named: "Apply Look")
+    #expect(!filmCard.wrappedValue && !paperCard.wrappedValue)
+
+    filmCard.wrappedValue = true
+    paperCard.wrappedValue = true
+    #expect(session.filmCategory == .blackAndWhite && session.paperIsCine)
+    #expect(session.filmStock == look.film.stock && session.printSettings.paper == look.print.paper)
+
+    session.filmCategory = .slide
+    session.paperIsCine = false
+    look.print.exposureStops = 1
+    session.apply(look, named: "Change Print Brightness")
+    #expect(session.filmCategory == .slide && !session.paperIsCine)
+}
+
+/// A look saved with the grain defaults of before the presets reads them as the stock's own.
+@Test func oldGrainDefaultsReadAsTheStocks() throws {
+    let json = #"{"on":true,"sublayers":true,"particleArea":0.2,"particleScale":{"r":1.6,"g":1.6,"b":3.2},"sublayerScale":{"r":2,"g":1,"b":0.5},"densityMin":{"r":0.03,"g":0.03,"b":0.03},"uniformity":{"r":0.97,"g":0.99,"b":0.97},"blur":0.65,"dyeCloudBlurUM":1,"microStructure":{"first":0.2,"second":30}}"#
+    let grain = try JSONDecoder().decode(FilmSettings.Grain.self, from: Data(json.utf8))
+    #expect(grain.sublayerScale == nil && grain.densityMin == nil && grain.uniformity == nil && grain.blur == nil && grain.dyeCloudBlurUM == nil)
+    let edited = try JSONDecoder().decode(FilmSettings.Grain.self, from: Data(json.replacingOccurrences(of: #""blur":0.65"#, with: #""blur":1.2"#).utf8))
+    #expect(edited.blur == 1.2)
+    let roundTrip = try JSONDecoder().decode(FilmSettings.Grain.self, from: JSONEncoder().encode(edited))
+    #expect(roundTrip == edited)
+}
+
+/// A look saved before the experimental engine: its untouched defaults become today's, its edits stay.
+@Test func oldLooksMigrate() throws {
+    var old = try JSONSerialization.jsonObject(with: JSONEncoder().encode(Look())) as! [String: Any]
+    var camera = old["camera"] as! [String: Any], scan = old["scan"] as! [String: Any], film = old["film"] as! [String: Any]
+    camera["inputGamutKnee"] = ["threshold": 0, "limit": 1, "power": 6]
+    camera["colorFilter"] = nil
+    scan["outputGamut"] = "cam16ucs"
+    scan["outputGamutKnee"] = ["threshold": 0, "limit": 1, "power": 6]
+    scan["outputLightnessOn"] = nil
+    film["chemistry"] = nil
+    film["base"] = nil
+    film["gamma"] = 1.2
+    old["camera"] = camera; old["scan"] = scan; old["film"] = film
+    let look = try LookMigration.look(from: JSONSerialization.data(withJSONObject: old))
+    #expect(look.camera.inputGamutKnee == .input && look.scan.outputGamutKnee == .output && look.scan.outputGamut == .oklch)
+    #expect(look.camera.colorFilter == .none && look.scan.outputLightnessOn)
+    #expect(look.film.chemistry.on && look.film.chemistry.gamma == 1.2 && look.film.base == BaseTuning())
+}
+
+/// The new settings reach the engine: lamp, filter, chemistry, base, Langmuir, conversion and gamut.
+@Test func newSettingsReachTheEngine() throws {
+    let pipeline = try FilmPipeline()
+    var look = Look()
+    look.print.lamp = .blackBody
+    look.print.lampKelvin = 4100
+    look.camera.colorFilter = .hoyaYA3
+    look.camera.spectralMethod = .arctic2026
+    look.film.chemistry.gamma = 1.1
+    look.film.base.tilt = 0.2
+    look.print.base.scale = 0.9
+    look.film.couplers.donorSaturation = RGBValue(2, 1, 1)
+    look.film.grain.rmsGranularity = RGBValue(10, 11, 12)
+    var source = SourceSettings()
+    source.kind = .negativePrinted
+    source.filmScan.light = .d65
+    var p = try look.parameters(for: pipeline, exact: true, source: source)
+    #expect(p.enlarger.illuminant == "BB4100" && p.camera.colorFilter == "hoya_ya3" && p.settings.rgbToRawMethod == "arctic2026beta04")
+    #expect(p.filmRender.chemistry.gammaFactor == 1.1 && p.filmRender.base.tilt == 0.2 && p.printRender.base.scale == 0.9)
+    #expect(p.filmRender.dirCouplers.langmuirDonorKRgb == [2, 1, 1] && p.filmRender.grain.rmsGranularity == [10, 11, 12])
+    #expect(p.workflow.route == "input > convert-film > print > scan" && p.filmRender.convert.scanIlluminant == "D65" && !p.io.scanFilm)
+    // Off the database's lamp, the filters fall back to C0 M50 Y50.
+    #expect([p.enlarger.cFilterNeutral, p.enlarger.mFilterNeutral, p.enlarger.yFilterNeutral] == [0, 50, 50])
+    #expect(p.io.inputGamutCompress.knee == [0.815, 1, 1.2] && p.io.outputGamutCompress.algorithm == "oklch")
+    // Renders end to end.
+    let image = RGBImage(width: 24, height: 16, pixels: (0..<24*16*3).map { Float($0 % 97) / 97 * 0.5 })
+    let out = try pipeline.process(image, parameters: p, digested: true)
+    let finite = out.pixels.allSatisfy { $0.isFinite }
+    #expect(finite)
+    source.kind = .scene
+    p = try look.parameters(for: pipeline, exact: true, source: source)
+    let scene = try pipeline.process(image, parameters: p, digested: true)
+    let sceneFinite = scene.pixels.allSatisfy { $0.isFinite }
+    #expect(sceneFinite)
+}
+
+/// Straightening, flips and crop: the frame and the share of the film it is.
+@Test func transformsFrameThePhoto() throws {
+    let image = CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 400, height: 300))
+    var t = SourceSettings.Transform()
+    #expect(t.applied(to: image).extent == image.extent)
+    t.flipHorizontal = true
+    #expect(t.applied(to: image).extent == CGRect(x: 0, y: 0, width: 400, height: 300))
+    t.crop = true
+    t.cropSize = PairValue(0.5, 0.5)
+    t.cropCenter = PairValue(0.9, 0.1)
+    let cropped = t.applied(to: image)
+    #expect(cropped.extent == CGRect(x: 0, y: 0, width: 200, height: 150))
+    t = SourceSettings.Transform()
+    t.straighten = 10
+    let straight = t.applied(to: image).extent
+    #expect(straight.origin == .zero && straight.width < 400 && straight.width > 300)
+    #expect(abs(straight.width / straight.height - 4.0 / 3) < 0.02)
+}
+
+@Test func cropAspectUsesTheUncroppedFrameAndDisplayedOrientation() {
+    let image = CIImage(color: .gray).cropped(to: CGRect(x: 0, y: 0, width: 400, height: 300))
+    var source = SourceSettings()
+    source.quarterTurns = 1
+    source.transform.crop = true
+    source.setCropAspect(1.5, sourceSize: image.extent.size)
+    #expect(source.framed(image).extent.size == CGSize(width: 300, height: 200))
+
+    source.setCropAspect(1, sourceSize: image.extent.size)
+    #expect(source.framed(image).extent.size == CGSize(width: 200, height: 200))
 }

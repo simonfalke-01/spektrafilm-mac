@@ -6,6 +6,13 @@ import ImageIO
 struct Histogram: Sendable, Equatable {
     static let binCount = 256
 
+    struct ClippedChannels: Sendable, Equatable {
+        let red: Bool
+        let green: Bool
+        let blue: Bool
+        var any: Bool { red || green || blue }
+    }
+
     let red: [Double]
     let green: [Double]
     let blue: [Double]
@@ -13,6 +20,8 @@ struct Histogram: Sendable, Equatable {
     /// Fraction of pixels with any channel at black or at white.
     let shadowsClipped: Double
     let highlightsClipped: Double
+    let shadowChannels: ClippedChannels
+    let highlightChannels: ClippedChannels
     let shadowMask: CGImage?
     let highlightMask: CGImage?
 
@@ -37,6 +46,8 @@ struct Histogram: Sendable, Equatable {
         var shadowPixels = [UInt8](repeating: 0, count: width * height * 4)
         var highlightPixels = shadowPixels
         var shadows = 0, highlights = 0
+        var sr = 0, sg = 0, sb = 0
+        var hr = 0, hg = 0, hb = 0
         let divisor = 256 / binCount
         for i in 0..<(width * height) {
             let o = i * 4
@@ -48,10 +59,16 @@ struct Histogram: Sendable, Equatable {
             l[min(luma, 255) / divisor] += 1
             if pr == 0 || pg == 0 || pb == 0 {
                 shadows += 1
+                if pr == 0 { sr += 1 }
+                if pg == 0 { sg += 1 }
+                if pb == 0 { sb += 1 }
                 shadowPixels[o + 2] = 255; shadowPixels[o + 3] = 255  // blue
             }
             if pr == 255 || pg == 255 || pb == 255 {
                 highlights += 1
+                if pr == 255 { hr += 1 }
+                if pg == 255 { hg += 1 }
+                if pb == 255 { hb += 1 }
                 highlightPixels[o] = 255; highlightPixels[o + 3] = 255  // red
             }
         }
@@ -65,9 +82,12 @@ struct Histogram: Sendable, Equatable {
         let reference = max(1, interior.isEmpty ? 1 : interior[min(interior.count - 1, interior.count / 100)], tallest / 9)
         func normalised(_ v: [Double]) -> [Double] { v.map { min(($0 / reference).squareRoot(), 1) } }
         let total = Double(width * height)
+        let clipThreshold = max(1, Int(total * 0.0002))
         return Histogram(
             red: normalised(r), green: normalised(g), blue: normalised(b), luminance: normalised(l),
             shadowsClipped: Double(shadows) / total, highlightsClipped: Double(highlights) / total,
+            shadowChannels: ClippedChannels(red: sr >= clipThreshold, green: sg >= clipThreshold, blue: sb >= clipThreshold),
+            highlightChannels: ClippedChannels(red: hr >= clipThreshold, green: hg >= clipThreshold, blue: hb >= clipThreshold),
             shadowMask: mask(from: shadowPixels, width: width, height: height),
             highlightMask: mask(from: highlightPixels, width: width, height: height)
         )
