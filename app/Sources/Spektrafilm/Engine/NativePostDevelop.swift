@@ -37,17 +37,20 @@ enum NativePostDevelop {
         // Exact bit-for-bit identity bypass when every operator is at its neutral default.
         guard params.hasAnyEffect else { return image }
 
+        let frameLUTs = FrameLUTs(params: params)
+        // Use Apple Silicon Metal GPU compute shaders for real photo frames; keep tiny test fixtures on CPU.
+        if pixelCount >= 4096, let gpuResult = NativePostDevelopMetal.shared?.renderROMM(image, params: params, frameLUTs: frameLUTs) {
+            return gpuResult
+        }
+
         let luts = TransferLUTs.shared
 
-        // Fast linear-only path when only White Balance and/or Exposure are active.
+        // Fast linear-only path when only White Balance, Calibration, and/or Exposure are active.
         if !params.needsMelissa {
             return try renderLinearOnly(image, params: params, luts: luts)
         }
 
-        // Precompute per-frame 1D lookup tables once (<0.05 ms total).
-        let frameLUTs = FrameLUTs(params: params)
-
-        // Fast single-pass fused path when no spatial operators (Dehaze / Highlights / Shadows / Texture / Clarity) are active.
+        // Fast single-pass fused path when no spatial operators (Dehaze / Highlights / Shadows / Texture / Clarity / Sharpness) are active.
         if !params.needsSpatial {
             return try renderFusedPointOps(image, params: params, luts: luts, frameLUTs: frameLUTs)
         }
@@ -66,13 +69,13 @@ enum NativePostDevelop {
         let base: UnsafeMutablePointer<T>
     }
 
-    private struct GradeWheel: Sendable {
+    struct GradeWheel: Sendable {
         let hue: Float   // 0...360
         let sat: Float   // 0...1
         let lum: Float   // -1...1
     }
 
-    private struct FrameLUTs: Sendable {
+    struct FrameLUTs: Sendable {
         let blacks: [Float]?
         let contrast: [Float]?
         let masterCurve: [Float]?
@@ -111,9 +114,12 @@ enum NativePostDevelop {
         }
     }
 
-    private struct Params: Sendable {
+    struct Params: Sendable {
         let wbActive: Bool
         let wbMatrix: simd_float3x3
+        let calibrationActive: Bool
+        let calibrationMatrix: simd_float3x3
+        let shadowTint: Float
         let exposureEV: Float
         let exposureGain: Float
         let exposureActive: Bool
@@ -126,6 +132,9 @@ enum NativePostDevelop {
         let contrast: Float
         let texture: Float
         let clarity: Float
+        let sharpness: Float
+        let sharpenRadius: Float
+        let sharpenMasking: Float
 
         let monochrome: Bool
         let vibrance: Float
@@ -149,6 +158,14 @@ enum NativePostDevelop {
         let blending: Float
         let balance: Float
 
+        let vignetteAmount: Float
+        let vignetteMidpoint: Float
+        let vignetteFeather: Float
+        let vignetteRoundness: Float
+        let vignetteStyle: Int
+        let vignetteHighlights: Float
+        let vignetteActive: Bool
+
         let needsMelissa: Bool
         let needsSpatial: Bool
         let hasAnyEffect: Bool
@@ -162,13 +179,22 @@ enum NativePostDevelop {
                 Float(finiteNumber(name, fallback))
             }
 
-            // White Balance: IncrementalTemperature/Tint (-100...100) for RGB/TIFF,
-            // or Kelvin Temperature (2000...50000, neutral 5500K) + Tint for RAW presets.
+            // On RGB/TIFF scans, Lightroom Classic ignores RAW Temperature/Tint when WhiteBalance is
+            // "As Shot" and only applies IncrementalTemperature/IncrementalTint (-100...100).
+            let wbMode: String
+            if case let .text(mode) = settings.values["WhiteBalance"] {
+                wbMode = mode
+            } else {
+                wbMode = ""
+            }
+            let isAsShot = wbMode.caseInsensitiveCompare("As Shot") == .orderedSame
+
             let deltaMired: Double
             if settings.values["IncrementalTemperature"] != nil {
                 let inc = min(100.0, max(-100.0, finiteNumber("IncrementalTemperature")))
                 deltaMired = (inc / 100.0) * 115.0
-            } else if settings.values["Temperature"] != nil {
+            } else if !isAsShot, wbMode.caseInsensitiveCompare("Custom") == .orderedSame,
+                      settings.values["Temperature"] != nil {
                 let kelvin = min(50_000.0, max(2_000.0, finiteNumber("Temperature", 5500)))
                 deltaMired = (1_000_000.0 / 5500.0) - (1_000_000.0 / kelvin)
             } else {
@@ -178,7 +204,8 @@ enum NativePostDevelop {
             let tintNorm: Double
             if settings.values["IncrementalTint"] != nil {
                 tintNorm = min(100.0, max(-100.0, finiteNumber("IncrementalTint"))) / 100.0
-            } else if settings.values["Tint"] != nil {
+            } else if !isAsShot, wbMode.caseInsensitiveCompare("Custom") == .orderedSame,
+                      settings.values["Tint"] != nil {
                 tintNorm = min(150.0, max(-150.0, finiteNumber("Tint"))) / 100.0
             } else {
                 tintNorm = 0
@@ -188,6 +215,22 @@ enum NativePostDevelop {
             self.wbActive = wbOn
             self.wbMatrix = wbOn
                 ? NativePostDevelop.bradfordWhiteBalanceMatrix(deltaMired: deltaMired, tintNorm: tintNorm)
+                : matrix_identity_float3x3
+
+            // Camera Calibration primary shifts (linear ProPhoto RGB, preserving D50 neutral axis).
+            let sTint = clampUnit(n("ShadowTint") / 100)
+            let rHue = clampUnit(n("RedHue") / 100)
+            let rSat = clampUnit(n("RedSaturation") / 100)
+            let gHue = clampUnit(n("GreenHue") / 100)
+            let gSat = clampUnit(n("GreenSaturation") / 100)
+            let bHue = clampUnit(n("BlueHue") / 100)
+            let bSat = clampUnit(n("BlueSaturation") / 100)
+            let calOn = abs(sTint) > 1e-5 || abs(rHue) > 1e-5 || abs(rSat) > 1e-5
+                || abs(gHue) > 1e-5 || abs(gSat) > 1e-5 || abs(bHue) > 1e-5 || abs(bSat) > 1e-5
+            self.shadowTint = sTint
+            self.calibrationActive = calOn
+            self.calibrationMatrix = calOn
+                ? NativePostDevelop.calibrationPrimaryMatrix(rHue: rHue, rSat: rSat, gHue: gHue, gSat: gSat, bHue: bHue, bSat: bSat)
                 : matrix_identity_float3x3
 
             let ev = min(10, max(-10, n("Exposure2012")))
@@ -203,6 +246,9 @@ enum NativePostDevelop {
             self.contrast = clampUnit(n("Contrast2012") / 100)
             self.texture = clampUnit(n("Texture") / 100)
             self.clarity = clampUnit(n("Clarity2012") / 100)
+            self.sharpness = min(1.5, max(0, n("Sharpness") / 100))
+            self.sharpenRadius = min(3.0, max(0.5, n("SharpenRadius", 1.0)))
+            self.sharpenMasking = clamp01(n("SharpenEdgeMasking") / 100)
 
             let bw = settings.values["ConvertToGrayscale"] == .boolean(true)
             self.monochrome = bw
@@ -263,12 +309,21 @@ enum NativePostDevelop {
             self.blending = min(1, max(0, n("ColorGradeBlending", 50) / 100))
             self.balance = clampUnit(n("SplitToningBalance") / 100)
 
-            let spatial = dehaze != 0 || highlights != 0 || shadows != 0 || texture != 0 || clarity != 0
+            let vAmt = clampUnit(n("PostCropVignetteAmount") / 100)
+            self.vignetteAmount = vAmt
+            self.vignetteMidpoint = clamp01(n("PostCropVignetteMidpoint", 50) / 100)
+            self.vignetteFeather = clamp01(n("PostCropVignetteFeather", 50) / 100)
+            self.vignetteRoundness = clampUnit(n("PostCropVignetteRoundness") / 100)
+            self.vignetteStyle = max(1, min(3, Int(finiteNumber("PostCropVignetteStyle", 1).rounded())))
+            self.vignetteHighlights = clamp01(n("PostCropVignetteHighlightContrast") / 100)
+            self.vignetteActive = abs(vAmt) > 1e-5
+
+            let spatial = dehaze != 0 || highlights != 0 || shadows != 0 || texture != 0 || clarity != 0 || sharpness > 1e-4
             let melissa = spatial || whites != 0 || blacks != 0 || contrast != 0
-                || masterOn || chanOn || colorActive || gradingActive
+                || masterOn || chanOn || colorActive || gradingActive || vignetteActive
             self.needsSpatial = spatial
             self.needsMelissa = melissa
-            self.hasAnyEffect = wbOn || exposureActive || melissa
+            self.hasAnyEffect = wbOn || calOn || exposureActive || melissa
         }
     }
 
@@ -483,7 +538,86 @@ enum NativePostDevelop {
         ))
     }
 
-    // MARK: - Fast Linear-Only Path (WB + Exposure)
+    // MARK: - Camera Calibration Primary Matrix & Post-Crop Vignette
+
+    /// Builds a D50-white-preserving 3×3 calibration matrix matching Lightroom's Red/Green/Blue
+    /// Primary Hue & Saturation shifts in linear ProPhoto RGB.
+    static func calibrationPrimaryMatrix(
+        rHue: Float, rSat: Float, gHue: Float, gSat: Float, bHue: Float, bSat: Float
+    ) -> simd_float3x3 {
+        func shifted(_ primary: SIMD3<Float>, _ cwNeighbor: SIMD3<Float>, _ ccwNeighbor: SIMD3<Float>, hue: Float, sat: Float) -> SIMD3<Float> {
+            let h = hue * 0.28
+            var v = primary + (h >= 0 ? (cwNeighbor - primary) * h : (ccwNeighbor - primary) * (-h))
+            let lum = proPhotoLight(v)
+            let sScale = sat >= 0 ? (1 + sat * 0.45) : max(0.15, 1 + sat * 0.75)
+            v = SIMD3(repeating: lum) + (v - SIMD3(repeating: lum)) * sScale
+            return v
+        }
+        let rCol = shifted(SIMD3(1, 0, 0), SIMD3(1, 1, 0), SIMD3(1, 0, 1), hue: rHue, sat: rSat)
+        let gCol = shifted(SIMD3(0, 1, 0), SIMD3(0, 1, 1), SIMD3(1, 1, 0), hue: gHue, sat: gSat)
+        let bCol = shifted(SIMD3(0, 0, 1), SIMD3(1, 0, 1), SIMD3(0, 1, 1), hue: bHue, sat: bSat)
+        // Normalize rows so D50 white (1, 1, 1) maps strictly to (1, 1, 1).
+        let rowSum = rCol + gCol + bCol
+        let inv = SIMD3(
+            rowSum.x > 1e-4 ? 1 / rowSum.x : 1,
+            rowSum.y > 1e-4 ? 1 / rowSum.y : 1,
+            rowSum.z > 1e-4 ? 1 / rowSum.z : 1
+        )
+        return simd_float3x3(columns: (rCol * inv, gCol * inv, bCol * inv))
+    }
+
+    @inline(__always)
+    private static func applyLinearStage(_ raw: SIMD3<Float>, params: Params, luts: TransferLUTs) -> SIMD3<Float> {
+        var lin = luts.decodeROMM(raw)
+        if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
+        if params.calibrationActive {
+            lin = simd_max(params.calibrationMatrix * lin, .zero)
+            if abs(params.shadowTint) > 1e-5 {
+                let y = clamp01(proPhotoLight(lin))
+                let w = (1 - y) * (1 - y) * params.shadowTint * 0.08
+                lin = simd_max(SIMD3(lin.x * (1 + w * 0.5), lin.y * (1 - w), lin.z * (1 + w * 0.5)), .zero)
+            }
+        }
+        if params.exposureActive { lin *= params.exposureGain }
+        return lin
+    }
+
+    @inline(__always)
+    private static func applyVignettePixel(
+        _ rgb: SIMD3<Float>, x: Int, y: Int, width: Int, height: Int, params: Params, luts: TransferLUTs
+    ) -> SIMD3<Float> {
+        let u = (Float(x) + 0.5) / Float(max(1, width)) * 2 - 1
+        let v = (Float(y) + 0.5) / Float(max(1, height)) * 2 - 1
+        let aspect = Float(width) / Float(max(1, height))
+        let round = params.vignetteRoundness
+        let ax: Float = round > 0 ? (1 + round * (aspect > 1 ? aspect - 1 : 0)) : 1
+        let ay: Float = round > 0 ? (1 + round * (aspect < 1 ? (1 / aspect) - 1 : 0)) : 1
+        let px = abs(u * ax)
+        let py = abs(v * ay)
+        let pExp: Float = round < 0 ? (2 + (-round) * 4.5) : 2
+        let dist = powf(powf(px, pExp) + powf(py, pExp), 1 / pExp)
+        let mid = 0.20 + params.vignetteMidpoint * 0.95
+        let feather = max(0.05, params.vignetteFeather * 0.85)
+        let mask = smoothstep(mid - feather * 0.5, mid + feather * 0.5 + 0.35, dist)
+        guard mask > 1e-5 else { return rgb }
+        let strength = mask * params.vignetteAmount
+        if params.vignetteStyle == 3 {
+            let target: Float = strength >= 0 ? 1 : 0
+            return clamp01(rgb + (SIMD3(repeating: target) - rgb) * abs(strength) * 0.85)
+        } else if params.vignetteStyle == 2 {
+            let factor = exp2f(strength * 1.45)
+            return clamp01(rgb * factor)
+        } else {
+            // Highlight Priority (LrC default style 1): linear exposure falloff with highlight protection.
+            var lin = luts.decodeMelissa(rgb)
+            let yLin = max(0, proPhotoLight(lin))
+            let hlProtect = strength < 0 ? (1 - params.vignetteHighlights * smoothstep(0.35, 1.0, yLin) * 0.75) : 1
+            lin *= exp2f(strength * 2.1 * hlProtect)
+            return clamp01(luts.encodeMelissa(simd_max(lin, .zero)))
+        }
+    }
+
+    // MARK: - Fast Linear-Only Path (WB + Calibration + Exposure)
 
     private static func renderLinearOnly(
         _ image: RGBImage, params: Params, luts: TransferLUTs
@@ -491,10 +625,6 @@ enum NativePostDevelop {
         let width = image.width, height = image.height
         let inputPixels = image.pixels
         var output = [Float](repeating: 0, count: inputPixels.count)
-        let wbOn = params.wbActive
-        let wbMat = params.wbMatrix
-        let expOn = params.exposureActive
-        let expGain = params.exposureGain
 
         try output.withUnsafeMutableBufferPointer { outBuf in
             try inputPixels.withUnsafeBufferPointer { inBuf in
@@ -507,9 +637,7 @@ enum NativePostDevelop {
                     for idx in iStart..<iEnd {
                         let p = idx * 3
                         let raw = SIMD3(clamp01(inPtr.base[p]), clamp01(inPtr.base[p + 1]), clamp01(inPtr.base[p + 2]))
-                        var lin = luts.decodeROMM(raw)
-                        if wbOn { lin = simd_max(wbMat * lin, .zero) }
-                        if expOn { lin *= expGain }
+                        let lin = applyLinearStage(raw, params: params, luts: luts)
                         let enc = luts.encodeROMM(lin)
                         outPtr.base[p] = clamp01(enc.x)
                         outPtr.base[p + 1] = clamp01(enc.y)
@@ -532,7 +660,7 @@ enum NativePostDevelop {
         let width = image.width, height = image.height
         let inputPixels = image.pixels
         var output = [Float](repeating: 0, count: inputPixels.count)
-        let linearActive = params.wbActive || params.exposureActive
+        let linearActive = params.wbActive || params.calibrationActive || params.exposureActive
 
         try output.withUnsafeMutableBufferPointer { outBuf in
             try inputPixels.withUnsafeBufferPointer { inBuf in
@@ -540,28 +668,27 @@ enum NativePostDevelop {
                 let outPtr = MutPtr(base: oBase)
                 let inPtr = RawPtr(base: iBase)
                 try parallelRows(height: height) { yStart, yEnd in
-                    let iStart = yStart * width
-                    let iEnd = yEnd * width
-                    for idx in iStart..<iEnd {
-                        let p = idx * 3
-                        let raw = SIMD3(clamp01(inPtr.base[p]), clamp01(inPtr.base[p + 1]), clamp01(inPtr.base[p + 2]))
-                        var rgb: SIMD3<Float>
-                        if linearActive {
-                            var lin = luts.decodeROMM(raw)
-                            if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
-                            if params.exposureActive { lin *= params.exposureGain }
-                            rgb = luts.encodeMelissa(lin)
-                        } else {
-                            rgb = luts.rommToMelissaFast(raw)
-                        }
+                    for y in yStart..<yEnd {
+                        for x in 0..<width {
+                            let idx = y * width + x
+                            let p = idx * 3
+                            let raw = SIMD3(clamp01(inPtr.base[p]), clamp01(inPtr.base[p + 1]), clamp01(inPtr.base[p + 2]))
+                            var rgb: SIMD3<Float>
+                            if linearActive {
+                                rgb = luts.encodeMelissa(applyLinearStage(raw, params: params, luts: luts))
+                            } else {
+                                rgb = luts.rommToMelissaFast(raw)
+                            }
 
-                        if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites) }
-                        if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
-                        if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
-                        let enc = applyFinishingPixel(clamp01(rgb), params: params, luts: luts, frameLUTs: frameLUTs)
-                        outPtr.base[p] = enc.x
-                        outPtr.base[p + 1] = enc.y
-                        outPtr.base[p + 2] = enc.z
+                            if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites) }
+                            if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
+                            if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
+                            let enc = applyFinishingPixel(clamp01(rgb), x: x, y: y, width: width, height: height,
+                                                          params: params, luts: luts, frameLUTs: frameLUTs)
+                            outPtr.base[p] = enc.x
+                            outPtr.base[p + 1] = enc.y
+                            outPtr.base[p + 2] = enc.z
+                        }
                     }
                 }
             }
@@ -580,9 +707,9 @@ enum NativePostDevelop {
         let width = image.width, height = image.height
         let pixelCount = width * height
         let inputPixels = image.pixels
-        let linearActive = params.wbActive || params.exposureActive
+        let linearActive = params.wbActive || params.calibrationActive || params.exposureActive
         let hasToneRecovery = params.highlights != 0 || params.shadows != 0
-        let hasPresence = params.texture != 0 || params.clarity != 0
+        let hasPresence = params.texture != 0 || params.clarity != 0 || params.sharpness > 1e-4
 
         var workRGB = [Float](repeating: 0, count: pixelCount * 3)
         var lumBuf = [Float](repeating: 0, count: pixelCount)
@@ -606,9 +733,7 @@ enum NativePostDevelop {
                             let lin: SIMD3<Float>
                             let mel: SIMD3<Float>
                             if linearActive {
-                                var l = luts.decodeROMM(raw)
-                                if params.wbActive { l = simd_max(params.wbMatrix * l, .zero) }
-                                if params.exposureActive { l *= params.exposureGain }
+                                let l = applyLinearStage(raw, params: params, luts: luts)
                                 lin = l
                                 mel = luts.encodeMelissa(l)
                             } else {
@@ -677,7 +802,8 @@ enum NativePostDevelop {
                                     if params.whites != 0 { rgb = applyWhites(rgb, whites: params.whites) }
                                     if let bLUT = frameLUTs.blacks { rgb = applyBlacks(rgb, lut: bLUT) }
                                     if let cLUT = frameLUTs.contrast { rgb = applyContrast(rgb, lut: cLUT) }
-                                    let enc = applyFinishingPixel(clamp01(rgb), params: params, luts: luts, frameLUTs: frameLUTs)
+                                    let enc = applyFinishingPixel(clamp01(rgb), x: x, y: y, width: width, height: height,
+                                                                  params: params, luts: luts, frameLUTs: frameLUTs)
                                     outPtr.base[p] = enc.x
                                     outPtr.base[p + 1] = enc.y
                                     outPtr.base[p + 2] = enc.z
@@ -825,7 +951,8 @@ enum NativePostDevelop {
                                     }
                                 }
 
-                                let enc = applyFinishingPixel(rgb, params: params, luts: luts, frameLUTs: frameLUTs)
+                                let enc = applyFinishingPixel(rgb, x: x, y: y, width: width, height: height,
+                                                              params: params, luts: luts, frameLUTs: frameLUTs)
                                 outPtr.base[p] = enc.x
                                 outPtr.base[p + 1] = enc.y
                                 outPtr.base[p + 2] = enc.z
@@ -841,6 +968,10 @@ enum NativePostDevelop {
     @inline(__always)
     private static func applyFinishingPixel(
         _ input: SIMD3<Float>,
+        x: Int,
+        y: Int,
+        width: Int,
+        height: Int,
         params: Params,
         luts: TransferLUTs,
         frameLUTs: FrameLUTs
@@ -857,6 +988,9 @@ enum NativePostDevelop {
         }
         if let gLUT = frameLUTs.colorGrade {
             rgb = applyColorGrade(rgb, lut: gLUT)
+        }
+        if params.vignetteActive {
+            rgb = applyVignettePixel(rgb, x: x, y: y, width: width, height: height, params: params, luts: luts)
         }
         return clamp01(luts.melissaToRommFast(clamp01(rgb)))
     }

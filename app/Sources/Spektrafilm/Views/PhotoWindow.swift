@@ -5,8 +5,10 @@ struct PhotoWindow: View {
     @Bindable var session: PhotoSession
     @Environment(\.undoManager) private var undoManager
     @AppStorage("postRenderMode") private var postRenderMode = PostRenderMode.automatic
+    @AppStorage("showsHistogram") private var showsHistogram = true
     @AppStorage("panelWidth") private var savedPanelWidth: Double = Double(Size.panelWidth)
     @State private var livePanelWidth: CGFloat?
+    @State private var looksStore = LooksStore.shared
 
     private var activePanelWidth: CGFloat {
         min(max(livePanelWidth ?? CGFloat(savedPanelWidth), Size.panelMinWidth), Size.panelMaxWidth)
@@ -66,22 +68,113 @@ struct PhotoWindow: View {
                 }
                 .help("Zoom")
             }
+            ToolbarSpacer(.fixed)
+            // Global geometry & transform tools
             ToolbarItemGroup {
                 Toggle(isOn: Binding { session.isCropping } set: { $0 ? session.beginCrop() : session.commitCrop() }) {
                     Label("Crop", systemImage: "crop")
                 }
                 .help("Crop & Straighten (R)")
-                Toggle(isOn: $session.isSplitComparing) { Label("Compare", systemImage: "square.split.2x1") }
-                    .help("Compare with the original. Hold \\ to see the whole original.")
-                    .disabled(session.isCropping)
+                Button { session.rotate(clockwise: false) } label: {
+                    Label("Rotate Left", systemImage: "rotate.left")
+                }
+                .help("Rotate Left (⌘[)")
+                Button { session.rotate(clockwise: true) } label: {
+                    Label("Rotate Right", systemImage: "rotate.right")
+                }
+                .help("Rotate Right (⌘])")
             }
             ToolbarSpacer(.fixed)
+            // Canvas inspection & view options
+            ToolbarItemGroup {
+                Toggle(isOn: $session.isSplitComparing) { Label("Compare", systemImage: "square.split.2x1") }
+                    .help("Split comparison (⌘⌥C). Hold \\ to peek original.")
+                    .disabled(session.isCropping)
+                Toggle(isOn: $session.showsClipping) {
+                    Label("Clipping", systemImage: "sun.max.trianglebadge.exclamationmark")
+                }
+                .help("Show shadow & highlight clipping (J)")
+                .disabled(session.isCropping)
+                Menu {
+                    Toggle("Show Histogram", isOn: $showsHistogram)
+                    Toggle("Show Print Border", isOn: $session.showsPrintBorder)
+                    Divider()
+                    Picker("Surround", selection: $session.surround) {
+                        ForEach(Surround.allCases) { Text($0.label).tag($0) }
+                    }
+                    Divider()
+                    Picker("Crop Grid", selection: $session.cropGrid) {
+                        ForEach(CropGrid.allCases) { Text($0.label).tag($0) }
+                    }
+                } label: {
+                    Label("View Options", systemImage: "eye")
+                }
+                .help("Canvas and display options")
+            }
+            ToolbarSpacer(.fixed)
+            // Quick looks & photo actions
+            ToolbarItemGroup {
+                Menu {
+                    if looksStore.looks.isEmpty {
+                        Text("No Saved Looks")
+                    } else {
+                        ForEach(looksStore.looks) { saved in
+                            Button {
+                                session.apply(saved)
+                            } label: {
+                                if session.shows(saved) {
+                                    Label(saved.name, systemImage: "checkmark")
+                                } else {
+                                    Text(saved.name)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Save Look…") {
+                        session.tool = .looks
+                        session.showsPanel = true
+                        session.isNamingLook = true
+                    }
+                    Button("Manage Looks") {
+                        if session.isCropping { session.commitCrop() }
+                        withAnimation(Motion.detent) { session.tool = .looks }
+                        session.showsPanel = true
+                    }
+                } label: {
+                    Label("Looks", systemImage: "square.stack.3d.up")
+                }
+                .help("Apply or save looks")
+
+                Menu {
+                    Button("Copy Settings") { session.copyLook() }
+                    Button("Paste Settings") { session.pasteLook() }
+                    Divider()
+                    Picker("Source Input", selection: $session.sourceSettings.kind) {
+                        ForEach(SourceKind.allCases) { Text($0.label).tag($0) }
+                    }
+                    Button("Color Science") {
+                        if session.isCropping { session.commitCrop() }
+                        withAnimation(Motion.detent) { session.tool = .science }
+                        session.showsPanel = true
+                    }
+                    Divider()
+                    Button("Reset \(session.tool.title)") { session.reset(tool: session.tool) }
+                        .disabled(!session.canReset(tool: session.tool))
+                    Button("Reset All Adjustments") { session.resetAll() }
+                } label: {
+                    Label("Actions", systemImage: "ellipsis.circle")
+                }
+                .help("Settings, input mode, and reset actions")
+            }
+            ToolbarSpacer(.fixed)
+            // Output & inspector
             ToolbarItemGroup {
                 Button { session.presentExport() } label: { Label("Export", systemImage: "square.and.arrow.up") }
                     .help("Export a copy at full resolution (⌘E)")
                     .disabled(session.activity != nil)
-                Toggle(isOn: $session.showsPanel) { Label("Panel", systemImage: "sidebar.trailing") }
-                    .help("Show or hide the panel")
+                Toggle(isOn: $session.showsPanel) { Label("Inspector", systemImage: "sidebar.trailing") }
+                    .help("Show or hide the inspector (⌘⌥I)")
             }
             if session.lightroomTarget != nil {
                 ToolbarSpacer(.fixed)

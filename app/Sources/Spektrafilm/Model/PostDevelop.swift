@@ -63,8 +63,9 @@ struct PostDevelopSettings: Codable, Equatable, Sendable {
         return zip(inputs, inputs.dropFirst()).allSatisfy { $0.0 < $0.1 }
     }
 
-    /// Natural cubic spline matching Adobe Camera Raw / Lightroom Classic tone curves,
-    /// with flat clamping outside the endpoints and output clamped to [0, 1].
+    /// Monotone cubic Hermite spline (Fritsch-Carlson / Brodlie) matching Adobe Camera Raw's
+    /// `dng_spline_solver` used by Lightroom Classic PV2012 tone curves, with flat clamping
+    /// outside shifted endpoints and output clamped to [0, 1].
     static func sampleCurve(_ points: [Int]) -> [Float] {
         guard validCurve(points) else {
             return (0...255).map { Float($0) / 255 }
@@ -73,28 +74,62 @@ struct PostDevelopSettings: Codable, Equatable, Sendable {
         let xs = (0..<n).map { Double(points[$0 * 2]) }
         let ys = (0..<n).map { Double(points[$0 * 2 + 1]) / 255.0 }
         let hs = (0..<(n - 1)).map { xs[$0 + 1] - xs[$0] }
-        var second = [Double](repeating: 0, count: n)
-        if n > 2 {
-            var a = [Double](repeating: 0, count: n)
-            var b = [Double](repeating: 1, count: n)
-            var c = [Double](repeating: 0, count: n)
-            var d = [Double](repeating: 0, count: n)
+        let ss = (0..<(n - 1)).map { (ys[$0 + 1] - ys[$0]) / hs[$0] }
+
+        var m = [Double](repeating: 0, count: n)
+        if n == 2 {
+            m[0] = ss[0]
+            m[1] = ss[0]
+        } else {
+            // Interior tangents: weighted harmonic mean preserving monotonicity (Adobe DNG SDK dng_spline.cpp).
             for i in 1..<(n - 1) {
-                a[i] = hs[i - 1]
-                b[i] = 2 * (hs[i - 1] + hs[i])
-                c[i] = hs[i]
-                d[i] = 6 * ((ys[i + 1] - ys[i]) / hs[i] - (ys[i] - ys[i - 1]) / hs[i - 1])
+                let s0 = ss[i - 1], s1 = ss[i]
+                if s0 * s1 > 0 {
+                    let w1 = 2 * hs[i] + hs[i - 1]
+                    let w2 = hs[i] + 2 * hs[i - 1]
+                    m[i] = (w1 + w2) / (w1 / s0 + w2 / s1)
+                } else {
+                    m[i] = 0
+                }
             }
-            for i in 1..<n {
-                let factor = a[i] / b[i - 1]
-                b[i] -= factor * c[i - 1]
-                d[i] -= factor * d[i - 1]
+            // Non-centered three-point endpoint tangents clamped to prevent overshoot.
+            var m0 = ((2 * hs[0] + hs[1]) * ss[0] - hs[0] * ss[1]) / (hs[0] + hs[1])
+            if m0 * ss[0] <= 0 {
+                m0 = 0
+            } else if ss[0] * ss[1] < 0, abs(m0) > abs(3 * ss[0]) {
+                m0 = 3 * ss[0]
             }
-            second[n - 1] = d[n - 1] / b[n - 1]
-            for i in stride(from: n - 2, through: 0, by: -1) {
-                second[i] = (d[i] - c[i] * second[i + 1]) / b[i]
+            m[0] = m0
+
+            let last = n - 1
+            var mn = ((2 * hs[last - 1] + hs[last - 2]) * ss[last - 1] - hs[last - 1] * ss[last - 2])
+                / (hs[last - 1] + hs[last - 2])
+            if mn * ss[last - 1] <= 0 {
+                mn = 0
+            } else if ss[last - 1] * ss[last - 2] < 0, abs(mn) > abs(3 * ss[last - 1]) {
+                mn = 3 * ss[last - 1]
+            }
+            m[last] = mn
+
+            // Fritsch-Carlson radial monotonicity cap (alpha^2 + beta^2 <= 9).
+            for i in 0..<(n - 1) {
+                let s = ss[i]
+                if abs(s) < 1e-12 {
+                    m[i] = 0
+                    m[i + 1] = 0
+                } else {
+                    let alpha = m[i] / s
+                    let beta = m[i + 1] / s
+                    let r2 = alpha * alpha + beta * beta
+                    if r2 > 9 {
+                        let tau = 3.0 / sqrt(r2)
+                        m[i] = tau * alpha * s
+                        m[i + 1] = tau * beta * s
+                    }
+                }
             }
         }
+
         var segment = 0
         return (0...255).map { sample in
             let x = Double(sample)
@@ -103,9 +138,13 @@ struct PostDevelopSettings: Codable, Equatable, Sendable {
             while segment + 2 < n && xs[segment + 1] < x { segment += 1 }
             let h = hs[segment]
             let t = min(1, max(0, (x - xs[segment]) / h))
-            let u = 1 - t
-            let value = u * ys[segment] + t * ys[segment + 1]
-                + ((u * u * u - u) * second[segment] + (t * t * t - t) * second[segment + 1]) * (h * h) / 6.0
+            let t2 = t * t
+            let t3 = t2 * t
+            let h00 = 2 * t3 - 3 * t2 + 1
+            let h10 = t3 - 2 * t2 + t
+            let h01 = -2 * t3 + 3 * t2
+            let h11 = t3 - t2
+            let value = h00 * ys[segment] + h10 * h * m[segment] + h01 * ys[segment + 1] + h11 * h * m[segment + 1]
             return Float(min(1, max(0, value)))
         }
     }
@@ -160,7 +199,11 @@ struct LightroomPreset: Identifiable, Sendable {
             "SplitToningHighlightSaturation", "SplitToningBalance", "ColorGradeShadowLum",
             "ColorGradeMidtoneHue", "ColorGradeMidtoneSat", "ColorGradeMidtoneLum",
             "ColorGradeHighlightLum", "ColorGradeGlobalHue", "ColorGradeGlobalSat", "ColorGradeGlobalLum",
-            "ColorGradeBlending"
+            "ColorGradeBlending",
+            "PostCropVignetteAmount", "PostCropVignetteMidpoint", "PostCropVignetteFeather",
+            "PostCropVignetteRoundness", "PostCropVignetteStyle", "PostCropVignetteHighlightContrast",
+            "ShadowTint", "RedHue", "RedSaturation", "GreenHue", "GreenSaturation", "BlueHue", "BlueSaturation",
+            "Sharpness", "SharpenRadius", "SharpenDetail", "SharpenEdgeMasking"
         ] + ["HueAdjustment", "SaturationAdjustment", "LuminanceAdjustment"].flatMap { prefix in
             PostDevelopSettings.mixerBands.map { prefix + $0 }
         } + PostDevelopSettings.mixerBands.map { "GrayMixer" + $0 })

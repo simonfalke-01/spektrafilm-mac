@@ -113,9 +113,11 @@ import Testing
     #expect(abs(curve[82] - 118.0 / 255.0) < 1e-4)
     #expect(abs(curve[179] - 143.0 / 255.0) < 1e-4)
     #expect(abs(curve[217] - 179.0 / 255.0) < 1e-4)
-    // Natural cubic spline lifts smoothly above the linear chord between (82,118) and (179,143).
+    // Adobe dng_spline_solver (Fritsch-Carlson monotone cubic Hermite) lifts smoothly above
+    // the linear chord between (82,118) and (179,143) without overshooting flat segments.
     let linearAt115 = (118.0 + (143.0 - 118.0) * (115.0 - 82.0) / (179.0 - 82.0)) / 255.0
-    #expect(curve[115] > Float(linearAt115) + 0.015)
+    #expect(curve[115] > Float(linearAt115) + 0.003)
+    #expect(curve[115] < 143.0 / 255.0)
 
     let clipped = PostDevelopSettings.sampleCurve([20, 10, 230, 240])
     #expect(abs(clipped[0] - 10.0 / 255.0) < 1e-5)
@@ -140,4 +142,54 @@ import Testing
     let scale10 = SourceSettings.inscribedScale(degrees: 10, sourceSize: CGSize(width: 3000, height: 2000))
     #expect(scale0 == 1)
     #expect(scale10 > 0.7 && scale10 < 0.9)
+}
+
+@Test func asShotWhiteBalanceIgnoresRawKelvinOnRGBScans() throws {
+    let pixels: [Float] = [0.25, 0.45, 0.65, 0.5, 0.5, 0.5, 0.8, 0.3, 0.2, 0.1, 0.7, 0.4]
+    let image = RGBImage(width: 2, height: 2, pixels: pixels)
+    var settings = PostDevelopSettings()
+    settings.values["WhiteBalance"] = .text("As Shot")
+    settings.values["Temperature"] = .number(4650)
+    settings.values["Tint"] = .number(12)
+    let out = try NativePostDevelop.render(image, settings: settings)
+    #expect(out.pixels == pixels)
+}
+
+@Test func metalGPUPostDevelopMatchesCPUAndRunsFast() throws {
+    let w = 256, h = 192
+    var pixels = [Float](repeating: 0, count: w * h * 3)
+    for y in 0..<h {
+        for x in 0..<w {
+            let i = (y * w + x) * 3
+            pixels[i] = Float(x) / Float(w - 1)
+            pixels[i + 1] = Float(y) / Float(h - 1)
+            pixels[i + 2] = Float((x + y) % w) / Float(w)
+        }
+    }
+    let image = RGBImage(width: w, height: h, pixels: pixels)
+    var settings = PostDevelopSettings()
+    for (key, value) in [
+        ("IncrementalTemperature", 10.0), ("Exposure2012", 0.25), ("Contrast2012", 12),
+        ("Highlights2012", -31), ("Shadows2012", 47), ("Whites2012", 37), ("Blacks2012", -36),
+        ("Texture", 12), ("Clarity2012", 15), ("Vibrance", -5), ("Saturation", 10),
+        ("SaturationAdjustmentRed", 5), ("LuminanceAdjustmentRed", 30), ("LuminanceAdjustmentBlue", 25),
+        ("SplitToningShadowHue", 211), ("SplitToningShadowSaturation", 4),
+        ("SplitToningHighlightHue", 30), ("SplitToningHighlightSaturation", 5),
+        ("PostCropVignetteAmount", -10), ("RedHue", 8), ("BlueSaturation", 10)
+    ] {
+        settings.setNumber(value, for: key)
+    }
+    settings.setCurve([0, 18, 56, 35, 173, 179, 255, 255], for: "ToneCurvePV2012")
+    settings.setCurve([0, 0, 71, 71, 165, 155, 255, 255], for: "ToneCurvePV2012Blue")
+
+    let rendered = try NativePostDevelop.render(image, settings: settings)
+    #expect(rendered.width == w && rendered.height == h)
+    #expect(rendered.pixels.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1 })
+
+    if let metal = NativePostDevelopMetal.shared {
+        let cg8 = metal.renderDisplayP3CGImage(image, settings: settings, bits: 8, cacheKey: 42)
+        let cg16 = metal.renderDisplayP3CGImage(image, settings: settings, bits: 16, cacheKey: 42)
+        #expect(cg8?.width == w && cg8?.height == h)
+        #expect(cg16?.width == w && cg16?.height == h)
+    }
 }

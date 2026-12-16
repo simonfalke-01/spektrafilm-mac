@@ -87,7 +87,7 @@ struct CropOverlayView: View {
                                 let hit = hitTest(pt, cropRect: cropRect)
                                 hoverHandle = hit
                                 if hit == .rotate {
-                                    rotateCursorBucket = Self.rotateBucket(at: pt, center: CGPoint(x: cropRect.midX, y: cropRect.midY))
+                                    rotateCursorBucket = Self.rotateBucket(at: pt, cropRect: cropRect)
                                 }
                             case .ended:
                                 hoverHandle = nil
@@ -96,7 +96,7 @@ struct CropOverlayView: View {
                         .pointerStyle(pointerStyle(for: activeHandle ?? hoverHandle, rotateBucket: rotateCursorBucket))
                         .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
                             if activeHandle == .rotate || (activeHandle == nil && hitTest(drag.startLocation, cropRect: cropRect) == .rotate) {
-                                rotateCursorBucket = Self.rotateBucket(at: drag.location, center: CGPoint(x: cropRect.midX, y: cropRect.midY))
+                                rotateCursorBucket = Self.rotateBucket(at: drag.location, cropRect: cropRect)
                             }
                             handleDrag(drag, layout: layout, cropRect: cropRect)
                         }.onEnded { _ in
@@ -399,90 +399,121 @@ struct CropOverlayView: View {
         }
     }
 
-    /// Maps pointer position around the crop center into 24 crisp 15° orientation buckets so the
-    /// curved double-arrow always hugs the side or corner the cursor sits next to.
-    private static func rotateBucket(at point: CGPoint, center: CGPoint) -> Int {
-        let swiftAngle = atan2(point.y - center.y, point.x - center.x)
+    /// Maps pointer position relative to `cropRect` into 24 crisp 15° orientation buckets so the
+    /// curved double-arrow always opens directly inward toward the targeted edge or corner
+    /// (e.g., opening upward along the bottom edge, downward along the top edge, and curving around each corner).
+    private static func rotateBucket(at point: CGPoint, cropRect: CGRect) -> Int {
+        // Vector from the closest point on the crop rectangle to the pointer gives exact edge
+        // normals on all 4 sides and smooth 360° corner wrapping at all 4 corners.
+        let clampedX = min(max(point.x, cropRect.minX), cropRect.maxX)
+        let clampedY = min(max(point.y, cropRect.minY), cropRect.maxY)
+        let dx = point.x - clampedX
+        let dy = point.y - clampedY
+        let swiftAngle: CGFloat
+        if abs(dx) > 0.5 || abs(dy) > 0.5 {
+            swiftAngle = atan2(dy, dx)
+        } else {
+            swiftAngle = atan2(point.y - cropRect.midY, point.x - cropRect.midX)
+        }
+        // bucket 0 = top edge (swiftAngle = -π/2); bucket 12 = bottom edge (+π/2);
+        // bucket 6 = left edge (π); bucket 18 = right edge (0).
         let appKitDeg = -((swiftAngle + .pi / 2) * 180 / .pi)
         let raw = Int((appKitDeg / 15).rounded())
         return ((raw % 24) + 24) % 24
     }
 
-    /// 24 pre-rendered Retina curved double-arrow cursor images matching macOS frameResize proportions
-    /// (sleek 1.35pt black core, crisp 1.1pt white border, subtle cursor drop shadow, sharp arrowheads).
+    /// 24 pre-rendered @2x Retina curved double-arrow cursor images matching macOS frameResize proportions
+    /// (sleek 1.35pt black core, crisp 1.1pt white outline, subtle cursor shadow, sharp arrowheads).
     private static let rotateCursorImages: [Image] = (0..<24).map { bucket in
         let angleDeg = CGFloat(bucket) * 15
-        let size = NSSize(width: 22, height: 22)
-        let nsImage = NSImage(size: size, flipped: false) { _ in
-            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
-            ctx.saveGState()
-            ctx.translateBy(x: 11, y: 11)
-            ctx.rotate(by: angleDeg * .pi / 180)
-
-            // Sleek 84° curved arc hugging the top edge (radius 6.2pt centered slightly below hotspot)
-            let arcCenter = CGPoint(x: 0, y: -3.2)
-            let r: CGFloat = 7.4
-            let aStart: CGFloat = 50 * .pi / 180
-            let aEnd: CGFloat = 130 * .pi / 180
-
-            let shaft = CGMutablePath()
-            shaft.addArc(center: arcCenter, radius: r, startAngle: aStart, endAngle: aEnd, clockwise: false)
-
-            func headPath(angle: CGFloat, dir: CGFloat) -> CGMutablePath {
-                let p = CGMutablePath()
-                let tipBase = CGPoint(x: arcCenter.x + cos(angle) * r, y: arcCenter.y + sin(angle) * r)
-                let tx = -sin(angle) * dir
-                let ty = cos(angle) * dir
-                let nx = cos(angle)
-                let ny = sin(angle)
-                let tip = CGPoint(x: tipBase.x + tx * 2.5, y: tipBase.y + ty * 2.5)
-                let back = CGPoint(x: tipBase.x - tx * 1.9, y: tipBase.y - ty * 1.9)
-                p.move(to: tip)
-                p.addLine(to: CGPoint(x: back.x + nx * 2.6, y: back.y + ny * 2.6))
-                p.addLine(to: CGPoint(x: back.x - nx * 2.6, y: back.y - ny * 2.6))
-                p.closeSubpath()
-                return p
-            }
-
-            let rightHead = headPath(angle: aStart, dir: -1)
-            let leftHead = headPath(angle: aEnd, dir: 1)
-
-            // Subtle macOS cursor shadow + crisp white outer outline
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 0, height: -0.8), blur: 1.4, color: NSColor.black.withAlphaComponent(0.35).cgColor)
-            ctx.setStrokeColor(NSColor.white.cgColor)
-            ctx.setFillColor(NSColor.white.cgColor)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.setLineWidth(3.6)
-            ctx.addPath(shaft)
-            ctx.strokePath()
-            for head in [rightHead, leftHead] {
-                ctx.setLineWidth(2.1)
-                ctx.addPath(head)
-                ctx.strokePath()
-                ctx.addPath(head)
-                ctx.fillPath()
-            }
-            ctx.restoreGState()
-
-            // Razor-sharp black interior matching macOS native cursors
-            ctx.setStrokeColor(NSColor.black.cgColor)
-            ctx.setFillColor(NSColor.black.cgColor)
-            ctx.setLineCap(.round)
-            ctx.setLineJoin(.round)
-            ctx.setLineWidth(1.45)
-            ctx.addPath(shaft)
-            ctx.strokePath()
-            ctx.addPath(rightHead)
-            ctx.fillPath()
-            ctx.addPath(leftHead)
-            ctx.fillPath()
-
-            ctx.restoreGState()
-            return true
+        let scale = 2
+        let ptSize = 22
+        let pxSize = ptSize * scale
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: pxSize,
+            height: pxSize,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return Image(systemName: "arrow.triangle.2.circlepath")
         }
-        return Image(nsImage: nsImage)
+        ctx.scaleBy(x: CGFloat(scale), y: CGFloat(scale))
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.translateBy(x: CGFloat(ptSize) / 2, y: CGFloat(ptSize) / 2)
+        // Standard CGContext is bottom-up (+Y up): bucket 0 draws the arc at +Y opening downward
+        // (hugging the top edge). Rotating CCW by +angleDeg places bucket 6 on left (opening right),
+        // bucket 12 on bottom (opening upward), and bucket 18 on right (opening left).
+        ctx.rotate(by: angleDeg * .pi / 180)
+
+        let arcCenter = CGPoint(x: 0, y: -3.2)
+        let r: CGFloat = 7.4
+        let aStart: CGFloat = 50 * .pi / 180
+        let aEnd: CGFloat = 130 * .pi / 180
+
+        let shaft = CGMutablePath()
+        shaft.addArc(center: arcCenter, radius: r, startAngle: aStart, endAngle: aEnd, clockwise: false)
+
+        func headPath(angle: CGFloat, dir: CGFloat) -> CGMutablePath {
+            let p = CGMutablePath()
+            let tipBase = CGPoint(x: arcCenter.x + cos(angle) * r, y: arcCenter.y + sin(angle) * r)
+            let tx = -sin(angle) * dir
+            let ty = cos(angle) * dir
+            let nx = cos(angle)
+            let ny = sin(angle)
+            let tip = CGPoint(x: tipBase.x + tx * 2.5, y: tipBase.y + ty * 2.5)
+            let back = CGPoint(x: tipBase.x - tx * 1.9, y: tipBase.y - ty * 1.9)
+            p.move(to: tip)
+            p.addLine(to: CGPoint(x: back.x + nx * 2.5, y: back.y + ny * 2.5))
+            p.addLine(to: CGPoint(x: back.x - nx * 2.5, y: back.y - ny * 2.5))
+            p.closeSubpath()
+            return p
+        }
+
+        let rightHead = headPath(angle: aStart, dir: -1)
+        let leftHead = headPath(angle: aEnd, dir: 1)
+
+        // Subtle macOS cursor shadow + crisp white border
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -0.75), blur: 1.3,
+                      color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+        ctx.setStrokeColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.setLineWidth(3.5)
+        ctx.addPath(shaft)
+        ctx.strokePath()
+        for head in [rightHead, leftHead] {
+            ctx.setLineWidth(2.0)
+            ctx.addPath(head)
+            ctx.strokePath()
+            ctx.addPath(head)
+            ctx.fillPath()
+        }
+        ctx.restoreGState()
+
+        // Razor-sharp black interior matching macOS native cursors
+        ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: 1))
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+        ctx.setLineWidth(1.4)
+        ctx.addPath(shaft)
+        ctx.strokePath()
+        ctx.addPath(rightHead)
+        ctx.fillPath()
+        ctx.addPath(leftHead)
+        ctx.fillPath()
+
+        guard let cgImage = ctx.makeImage() else {
+            return Image(systemName: "arrow.triangle.2.circlepath")
+        }
+        return Image(cgImage, scale: CGFloat(scale), label: Text("Rotate"))
     }
 
     private func handleDrag(_ drag: DragGesture.Value, layout: LayoutGeometry, cropRect: CGRect) {

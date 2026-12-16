@@ -132,7 +132,22 @@ final class PhotoSession {
     }
     var expandedGroups: Set<String> = []
     var expandedPanels: Set<String> = ["basic"]
+    /// Optional inspector cards explicitly revealed by the user via the panel '+' menu.
+    var shownModules: Set<String> = []
     var tool = Tool.film
+
+    func showsModule(_ id: String, active: Bool) -> Bool {
+        active || shownModules.contains(id)
+    }
+
+    func toggleModule(_ id: String) {
+        if shownModules.contains(id) {
+            shownModules.remove(id)
+        } else {
+            shownModules.insert(id)
+            cardExpansion[id] = true
+        }
+    }
     // Canvas zoom: commands go to the canvas, the canvas reports back.
     private(set) var zoomCommand: ZoomCommand?
     private(set) var zoomCommandID = 0
@@ -480,14 +495,25 @@ final class PhotoSession {
         guard isCropping else { return }
         let nextTransform = cropDraft
         let nextTurns = cropDraftQuarterTurns
-        isCropping = false
-        isStraightening = false
         var nextSource = sourceSettings
         nextSource.transform = nextTransform
         nextSource.quarterTurns = nextTurns
         if nextSource != sourceSettings {
+            // Synchronously frame the preview before leaving Crop mode so the canvas never
+            // flashes the uncropped/unrotated image while the full pipeline reframes.
+            if let src = cropPreview ?? uncroppedOriginal, let immediate = src.framed(using: nextSource) {
+                rendered = immediate
+            }
+            if let orig = uncroppedOriginal, let immediateOrig = orig.framed(using: nextSource) {
+                original = immediateOrig
+            }
+            isCropping = false
+            isStraightening = false
             sourceSettings = nextSource
             commitNow(named: "Crop & Straighten")
+        } else {
+            isCropping = false
+            isStraightening = false
         }
     }
 
@@ -839,12 +865,26 @@ struct DetailTile {
 }
 
 private extension NSImage {
+    private static let fastCIContext = CIContext()
+
     /// Instant GPU-backed 90° quarter-turn or mirror transform for zero-latency preview updates.
     func transformed(orientation: CGImagePropertyOrientation) -> NSImage {
         guard let cg = cgImage(forProposedRect: nil, context: nil, hints: nil) else { return self }
         let ci = CIImage(cgImage: cg).oriented(orientation)
-        let ctx = CIContext()
-        guard let out = ctx.createCGImage(ci, from: ci.extent) else { return self }
+        guard let out = Self.fastCIContext.createCGImage(ci, from: ci.extent, format: .RGBA8,
+                                                         colorSpace: cg.colorSpace ?? ColorSpaceOption.displayP3.space)
+        else { return self }
+        return NSImage(cgImage: out, size: NSSize(width: out.width, height: out.height))
+    }
+
+    /// Synchronous crop, straighten, flip, and quarter-turn framing for zero-flash crop commits.
+    func framed(using source: SourceSettings) -> NSImage? {
+        guard let cg = cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        let ci = source.framed(CIImage(cgImage: cg))
+        guard !ci.extent.isEmpty,
+              let out = Self.fastCIContext.createCGImage(ci, from: ci.extent, format: .RGBA8,
+                                                         colorSpace: cg.colorSpace ?? ColorSpaceOption.displayP3.space)
+        else { return nil }
         return NSImage(cgImage: out, size: NSSize(width: out.width, height: out.height))
     }
 }

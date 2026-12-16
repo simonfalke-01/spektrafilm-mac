@@ -57,21 +57,31 @@ struct FilmPanel: View {
             ExposureInstrument(session: session)
         }
 
-        AdjustmentCard(title: "Format", isExpanded: session.cardExpanded("film.format")) {
-            FormatInstrument(session: session)
-        }
-
         development
-        base
         grain
         halation
-        couplers
-        AdjustmentCard(title: "Lens Color Filter", isExpanded: session.cardExpanded("camera.filter")) {
-            MenuRow("Filter", selection: camera.colorFilter)
-            Text("Applies an optical color filter before film exposure. Strongest on black-and-white and slide stocks.")
-                .font(TypeStyle.caption).foregroundStyle(Color.textMuted)
+
+        if session.showsModule("film.format", active: abs(session.cameraSettings.formatMM - Look().camera.formatMM) > 0.01 || session.cameraSettings.lensBlurUM > 0.001) {
+            AdjustmentCard(title: "Format", isExpanded: session.cardExpanded("film.format")) {
+                FormatInstrument(session: session)
+            }
         }
-        DiffusionCard(id: "camera.diffusion", title: "Lens Diffusion Filter", settings: camera.diffusion, session: session)
+        if session.showsModule("film.base", active: session.filmTone.base.on) {
+            base
+        }
+        if session.showsModule("film.couplers", active: session.filmCouplers.on) {
+            couplers
+        }
+        if session.showsModule("camera.filter", active: session.cameraSettings.colorFilter != .none) {
+            AdjustmentCard(title: "Lens Color Filter", isExpanded: session.cardExpanded("camera.filter")) {
+                MenuRow("Filter", selection: camera.colorFilter)
+                Text("Applies an optical color filter before film exposure. Strongest on black-and-white and slide stocks.")
+                    .font(TypeStyle.caption).foregroundStyle(Color.textMuted)
+            }
+        }
+        if session.showsModule("camera.diffusion", active: session.cameraSettings.diffusion.on) {
+            DiffusionCard(id: "camera.diffusion", title: "Lens Diffusion Filter", settings: camera.diffusion, session: session)
+        }
     }
 
     /// The film's development (`film_render.chemistry`): contrast by layer and channel, and exhaustion.
@@ -326,56 +336,70 @@ struct PrintPanel: View {
                           help: "Gamma of the paper's density curves.")
             }
 
-            AdjustmentCard(title: "Preflash", isOn: preflashOn,
-                           isExpanded: session.cardExpanded("print.preflash", default: session.printSettings.preflashEV > 0)) {
-                SliderRow(title: "Exposure", value: print.preflashEV, range: 0...2, defaultValue: 0.25, step: 0.01,
-                          help: "Uniform pre-exposure flash to preserve paper highlight detail.")
-                CardHeading(title: "Preflash Color")
-                FiltrationPad(yellow: print.preflashY, magenta: print.preflashM)
-            }
-
-            AdjustmentCard(title: "Chemistry", isOn: print.chemistry.on,
-                           isExpanded: session.cardExpanded("print.chemistry", default: session.printSettings.chemistry.on)) {
-                SliderRow(title: "Fast layer", value: print.chemistry.fastLayer, range: 0.5...2, defaultValue: 1)
-                SliderRow(title: "Slow layers", value: print.chemistry.slowLayers, range: 0.5...2, defaultValue: 1)
-                SliderRow(title: "Developer exhaustion", value: print.chemistry.exhaustion, range: 0...1, defaultValue: 0,
-                          help: "Softens highlight shoulder roll-off while preserving mid-gray density.")
-                AdvancedSection(isExpanded: session.advanced("chemistry")) {
-                    SliderRow(title: "Red contrast", value: print.chemistry.channelGamma.r, range: 0.5...2, defaultValue: 1,
-                              style: .channel(ChannelChoice.red.color))
-                    SliderRow(title: "Green contrast", value: print.chemistry.channelGamma.g, range: 0.5...2, defaultValue: 1,
-                              style: .channel(ChannelChoice.green.color))
-                    SliderRow(title: "Blue contrast", value: print.chemistry.channelGamma.b, range: 0.5...2, defaultValue: 1,
-                              style: .channel(ChannelChoice.blue.color))
+            if session.showsModule("print.preflash", active: session.printSettings.preflashEV > 0) {
+                AdjustmentCard(title: "Preflash", isOn: preflashOn,
+                               isExpanded: session.cardExpanded("print.preflash", default: session.printSettings.preflashEV > 0)) {
+                    SliderRow(title: "Exposure", value: print.preflashEV, range: 0...2, defaultValue: 0.25, step: 0.01,
+                              help: "Uniform pre-exposure flash to preserve paper highlight detail.")
+                    CardHeading(title: "Preflash Color")
+                    FiltrationPad(yellow: print.preflashY, magenta: print.preflashM)
                 }
             }
 
-            AdjustmentCard(title: "Glare", isOn: print.glare.on,
-                           isExpanded: session.cardExpanded("print.glare", default: session.printSettings.glare.on)) {
-                SliderRow(title: "Amount", value: print.glare.amount, range: 0...0.25, defaultValue: 0.03,
-                          format: UnitFormat(decimals: 1, unit: "%", scale: 100), step: 0.005)
-                SliderRow(title: "Roughness", value: print.glare.roughness, range: 0...1, defaultValue: 0.7)
-                SliderRow(title: "Blur", value: print.glare.blur, range: 0...3, defaultValue: 0.5, format: .with(2, "px"), step: 0.05)
-            }
-
-            DiffusionCard(id: "print.diffusion", title: "Enlarger Diffusion Filter", settings: print.diffusion, session: session)
-
-            AdjustmentCard(title: "Enlarger Lens", isExpanded: session.cardExpanded("print.lens")) {
-                SliderRow(title: "Softness", value: print.lensBlur, range: 0...5, defaultValue: 0, format: .with(2, "px"), step: 0.05)
-            }
-
-            AdjustmentCard(title: "Enlarger Lamp", isExpanded: session.cardExpanded("print.lamp")) {
-                MenuRow("Lamp", selection: print.lamp)
-                if session.printSettings.lamp == .blackBody {
-                    SliderRow(title: "Temperature", value: print.lampKelvin, range: 2000...10000, defaultValue: 3200,
-                              format: .with(0, "K"), step: 50, style: .temperature)
+            if session.showsModule("print.chemistry", active: session.printSettings.chemistry.on) {
+                AdjustmentCard(title: "Chemistry", isOn: print.chemistry.on,
+                               isExpanded: session.cardExpanded("print.chemistry", default: session.printSettings.chemistry.on)) {
+                    SliderRow(title: "Fast layer", value: print.chemistry.fastLayer, range: 0.5...2, defaultValue: 1)
+                    SliderRow(title: "Slow layers", value: print.chemistry.slowLayers, range: 0.5...2, defaultValue: 1)
+                    SliderRow(title: "Developer exhaustion", value: print.chemistry.exhaustion, range: 0...1, defaultValue: 0,
+                              help: "Softens highlight shoulder roll-off while preserving mid-gray density.")
+                    AdvancedSection(isExpanded: session.advanced("chemistry")) {
+                        SliderRow(title: "Red contrast", value: print.chemistry.channelGamma.r, range: 0.5...2, defaultValue: 1,
+                                  style: .channel(ChannelChoice.red.color))
+                        SliderRow(title: "Green contrast", value: print.chemistry.channelGamma.g, range: 0.5...2, defaultValue: 1,
+                                  style: .channel(ChannelChoice.green.color))
+                        SliderRow(title: "Blue contrast", value: print.chemistry.channelGamma.b, range: 0.5...2, defaultValue: 1,
+                                  style: .channel(ChannelChoice.blue.color))
+                    }
                 }
-                Text("Neutral filtration is calibrated for tungsten-halogen illumination; other lamps default to C0 M50 Y50.")
-                    .font(TypeStyle.caption).foregroundStyle(Color.textMuted)
             }
 
-            AdjustmentCard(title: "Paper Base", isOn: print.base.on, isExpanded: session.cardExpanded("print.base", default: session.printSettings.base.on)) {
-                BaseSliders(base: print.base, film: false)
+            if session.showsModule("print.glare", active: session.printSettings.glare.on) {
+                AdjustmentCard(title: "Glare", isOn: print.glare.on,
+                               isExpanded: session.cardExpanded("print.glare", default: session.printSettings.glare.on)) {
+                    SliderRow(title: "Amount", value: print.glare.amount, range: 0...0.25, defaultValue: 0.03,
+                              format: UnitFormat(decimals: 1, unit: "%", scale: 100), step: 0.005)
+                    SliderRow(title: "Roughness", value: print.glare.roughness, range: 0...1, defaultValue: 0.7)
+                    SliderRow(title: "Blur", value: print.glare.blur, range: 0...3, defaultValue: 0.5, format: .with(2, "px"), step: 0.05)
+                }
+            }
+
+            if session.showsModule("print.diffusion", active: session.printSettings.diffusion.on) {
+                DiffusionCard(id: "print.diffusion", title: "Enlarger Diffusion Filter", settings: print.diffusion, session: session)
+            }
+
+            if session.showsModule("print.lens", active: session.printSettings.lensBlur > 0.001) {
+                AdjustmentCard(title: "Enlarger Lens", isExpanded: session.cardExpanded("print.lens")) {
+                    SliderRow(title: "Softness", value: print.lensBlur, range: 0...5, defaultValue: 0, format: .with(2, "px"), step: 0.05)
+                }
+            }
+
+            if session.showsModule("print.lamp", active: session.printSettings.lamp != Look().print.lamp) {
+                AdjustmentCard(title: "Enlarger Lamp", isExpanded: session.cardExpanded("print.lamp")) {
+                    MenuRow("Lamp", selection: print.lamp)
+                    if session.printSettings.lamp == .blackBody {
+                        SliderRow(title: "Temperature", value: print.lampKelvin, range: 2000...10000, defaultValue: 3200,
+                                  format: .with(0, "K"), step: 50, style: .temperature)
+                    }
+                    Text("Neutral filtration is calibrated for tungsten-halogen illumination; other lamps default to C0 M50 Y50.")
+                        .font(TypeStyle.caption).foregroundStyle(Color.textMuted)
+                }
+            }
+
+            if session.showsModule("print.base", active: session.printSettings.base.on) {
+                AdjustmentCard(title: "Paper Base", isOn: print.base.on, isExpanded: session.cardExpanded("print.base", default: session.printSettings.base.on)) {
+                    BaseSliders(base: print.base, film: false)
+                }
             }
         }
     }
@@ -424,8 +448,10 @@ struct ScanPanel: View {
             SliderRow(title: "Radius", value: scan.sharpenRadius, range: 0...3, defaultValue: 0.7, format: .with(2, "px"), step: 0.05)
         }
 
-        AdjustmentCard(title: "Scanner Lens", isExpanded: session.cardExpanded("scan.lens")) {
-            SliderRow(title: "Softness", value: scan.lensBlur, range: 0...3, defaultValue: 0, format: .with(2, "px"), step: 0.05)
+        if session.showsModule("scan.lens", active: session.scanSettings.lensBlur > 0.001) {
+            AdjustmentCard(title: "Scanner Lens", isExpanded: session.cardExpanded("scan.lens")) {
+                SliderRow(title: "Softness", value: scan.lensBlur, range: 0...3, defaultValue: 0, format: .with(2, "px"), step: 0.05)
+            }
         }
 
         AdjustmentCard(title: "Resolution", isExpanded: session.cardExpanded("scan.resolution")) {

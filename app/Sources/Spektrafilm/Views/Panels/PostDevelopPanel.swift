@@ -55,6 +55,9 @@ struct PostDevelopPanel: View {
             control("Vibrance", "Vibrance", style: .vibrance)
             control("Saturation", "Saturation", style: .saturation)
         }
+        .task {
+            presets = await Task.detached(priority: .utility) { LightroomPreset.library() }.value
+        }
         AdjustmentCard(title: "Tone Curve", isExpanded: session.cardExpanded("develop.post.curve")) {
             if hasCurveEdits {
                 CardResetButton { resetAllCurves() }
@@ -96,7 +99,7 @@ struct PostDevelopPanel: View {
                 .frame(minHeight: Compact.rowHeight)
             }
         }
-        AdjustmentCard(title: "Color Mixer", isExpanded: session.cardExpanded("develop.post.mixer")) {
+        AdjustmentCard(title: "Color Mixer", isExpanded: session.cardExpanded("develop.post.mixer", default: hasMixerEdits)) {
             if hasMixerEdits {
                 CardResetButton { resetMixer() }
             }
@@ -115,7 +118,7 @@ struct PostDevelopPanel: View {
                 }
             }
         }
-        AdjustmentCard(title: "Color Grading", isExpanded: session.cardExpanded("develop.post.grading")) {
+        AdjustmentCard(title: "Color Grading", isExpanded: session.cardExpanded("develop.post.grading", default: hasGradingEdits)) {
             if hasGradingEdits {
                 CardResetButton { resetAllGrading() }
             }
@@ -203,8 +206,36 @@ struct PostDevelopPanel: View {
             control("Blending", "ColorGradeBlending", range: 0...100, fallback: 50, format: .with(0))
             control("Balance", "SplitToningBalance")
         }
-        .task {
-            presets = await Task.detached(priority: .utility) { LightroomPreset.library() }.value
+        if session.showsModule("develop.post.vignette", active: hasVignetteEdits) {
+            AdjustmentCard(title: "Vignette", isExpanded: session.cardExpanded("develop.post.vignette")) {
+                if hasVignetteEdits {
+                    CardResetButton { resetVignette() }
+                }
+            } content: {
+                control("Amount", "PostCropVignetteAmount")
+                control("Midpoint", "PostCropVignetteMidpoint", range: 0...100, fallback: 50, format: .with(0))
+                control("Roundness", "PostCropVignetteRoundness")
+                control("Feather", "PostCropVignetteFeather", range: 0...100, fallback: 50, format: .with(0))
+                control("Highlights", "PostCropVignetteHighlightContrast", range: 0...100, fallback: 0, format: .with(0))
+            }
+        }
+        if session.showsModule("develop.post.calibration", active: hasCalibrationEdits) {
+            AdjustmentCard(title: "Calibration", isExpanded: session.cardExpanded("develop.post.calibration")) {
+                if hasCalibrationEdits {
+                    CardResetButton { resetCalibration() }
+                }
+            } content: {
+                control("Shadows Tint", "ShadowTint", style: .tint)
+                CardHeading(title: "Red Primary").padding(.top, Space.xxs)
+                control("Hue", "RedHue", style: MixerMode.hue.track(for: 0))
+                control("Saturation", "RedSaturation", style: MixerMode.saturation.track(for: 0))
+                CardHeading(title: "Green Primary").padding(.top, Space.xxs)
+                control("Hue", "GreenHue", style: MixerMode.hue.track(for: 3))
+                control("Saturation", "GreenSaturation", style: MixerMode.saturation.track(for: 3))
+                CardHeading(title: "Blue Primary").padding(.top, Space.xxs)
+                control("Hue", "BlueHue", style: MixerMode.hue.track(for: 5))
+                control("Saturation", "BlueSaturation", style: MixerMode.saturation.track(for: 5))
+            }
         }
     }
 
@@ -250,6 +281,35 @@ struct PostDevelopPanel: View {
         [GradeRange.shadow, .midtone, .highlight, .global].contains(where: isGradeActive)
             || session.postDevelop.number("ColorGradeBlending", default: 50) != 50
             || session.postDevelop.number("SplitToningBalance") != 0
+    }
+
+    private var hasVignetteEdits: Bool {
+        session.postDevelop.number("PostCropVignetteAmount") != 0
+    }
+
+    private static let calibrationKeys = [
+        "ShadowTint", "RedHue", "RedSaturation", "GreenHue", "GreenSaturation", "BlueHue", "BlueSaturation"
+    ]
+
+    private var hasCalibrationEdits: Bool {
+        Self.calibrationKeys.contains { session.postDevelop.number($0) != 0 }
+    }
+
+    private func resetVignette() {
+        for key in [
+            "PostCropVignetteAmount", "PostCropVignetteMidpoint", "PostCropVignetteFeather",
+            "PostCropVignetteRoundness", "PostCropVignetteStyle", "PostCropVignetteHighlightContrast"
+        ] {
+            session.postDevelop.values.removeValue(forKey: key)
+        }
+        session.commitNow(named: "Reset Vignette")
+    }
+
+    private func resetCalibration() {
+        for key in Self.calibrationKeys {
+            session.postDevelop.values.removeValue(forKey: key)
+        }
+        session.commitNow(named: "Reset Calibration")
     }
 
     private func resetBasic() {

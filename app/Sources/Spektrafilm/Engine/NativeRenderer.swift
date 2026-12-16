@@ -33,8 +33,9 @@ actor NativeRenderer {
         let source: SourceSettings
         let exact: Bool
     }
-    private var postPreview: (key: PostPreviewKey, image: RGBImage)?
-    private var postFullCache: (key: PostPreviewKey, image: RGBImage)?
+    private var postPreview: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
+    private var postFullCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
+    private var nextCacheID = 1
 
     private func selected(_ look: Look) throws -> FilmPipeline {
         if engine == nil { engine = try FilmPipeline() }
@@ -156,6 +157,7 @@ actor NativeRenderer {
         let p = try parameters(look, pipe, source: source, exact: exact, preview: quick,
                                output: post.isActive ? .proPhoto : .displayP3)
         let scanned: RGBImage
+        var postCacheID = 0
         if post.isActive && (pass == .live || pass == .full) {
             var baseLook = look
             baseLook.post = PostDevelopSettings()
@@ -163,20 +165,32 @@ actor NativeRenderer {
             if pass == .live {
                 if let postPreview, postPreview.key == key {
                     scanned = postPreview.image
+                    postCacheID = postPreview.cacheID
                 } else {
                     scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
-                    postPreview = (key, scanned)
+                    postCacheID = nextCacheID; nextCacheID += 1
+                    postPreview = (key, scanned, postCacheID)
                 }
             } else {
                 if let postFullCache, postFullCache.key == key {
                     scanned = postFullCache.image
+                    postCacheID = postFullCache.cacheID
                 } else {
                     scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
-                    postFullCache = (key, scanned)
+                    postCacheID = nextCacheID; nextCacheID += 1
+                    postFullCache = (key, scanned, postCacheID)
                 }
             }
         } else {
             scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
+        }
+        // Fast fused Metal GPU path: skip CPU round-trips and redundant ProPhoto->DisplayP3 copies.
+        let useDraftGPU = pass == .live || !PostRenderMode.current.usesLightroom || !LightroomPostRenderer.isReady
+        if post.isActive && useDraftGPU,
+           let metal = NativePostDevelopMetal.shared,
+           let directCG = metal.renderDisplayP3CGImage(scanned, settings: post, bits: quick ? 8 : 16, cacheKey: postCacheID) {
+            try Task.checkCancellation()
+            return directCG
         }
         let out = try finishPost(scanned, settings: post, output: .displayP3, linear: false,
                                  pipeline: pipe, draft: pass == .live || !LightroomPostRenderer.isReady)
@@ -199,7 +213,8 @@ actor NativeRenderer {
             scanned = postFullCache.image
         } else {
             scanned = try pipe.process(full, parameters: p, fast: false, digested: true)
-            postFullCache = (key, scanned)
+            let cid = nextCacheID; nextCacheID += 1
+            postFullCache = (key, scanned, cid)
         }
         return try LightroomPostRenderer.submitJob(scanned, adjustments: look.post.values,
                                                    output: .displayP3, linear: false, pipeline: pipe)

@@ -88,6 +88,7 @@ struct AppCommands: Commands {
     @FocusedValue(PhotoSession.self) private var session
     @FocusedValue(\.openPhotos) private var openPhotos
     @Environment(\.openWindow) private var openWindow
+    @AppStorage("showsHistogram") private var showsHistogram = true
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
@@ -222,6 +223,8 @@ struct AppCommands: Commands {
             Divider()
             Toggle("Show Panel", isOn: binding(\.showsPanel, default: true))
                 .keyboardShortcut("i", modifiers: [.command, .option])
+            Toggle("Show Histogram", isOn: $showsHistogram)
+                .keyboardShortcut("h", modifiers: [.command, .shift])
             Toggle("Show Clipping", isOn: binding(\.showsClipping, default: false))
                 .keyboardShortcut("j", modifiers: [.command, .option])
             Toggle("Show Print Border", isOn: binding(\.showsPrintBorder, default: false))

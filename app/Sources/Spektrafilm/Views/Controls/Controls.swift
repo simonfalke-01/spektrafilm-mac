@@ -1017,86 +1017,100 @@ struct FiltrationPad: View {
 
     var body: some View {
         VStack(spacing: Compact.rowSpacing) {
-            GeometryReader { geometry in
-                let size = geometry.size
-                let active = isDragging || isHovering
-                ZStack {
-                    LinearGradient(colors: [Color(red: 0.25, green: 0.42, blue: 0.9), Color(white: 0.5), Color(red: 0.92, green: 0.78, blue: 0.2)],
-                                   startPoint: .leading, endPoint: .trailing)
-                    LinearGradient(colors: [Color(red: 0.85, green: 0.25, blue: 0.75), .clear, Color(red: 0.25, green: 0.75, blue: 0.35)],
-                                   startPoint: .top, endPoint: .bottom)
-                        .blendMode(.overlay)
-                    Path { path in
-                        path.move(to: CGPoint(x: size.width / 2, y: 0)); path.addLine(to: CGPoint(x: size.width / 2, y: size.height))
-                        path.move(to: CGPoint(x: 0, y: size.height / 2)); path.addLine(to: CGPoint(x: size.width, y: size.height / 2))
-                    }
-                    .stroke(Color.white.opacity(active && isCentered ? 0.65 : 0.35), lineWidth: 0.5)
-                    Circle()
-                        .strokeBorder(Color.white, lineWidth: isDragging ? 2.2 : 2)
-                        .background(Circle().fill(Color.black.opacity(0.2)))
-                        .shadow(color: .black.opacity(0.55), radius: isDragging ? 3 : 2)
-                        .frame(width: isDragging ? 14 : (isHovering ? 13 : 12),
-                               height: isDragging ? 14 : (isHovering ? 13 : 12))
-                        .position(x: size.width / 2 * (1 + yellow / limit), y: size.height / 2 * (1 - magenta / limit))
-                        .animation(Motion.tactile, value: isDragging)
-                        .animation(Motion.tactile, value: isHovering)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: Radius.small))
-                .overlay(RoundedRectangle(cornerRadius: Radius.small)
-                    .strokeBorder(Color.white.opacity(active ? 0.24 : 0.10), lineWidth: 0.5))
-                .contentShape(Rectangle())
-                .onHover { isHovering = $0 }
-                .pointerStyle(isDragging ? .grabActive : .grabIdle)
-                .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
-                    if !isDragging {
-                        isDragging = true
-                        if NSApp.currentEvent?.clickCount == 2 {
-                            suppressDrag = true
-                            let wasOff = !isCentered
-                            withAnimation(Motion.detent) { yellow = 0; magenta = 0 }
-                            if wasOff { resetTrigger += 1 }
-                            commitEdit()
-                            return
+            ScopeSurface {
+                GeometryReader { geometry in
+                    let size = geometry.size
+                    let active = isDragging || isHovering
+                    ZStack {
+                        LinearGradient(colors: [Color(red: 0.25, green: 0.42, blue: 0.9), Color(white: 0.5), Color(red: 0.92, green: 0.78, blue: 0.2)],
+                                       startPoint: .leading, endPoint: .trailing)
+                        LinearGradient(colors: [Color(red: 0.85, green: 0.25, blue: 0.75), .clear, Color(red: 0.25, green: 0.75, blue: 0.35)],
+                                       startPoint: .top, endPoint: .bottom)
+                            .blendMode(.overlay)
+                        Path { path in
+                            path.move(to: CGPoint(x: size.width / 2, y: 0)); path.addLine(to: CGPoint(x: size.width / 2, y: size.height))
+                            path.move(to: CGPoint(x: 0, y: size.height / 2)); path.addLine(to: CGPoint(x: size.width, y: size.height / 2))
                         }
+                        .stroke(Color.white.opacity(active && isCentered ? 0.65 : 0.35), lineWidth: 0.5)
+                        Circle()
+                            .strokeBorder(Color.white, lineWidth: isDragging ? 2 : 1.75)
+                            .background(Circle().fill(Color.black.opacity(0.22)))
+                            .shadow(color: .black.opacity(0.5), radius: isDragging ? 2.5 : 1.5)
+                            .frame(width: isDragging ? 13 : (isHovering ? 12 : 11),
+                                   height: isDragging ? 13 : (isHovering ? 12 : 11))
+                            .position(x: size.width / 2 * (1 + yellow / limit), y: size.height / 2 * (1 - magenta / limit))
+                            .animation(Motion.tactile, value: isDragging)
+                            .animation(Motion.tactile, value: isHovering)
+                    }
+                    .contentShape(Rectangle())
+                    .onHover { isHovering = $0 }
+                    .pointerStyle(isDragging ? .grabActive : .grabIdle)
+                    .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
+                        if !isDragging {
+                            isDragging = true
+                            if NSApp.currentEvent?.clickCount == 2 {
+                                suppressDrag = true
+                                let wasOff = !isCentered
+                                withAnimation(Motion.detent) { yellow = 0; magenta = 0 }
+                                if wasOff { resetTrigger += 1 }
+                                commitEdit()
+                                return
+                            }
+                            suppressDrag = false
+                        }
+                        guard !suppressDrag else { return }
+                        dragRange(-limit...limit, -limit...limit)
+                        if NSEvent.modifierFlags.contains(.option) {
+                            if anchor == nil { anchor = (drag.location, yellow, magenta) }
+                            let start = anchor!
+                            yellow = clamp(start.y + Double((drag.location.x - start.point.x) / size.width) * limit * 0.2)
+                            magenta = clamp(start.m - Double((drag.location.y - start.point.y) / size.height) * limit * 0.2)
+                        } else {
+                            anchor = nil
+                            var y = (Double(drag.location.x / size.width) * 2 - 1) * limit
+                            var m = (1 - Double(drag.location.y / size.height) * 2) * limit
+                            if abs(y) < limit * 0.04 && abs(m) < limit * 0.04 {
+                                if yellow != 0 || magenta != 0 { snapTrigger += 1 }
+                                y = 0; m = 0
+                            }
+                            yellow = clamp(y.rounded())
+                            magenta = clamp(m.rounded())
+                        }
+                    }.onEnded { _ in
+                        let wasSuppressed = suppressDrag
+                        isDragging = false
                         suppressDrag = false
-                    }
-                    guard !suppressDrag else { return }
-                    dragRange(-limit...limit, -limit...limit)
-                    if NSEvent.modifierFlags.contains(.option) {
-                        if anchor == nil { anchor = (drag.location, yellow, magenta) }
-                        let start = anchor!
-                        yellow = clamp(start.y + Double((drag.location.x - start.point.x) / size.width) * limit * 0.2)
-                        magenta = clamp(start.m - Double((drag.location.y - start.point.y) / size.height) * limit * 0.2)
-                    } else {
                         anchor = nil
-                        var y = (Double(drag.location.x / size.width) * 2 - 1) * limit
-                        var m = (1 - Double(drag.location.y / size.height) * 2) * limit
-                        if abs(y) < limit * 0.04 && abs(m) < limit * 0.04 {
-                            if yellow != 0 || magenta != 0 { snapTrigger += 1 }
-                            y = 0; m = 0
-                        }
-                        yellow = clamp(y.rounded())
-                        magenta = clamp(m.rounded())
-                    }
-                }.onEnded { _ in
-                    let wasSuppressed = suppressDrag
-                    isDragging = false
-                    suppressDrag = false
-                    anchor = nil
-                    if !wasSuppressed { commitEdit() }
-                })
+                        if !wasSuppressed { commitEdit() }
+                    })
+                }
             }
-            .frame(height: 88)
+            .frame(height: 84)
             .sensoryFeedback(.alignment, trigger: snapTrigger)
             .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
             .accessibilityElement()
             .accessibilityLabel("Print color")
             .accessibilityValue("Yellow \(Int(yellow)), magenta \(Int(magenta))")
 
-            ReadoutRow {
-                ScrubValue(title: "Yellow", value: $yellow, range: -limit...limit, defaultValue: 0, format: .cc, sensitivity: 0.4)
-                Spacer(minLength: 0)
-                ScrubValue(title: "Magenta", value: $magenta, range: -limit...limit, defaultValue: 0, format: .cc, sensitivity: 0.4, alignment: .trailing)
+            VStack(spacing: Compact.rowSpacing) {
+                SliderRow(
+                    title: "Yellow",
+                    value: $yellow,
+                    range: -limit...limit,
+                    defaultValue: 0,
+                    format: .cc,
+                    step: 1,
+                    style: .gradient([Color(red: 0.28, green: 0.46, blue: 0.88), Color(white: 0.48), Color(red: 0.90, green: 0.76, blue: 0.22)])
+                )
+                SliderRow(
+                    title: "Magenta",
+                    value: $magenta,
+                    range: -limit...limit,
+                    defaultValue: 0,
+                    format: .cc,
+                    step: 1,
+                    style: .gradient([Color(red: 0.26, green: 0.72, blue: 0.36), Color(white: 0.48), Color(red: 0.84, green: 0.28, blue: 0.74)])
+                )
             }
         }
         .opacity(isEnabled ? 1 : 0.4)
@@ -1107,7 +1121,8 @@ struct FiltrationPad: View {
 
 // MARK: - Levels
 
-/// Output levels over the photo's histogram: drag the black and white handles.
+/// Output levels over the photo's histogram: crisp hairline boundaries matching Tone Curve,
+/// paired with native aligned Black and White point sliders.
 struct LevelsControl: View {
     let histogram: Histogram?
     @Binding var black: Double
@@ -1130,39 +1145,51 @@ struct LevelsControl: View {
             ScopeSurface {
                 GeometryReader { geometry in
                     let size = geometry.size
-                    let bar = CGRect(x: 8, y: size.height - 22, width: size.width - 16, height: 8)
+                    let inset: CGFloat = 6
+                    let plotW = max(1, size.width - inset * 2)
+                    let blackX = inset + plotW * black
+                    let whiteX = inset + plotW * white
                     ZStack(alignment: .topLeading) {
                         HistogramGraph(histogram: histogram, lumaOnly: true, plain: true)
-                            .frame(width: bar.width, height: bar.minY - 12)
-                            .offset(x: bar.minX, y: 6)
-                        // where the paper's black and white land: everything outside is shaded
-                        Rectangle().fill(.black.opacity(0.45))
-                            .frame(width: max(0, bar.width * black), height: bar.minY - 6)
-                            .offset(x: bar.minX, y: 0)
-                            .opacity(blackOn ? 1 : 0)
-                        Rectangle().fill(.black.opacity(0.45))
-                            .frame(width: max(0, bar.width * (1 - white)), height: bar.minY - 6)
-                            .offset(x: bar.minX + bar.width * white, y: 0)
-                            .opacity(whiteOn ? 1 : 0)
-                        LinearGradient(colors: [.black, .white], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: bar.width, height: bar.height)
-                            .clipShape(Capsule())
-                            .overlay(Capsule().strokeBorder(Color.white.opacity(0.18)))
-                            .offset(x: bar.minX, y: bar.minY)
-                        handle(.black, x: bar.minX + bar.width * black, y: bar.maxY + 1)
-                        handle(.white, x: bar.minX + bar.width * white, y: bar.maxY + 1)
+                            .frame(width: plotW, height: max(1, size.height - 10))
+                            .offset(x: inset, y: 6)
+                        // Subtle shaded clip zones outside black and white points
+                        if blackOn && black > 0.001 {
+                            Rectangle().fill(Color.black.opacity(0.45))
+                                .frame(width: plotW * black, height: size.height)
+                                .offset(x: inset, y: 0)
+                        }
+                        if whiteOn && white < 0.999 {
+                            Rectangle().fill(Color.black.opacity(0.45))
+                                .frame(width: plotW * (1 - white), height: size.height)
+                                .offset(x: whiteX, y: 0)
+                        }
+                        // Quarter-tone hairline guides matching Tone Curve
+                        Canvas { ctx, sz in
+                            var grid = Path()
+                            for i in 1...3 {
+                                let x = inset + plotW * CGFloat(i) / 4
+                                grid.move(to: CGPoint(x: x, y: 0))
+                                grid.addLine(to: CGPoint(x: x, y: sz.height))
+                            }
+                            ctx.stroke(grid, with: .color(Color.white.opacity(0.06)), lineWidth: 0.5)
+                        }
+                        .allowsHitTesting(false)
+
+                        marker(.black, x: blackX, height: size.height)
+                        marker(.white, x: whiteX, height: size.height)
                     }
                     .contentShape(Rectangle())
                     .onContinuousHover { phase in
                         if case .active(let pt) = phase {
-                            let val = Double((pt.x - bar.minX) / bar.width)
+                            let val = Double((pt.x - inset) / plotW)
                             hovered = abs(val - black) <= abs(val - white) ? .black : .white
                         } else {
                             hovered = nil
                         }
                     }
                     .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
-                        let value = Double((drag.location.x - bar.minX) / bar.width)
+                        let value = Double((drag.location.x - inset) / plotW)
                         if dragging == nil && !suppressDrag {
                             if NSApp.currentEvent?.clickCount == 2 {
                                 suppressDrag = true
@@ -1174,7 +1201,6 @@ struct LevelsControl: View {
                                 commitEdit()
                                 return
                             }
-                            // the nearer handle, so a click anywhere moves the right one
                             dragging = abs(value - black) <= abs(value - white) ? .black : .white
                         }
                         guard !suppressDrag, let dragging else { return }
@@ -1189,16 +1215,36 @@ struct LevelsControl: View {
                     .pointerStyle(.columnResize)
                 }
             }
-            .frame(height: 104)
+            .frame(height: Size.histogramHeight)
             .sensoryFeedback(.alignment, trigger: snapTrigger)
             .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
-            .help("Drag handles to set black and white points. Double-click to reset.")
-            ReadoutRow {
-                ScrubValue(title: blackOn ? "Black" : "Black (paper)", value: Binding { black } set: { black = $0; blackOn = true },
-                           range: 0...0.3, defaultValue: Self.blackDefault, format: .with(3), sensitivity: 0.001)
-                Spacer(minLength: 0)
-                ScrubValue(title: whiteOn ? "White" : "White (paper)", value: Binding { white } set: { white = $0; whiteOn = true },
-                           range: 0.7...1, defaultValue: Self.whiteDefault, format: .with(3), sensitivity: 0.001, alignment: .trailing)
+            .help("Drag vertical markers to set black and white points. Double-click to reset to paper defaults.")
+
+            VStack(spacing: Compact.rowSpacing) {
+                SliderRow(
+                    title: "Black",
+                    value: Binding { black } set: { value in
+                        black = value
+                        blackOn = abs(value - Self.blackDefault) > 0.0005
+                    },
+                    range: 0...0.3,
+                    defaultValue: Self.blackDefault,
+                    format: .with(3),
+                    step: 0.001,
+                    help: "Output black point (paper default 0.010)."
+                )
+                SliderRow(
+                    title: "White",
+                    value: Binding { white } set: { value in
+                        white = value
+                        whiteOn = abs(value - Self.whiteDefault) > 0.0005
+                    },
+                    range: 0.7...1,
+                    defaultValue: Self.whiteDefault,
+                    format: .with(3),
+                    step: 0.001,
+                    help: "Output white point (paper default 0.980)."
+                )
             }
         }
         .accessibilityElement(children: .contain)
@@ -1211,40 +1257,35 @@ struct LevelsControl: View {
             var next = min(max(value, 0), 0.3)
             if abs(next - Self.blackDefault) < 0.004 { if black != Self.blackDefault { snapTrigger += 1 }; next = Self.blackDefault }
             black = (next * 1000).rounded() / 1000
-            blackOn = true
+            blackOn = abs(black - Self.blackDefault) > 0.0005
         case .white:
             var next = min(max(value, 0.7), 1)
             if abs(next - Self.whiteDefault) < 0.004 { if white != Self.whiteDefault { snapTrigger += 1 }; next = Self.whiteDefault }
             white = (next * 1000).rounded() / 1000
-            whiteOn = true
+            whiteOn = abs(white - Self.whiteDefault) > 0.0005
         }
     }
 
-    private func handle(_ point: Point, x: CGFloat, y: CGFloat) -> some View {
+    private func marker(_ point: Point, x: CGFloat, height: CGFloat) -> some View {
         let on = point == .black ? blackOn : whiteOn
         let active = dragging == point
         let near = hovered == point && dragging == nil
-        return Triangle()
-            .fill(point == .black ? Color.black : Color.white)
-            .overlay(Triangle().stroke(Color.white.opacity(active ? 1 : (near ? 0.9 : 0.7)), lineWidth: 1))
-            .frame(width: active ? 15 : (near ? 14 : 13), height: active ? 12 : 11)
-            .shadow(color: .black.opacity(0.5), radius: 1.5)
-            .opacity(on || active || near ? 1 : 0.55)
-            .position(x: x, y: y + 6)
-            .animation(Motion.tactile, value: active)
-            .animation(Motion.tactile, value: near)
-            .allowsHitTesting(false)
-    }
-}
-
-private struct Triangle: Shape {
-    func path(in rect: CGRect) -> Path {
-        Path { path in
-            path.move(to: CGPoint(x: rect.midX, y: rect.minY))
-            path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY))
-            path.addLine(to: CGPoint(x: rect.minX, y: rect.maxY))
-            path.closeSubpath()
+        let emphasis = active || near
+        return ZStack {
+            Rectangle()
+                .fill(Color.white.opacity(emphasis ? 0.9 : (on ? 0.65 : 0.32)))
+                .frame(width: active ? 1.5 : 1, height: height)
+            Circle()
+                .fill(point == .black ? Color(white: 0.14) : Color(white: 0.94))
+                .overlay(Circle().strokeBorder(Color.white.opacity(emphasis ? 1 : 0.82), lineWidth: active ? 1.5 : 1.25))
+                .frame(width: active ? 9 : (near ? 8 : 7), height: active ? 9 : (near ? 8 : 7))
+                .position(x: 0.75, y: height - 9)
         }
+        .frame(width: 1.5, height: height)
+        .position(x: x, y: height / 2)
+        .animation(Motion.tactile, value: active)
+        .animation(Motion.tactile, value: near)
+        .allowsHitTesting(false)
     }
 }
 

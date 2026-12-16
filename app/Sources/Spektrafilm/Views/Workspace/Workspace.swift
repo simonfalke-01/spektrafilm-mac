@@ -44,10 +44,15 @@ struct ToolStrip: View {
     @State private var hovered: Tool?
     @Namespace private var activeTool
 
+    /// Primary photographic stages shown in the strip; Color Science appears only when active.
+    private var visibleTools: [Tool] {
+        Tool.allCases.filter { $0 != .science || session.tool == .science }
+    }
+
     var body: some View {
         GlassEffectContainer {
             VStack(spacing: Space.xxs) {
-                ForEach(Tool.allCases) { tool in
+                ForEach(visibleTools) { tool in
                     let isSelected = session.tool == tool
                     Button {
                         if session.isCropping && tool != .develop { session.commitCrop() }
@@ -89,19 +94,93 @@ struct ToolPanel: View {
     @AppStorage("showsHistogram") private var showsHistogram = true
     @State private var scrollPosition = ScrollPosition()
     @State private var menuHovered = false
+    @State private var addHovered = false
+
+    private var optionalModules: [(id: String, title: String, active: Bool)] {
+        switch session.tool {
+        case .film:
+            let def = Look()
+            return [
+                ("film.format", "Format", abs(session.cameraSettings.formatMM - def.camera.formatMM) > 0.01 || session.cameraSettings.lensBlurUM > 0.001),
+                ("film.base", "Film Base", session.filmTone.base.on),
+                ("film.couplers", "Couplers", session.filmCouplers.on),
+                ("camera.filter", "Lens Color Filter", session.cameraSettings.colorFilter != .none),
+                ("camera.diffusion", "Lens Diffusion Filter", session.cameraSettings.diffusion.on)
+            ]
+        case .print:
+            guard session.printApplies else { return [] }
+            return [
+                ("print.preflash", "Preflash", session.printSettings.preflashEV > 0),
+                ("print.chemistry", "Chemistry", session.printSettings.chemistry.on),
+                ("print.glare", "Glare", session.printSettings.glare.on),
+                ("print.diffusion", "Enlarger Diffusion", session.printSettings.diffusion.on),
+                ("print.lens", "Enlarger Lens", session.printSettings.lensBlur > 0.001),
+                ("print.lamp", "Enlarger Lamp", session.printSettings.lamp != Look().print.lamp),
+                ("print.base", "Paper Base", session.printSettings.base.on)
+            ]
+        case .scan:
+            return [
+                ("scan.lens", "Scanner Lens", session.scanSettings.lensBlur > 0.001)
+            ]
+        case .develop:
+            let p = session.postDevelop
+            let hasVignette = p.number("PostCropVignetteAmount") != 0
+            let hasCalibration = ["ShadowTint", "RedHue", "RedSaturation", "GreenHue", "GreenSaturation", "BlueHue", "BlueSaturation"]
+                .contains { p.number($0) != 0 }
+            return [
+                ("develop.post.vignette", "Vignette", hasVignette),
+                ("develop.post.calibration", "Calibration", hasCalibration)
+            ]
+        case .looks, .science:
+            return []
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 2) {
                 Text(session.isCropping ? "Crop & Straighten" : session.tool.title)
                     .font(TypeStyle.panelTitle)
                 Spacer()
                 if !session.isCropping {
+                    let modules = optionalModules
+                    if !modules.isEmpty {
+                        Menu {
+                            ForEach(modules, id: \.id) { mod in
+                                let visible = session.showsModule(mod.id, active: mod.active)
+                                Button {
+                                    withAnimation(Motion.tactile) { session.toggleModule(mod.id) }
+                                } label: {
+                                    if visible {
+                                        Label(mod.title, systemImage: "checkmark")
+                                    } else {
+                                        Text(mod.title)
+                                    }
+                                }
+                                .disabled(mod.active && !session.shownModules.contains(mod.id))
+                            }
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(addHovered ? Color.textPrimary : Color.textSecondary)
+                                .frame(width: 24, height: 24)
+                                .background(addHovered ? Color.controlHover : .clear, in: RoundedRectangle(cornerRadius: Radius.small))
+                                .contentShape(Rectangle())
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.plain)
+                        .menuIndicator(.hidden)
+                        .fixedSize()
+                        .onHover { addHovered = $0 }
+                        .help("Add or show optional adjustments")
+                        .accessibilityLabel("Add Adjustment")
+                    }
                     Menu {
                         Button("Copy Settings") { session.copyLook() }
                         Button("Paste Settings") { session.pasteLook() }
                         Divider()
                         Button("Reset \(session.tool.title)") { session.reset(tool: session.tool) }
+                            .disabled(!session.canReset(tool: session.tool))
                         Button("Reset All Adjustments") { session.resetAll() }
                     } label: {
                         Image(systemName: "ellipsis")
@@ -116,6 +195,7 @@ struct ToolPanel: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .onHover { menuHovered = $0 }
+                    .help("Tool actions")
                     .accessibilityLabel("More")
                 }
             }
@@ -129,8 +209,8 @@ struct ToolPanel: View {
                     if session.isCropping {
                         CropInspectorPanel(session: session)
                     } else {
-                        if session.tool.showsHistogram {
-                            AdjustmentCard(title: "Histogram", isExpanded: $showsHistogram) {
+                        if session.tool.showsHistogram && showsHistogram {
+                            AdjustmentCard(title: "Histogram", isExpanded: session.cardExpanded("workspace.histogram")) {
                                 HistogramGraph(
                                     histogram: session.histogram,
                                     showsShadowClipping: $session.showsShadowClipping,
@@ -162,11 +242,6 @@ struct ToolPanel: View {
                     scrollPosition.scrollTo(y: offset)
                 }
             }
-
-            Rectangle().fill(Color.panelBorder).frame(height: 0.5)
-            ResetToolButton(session: session)
-                .controlSize(.regular)
-                .padding(Compact.cardSpacing + 2)
         }
         .frame(width: width)
         .background(Color.panel, in: RoundedRectangle(cornerRadius: Radius.panel))
@@ -190,20 +265,5 @@ struct CaptureLine: View {
         .foregroundStyle(Color.textMuted)
         .lineLimit(1)
         .help(info.lens ?? "")
-    }
-}
-
-/// Its own view: whether anything can be reset depends on every setting, and only this button
-/// should re-render when any of them changes.
-private struct ResetToolButton: View {
-    let session: PhotoSession
-    var body: some View {
-        Button {
-            session.reset(tool: session.tool)
-        } label: {
-            Text("Reset").frame(maxWidth: .infinity)
-        }
-        .disabled(!session.canReset(tool: session.tool))
-        .help("Reset the \(session.tool.title.lowercased()) settings")
     }
 }
