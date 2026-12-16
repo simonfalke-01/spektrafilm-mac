@@ -18,6 +18,9 @@ final class RenderPipeline {
     private var thumbnailsReady = false
     private(set) var currentGeneration = 0
     private var exact: Bool { UserDefaults.standard.bool(forKey: "exactRendering") }
+    private var alwaysFullResPreview: Bool {
+        UserDefaults.standard.object(forKey: "fullResPreview") as? Bool ?? true
+    }
 
     init(session: PhotoSession) { owner = session }
 
@@ -219,10 +222,14 @@ final class RenderPipeline {
         upgradeToActualPixelsIfNeeded()
     }
 
-    /// Always upgrades every settled preview frame to true 1:1 full sensor resolution on Metal GPU
-    /// so the displayed canvas is razor-sharp at Fit-to-Window as well as zoomed-in views.
+    /// Upgrades the settled preview frame to true 1:1 full sensor resolution on Metal GPU
+    /// unconditionally when "Always load full-resolution preview" is enabled, or on zoom / loupe otherwise.
     private func upgradeToActualPixelsIfNeeded() {
         guard ready, let session = owner, currentFrame != nil, !currentFrameIsActualPixels else { return }
+        let needsFull = alwaysFullResPreview
+            || (!session.isFitting && session.zoomPercent >= 50)
+            || session.wantsLoupe || session.wantsHalationLoupe
+        guard needsFull else { return }
         guard actualPixelsTask == nil else { return }
         let id = currentGeneration
         var look = session.adjustments.look
@@ -321,10 +328,12 @@ final class RenderPipeline {
         }
     }
 
-    func export(to url: URL, format: ExportFormat, colorSpace: ColorSpaceOption, linear: Bool, copyMetadata: Bool,
+    func export(to url: URL, format: ExportFormat, compression: TIFFCompression = .current,
+                colorSpace: ColorSpaceOption, linear: Bool, copyMetadata: Bool,
                 metadataSource: URL?) async throws {
         guard let session = owner else { throw PipelineError.invalid("The photo is closed.") }
-        try await renderer.export(url, input: session.fileURL, edits: session.adjustments, exact: exact, format: format,
+        try await renderer.export(url, input: session.fileURL, edits: session.adjustments, exact: exact,
+                                  format: format, compression: compression,
                                   space: colorSpace, linear: linear, metadata: copyMetadata ? metadataSource ?? session.fileURL : nil)
     }
 }

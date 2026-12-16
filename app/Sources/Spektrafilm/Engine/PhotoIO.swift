@@ -71,7 +71,8 @@ extension SourceSettings {
 }
 
 extension RGBImage {
-    func writePhoto(_ url: URL, format: ExportFormat, space: ColorSpaceOption, linear: Bool,
+    func writePhoto(_ url: URL, format: ExportFormat, compression: TIFFCompression = .current,
+                    space: ColorSpaceOption, linear: Bool,
                     metadata: URL?, pipeline: FilmPipeline) throws {
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).\(format.fileExtension)")
         let fm = FileManager.default
@@ -101,8 +102,7 @@ extension RGBImage {
             var tiff = properties[kCGImagePropertyTIFFDictionary] as? [CFString:Any] ?? [:]
             tiff[kCGImagePropertyTIFFOrientation] = 1
             tiff[kCGImagePropertyTIFFSoftware] = "Spektrafilm Swift"
-            // Lossless Adobe Deflate (ZIP = 8) compression: bit-identical 16-bit/8-bit output at a fraction of uncompressed size.
-            if type == .tiff { tiff[kCGImagePropertyTIFFCompression] = 8 }
+            if type == .tiff { tiff[kCGImagePropertyTIFFCompression] = compression.tiffTagValue }
             properties[kCGImagePropertyTIFFDictionary] = tiff
             properties[kCGImagePropertyOrientation] = 1
             properties[kCGImageDestinationLossyCompressionQuality] = 0.98

@@ -444,6 +444,7 @@ actor NativeRenderer {
     }
 
     func export(_ url: URL, input: URL, edits: Adjustments, exact: Bool, format: ExportFormat,
+                compression: TIFFCompression = .current,
                 space: ColorSpaceOption, linear: Bool, metadata: URL?) throws {
         if openedURL != input || settings?.needsDecode(from: edits.source) != false {
             _ = try open(input, source: edits.source)
@@ -462,7 +463,7 @@ actor NativeRenderer {
         let scanned = try pipe.process(full, parameters: p, digested: true)
         let pixels = try finishPost(scanned, settings: post, output: space, linear: isLinear, pipeline: pipe)
         try Task.checkCancellation()
-        try pixels.writePhoto(url, format: format, space: space, linear: isLinear, metadata: metadata, pipeline: pipe)
+        try pixels.writePhoto(url, format: format, compression: compression, space: space, linear: isLinear, metadata: metadata, pipeline: pipe)
     }
 
     private func finishPost(_ scanned: RGBImage, settings: PostDevelopSettings, output: ColorSpaceOption,

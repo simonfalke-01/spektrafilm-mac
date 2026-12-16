@@ -335,10 +335,12 @@ final class PhotoSession {
         if key.hasPrefix("paper:") { paperThumbnails[String(key.dropFirst(6))] = image }
     }
 
-    func export(to url: URL, format: ExportFormat, colorSpace: ColorSpaceOption, linear: Bool, copyMetadata: Bool,
+    func export(to url: URL, format: ExportFormat, compression: TIFFCompression = .current,
+                colorSpace: ColorSpaceOption, linear: Bool, copyMetadata: Bool,
                 metadataSource: URL?) async throws {
         guard let pipeline else { throw PipelineError.invalid("The photo isn't ready yet.") }
-        try await pipeline.export(to: url, format: format, colorSpace: colorSpace, linear: linear,
+        try await pipeline.export(to: url, format: format, compression: compression,
+                                  colorSpace: colorSpace, linear: linear,
                                   copyMetadata: copyMetadata, metadataSource: metadataSource)
     }
 

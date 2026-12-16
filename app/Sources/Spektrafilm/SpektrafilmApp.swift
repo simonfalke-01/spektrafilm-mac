@@ -290,6 +290,9 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @AppStorage("exactRendering") private var exact = false
+    @AppStorage("fullResPreview") private var fullResPreview = true
+    @AppStorage("maximizeNewWindows") private var maximizeNewWindows = true
+    @AppStorage("tiffCompression") private var tiffCompression = TIFFCompression.zip
     @State private var looks = LooksStore.shared
     @AppStorage("defaultSurround") private var surround = Surround.dark
 
@@ -304,13 +307,25 @@ private struct GeneralSettings: View {
                 Picker("Surround", selection: $surround) {
                     ForEach(Surround.allCases) { Text($0.label).tag($0) }
                 }
+                Toggle("Maximize new windows", isOn: $maximizeNewWindows)
             }
             Section {
+                Toggle("Always load full-resolution preview", isOn: $fullResPreview)
                 Toggle("Use full spectral integration", isOn: $exact)
             } header: {
                 Text("Rendering")
             } footer: {
-                Text("Uses direct spectral calculation for the enlarger and scanner in final renders.")
+                Text("Full-resolution preview upgrades settled frames to 1:1 sensor pixels automatically. Full spectral integration uses direct spectral calculation for the enlarger and scanner in final renders.")
+                    .foregroundStyle(Color.textMuted)
+            }
+            Section {
+                Picker("TIFF Compression", selection: $tiffCompression) {
+                    ForEach(TIFFCompression.allCases) { Text($0.label).tag($0) }
+                }
+            } header: {
+                Text("Output")
+            } footer: {
+                Text("ZIP and LZW are lossless. ZIP is recommended for 16-bit TIFFs; None is fastest to write.")
                     .foregroundStyle(Color.textMuted)
             }
         }
@@ -321,6 +336,7 @@ private struct GeneralSettings: View {
 
 private struct LightroomSettings: View {
     @AppStorage("lightroom.prefersRaw") private var prefersRaw = true
+    @AppStorage("lightroom.saveDepth") private var saveDepth = ExportDepth.sixteen
     @State private var presetTarget: String?
     @State private var pluginInstalled = false
     @State private var pluginReady = false
@@ -412,10 +428,14 @@ private struct LightroomSettings: View {
                     }
                 }
                 Toggle("Start from the original RAW", isOn: $prefersRaw)
+                Picker("Save Bit Depth", selection: $saveDepth) {
+                    Text("16 bits/channel").tag(ExportDepth.sixteen)
+                    Text("8 bits/channel").tag(ExportDepth.eight)
+                }
             } header: {
                 Text("Edit In Lightroom")
             } footer: {
-                Text("Edit In sends a 16-bit ProPhoto TIFF. With RAW enabled, Spektrafilm develops the original file and saves back to that TIFF.")
+                Text("Edit In sends a ProPhoto TIFF. 16-bit preserves maximum grading headroom (~200 MB at 40 MP); 8-bit reduces file size by ~60% for finished photos.")
                     .foregroundStyle(Color.textMuted)
             }
         }
@@ -525,6 +545,7 @@ private struct WindowMaximizer: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
+            guard UserDefaults.standard.object(forKey: "maximizeNewWindows") as? Bool ?? true else { return }
             guard let window else { return }
             let id = ObjectIdentifier(window)
             guard !Self.maximizedWindows.contains(id) else { return }

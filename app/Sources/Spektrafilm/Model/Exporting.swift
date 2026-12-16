@@ -56,10 +56,34 @@ enum ExportDepth: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum TIFFCompression: String, CaseIterable, Identifiable, Sendable {
+    case zip, lzw, none
+    var id: Self { self }
+    var label: String {
+        switch self {
+        case .zip: "ZIP (Lossless)"
+        case .lzw: "LZW (Lossless)"
+        case .none: "None"
+        }
+    }
+    /// TIFF Tag 259 compression code (`kCGImagePropertyTIFFCompression`).
+    var tiffTagValue: Int {
+        switch self {
+        case .zip: 8
+        case .lzw: 5
+        case .none: 1
+        }
+    }
+    static var current: Self {
+        UserDefaults.standard.string(forKey: "tiffCompression").flatMap(Self.init(rawValue:)) ?? .zip
+    }
+}
+
 /// How a photo is written. Remembered between exports.
 struct ExportSettings: Equatable, Sendable {
     var kind = ExportKind.tiff
     var depth = ExportDepth.sixteen
+    var compression = TIFFCompression.current
     var colorSpace = ColorSpaceOption.displayP3
     var linear = false
     var includesMetadata = true
@@ -76,8 +100,20 @@ struct ExportSettings: Equatable, Sendable {
     var canChooseLinear: Bool { format == .tiff16 }
     var isLinear: Bool { format == .exr || (canChooseLinear && linear) }
 
-    /// What Lightroom Classic's Edit In expects back: the 16-bit ProPhoto TIFF it sent, with its metadata.
-    static let lightroom = ExportSettings(kind: .tiff, depth: .sixteen, colorSpace: .proPhoto, linear: false, includesMetadata: true)
+    /// What Lightroom Classic's Edit In expects back: a ProPhoto TIFF with metadata, honoring the user's
+    /// configured round-trip bit depth and lossless TIFF compression.
+    static var lightroom: ExportSettings {
+        let depth = UserDefaults.standard.string(forKey: "lightroom.saveDepth").flatMap(ExportDepth.init(rawValue:))
+        let resolvedDepth: ExportDepth = depth == .eight ? .eight : .sixteen
+        return ExportSettings(
+            kind: .tiff,
+            depth: resolvedDepth,
+            compression: .current,
+            colorSpace: .proPhoto,
+            linear: false,
+            includesMetadata: true
+        )
+    }
 
     static var remembered: ExportSettings {
         let defaults = UserDefaults.standard
@@ -89,6 +125,7 @@ struct ExportSettings: Equatable, Sendable {
         case .exr: (settings.kind, settings.depth) = (.exr, .float)
         case .tiff16, nil: (settings.kind, settings.depth) = (.tiff, .sixteen)
         }
+        settings.compression = defaults.string(forKey: "export.compression").flatMap(TIFFCompression.init(rawValue:)) ?? .current
         if let space = ColorSpaceOption(rawValue: defaults.string(forKey: "export.colorSpace") ?? "") { settings.colorSpace = space }
         settings.linear = defaults.bool(forKey: "export.linear")
         settings.includesMetadata = defaults.object(forKey: "export.metadata") as? Bool ?? true
@@ -98,6 +135,7 @@ struct ExportSettings: Equatable, Sendable {
     func remember() {
         let defaults = UserDefaults.standard
         defaults.set(format.rawValue, forKey: "export.format")
+        defaults.set(compression.rawValue, forKey: "export.compression")
         defaults.set(colorSpace.rawValue, forKey: "export.colorSpace")
         defaults.set(linear, forKey: "export.linear")
         defaults.set(includesMetadata, forKey: "export.metadata")
@@ -178,7 +216,8 @@ extension PhotoSession {
         Task {
             defer { activity = nil }
             do {
-                try await export(to: url, format: settings.format, colorSpace: settings.colorSpace, linear: settings.isLinear,
+                try await export(to: url, format: settings.format, compression: settings.compression,
+                                 colorSpace: settings.colorSpace, linear: settings.isLinear,
                                  copyMetadata: settings.includesMetadata, metadataSource: metadataSource)
                 onSuccess()
             } catch is CancellationError {
@@ -220,6 +259,10 @@ struct ExportOptionsForm: View {
                 ForEach(settings.kind.depths) { Text($0.label).tag($0) }
             }
             .disabled(settings.kind.depths.count < 2)
+            Picker("Compression:", selection: $options.settings.compression) {
+                ForEach(TIFFCompression.allCases) { Text($0.label).tag($0) }
+            }
+            .disabled(settings.kind != .tiff)
             Picker("Color Profile:", selection: $options.settings.colorSpace) {
                 ForEach(ColorSpaceOption.allCases) { Text($0.label).tag($0) }
             }
