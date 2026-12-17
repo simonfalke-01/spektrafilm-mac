@@ -5,13 +5,15 @@ import Testing
 @Test func bundledPostPresetMatchesPortra800Post() throws {
     let preset = BuiltInLooks.preset
     #expect(preset.presetName == "Nice preset 1")
+    #expect(preset.number("Highlights2012") == -15)
     #expect(preset.number("Whites2012") == 39)
     #expect(preset.number("Shadows2012") == 31)
     #expect(preset.number("LuminanceAdjustmentBlue") == 41)
     #expect(preset.curve("ToneCurvePV2012") == [0, 20, 77, 67, 170, 174, 255, 255])
     if let path = ProcessInfo.processInfo.environment["SFM_TEST_PORTRA_POST"] {
-        let source = try LightroomPreset.read(URL(filePath: path))
-        #expect(source.settings.values == preset.values)
+        var source = try LightroomPreset.read(URL(filePath: path)).settings
+        source.setNumber(-15, for: "Highlights2012")
+        #expect(source.values == preset.values)
     }
 }
 

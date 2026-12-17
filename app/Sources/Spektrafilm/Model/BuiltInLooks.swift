@@ -11,7 +11,7 @@ enum BuiltInLooks {
         "IncrementalTint": .number(0),
         "Exposure2012": .number(0),
         "Contrast2012": .number(0),
-        "Highlights2012": .number(7),
+        "Highlights2012": .number(-15),
         "Shadows2012": .number(31),
         "Whites2012": .number(39),
         "Blacks2012": .number(-20),
