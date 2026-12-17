@@ -1,0 +1,284 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct LibraryTile: Identifiable, Sendable {
+    var photo: LibraryPhoto
+    var id: String { photo.id }
+    var group: String = ""
+    var count = 1
+    var paired = false
+    var member = false
+}
+
+extension LibrarySnapshot {
+    func tiles(source: String?, search: String, editedOnly: Bool, expanded: Set<String>, expandAll: Bool) -> [LibraryTile] {
+        let filtered = photos.filter {
+            (source == nil || $0.source == source) && (!editedOnly || $0.edited) &&
+            (search.isEmpty || $0.path.localizedCaseInsensitiveContains(search) || $0.copy.localizedCaseInsensitiveContains(search))
+        }
+        var pairs = [String:LibraryPhoto]()
+        for p in filtered where p.jpeg && p.copy.isEmpty && p.stack.isEmpty {
+            pairs[p.source + "|" + p.stem] = p
+        }
+        var paired = [String:LibraryPhoto]()
+        var hidden = Set<String>()
+        for p in filtered where p.copy.isEmpty && !p.jpeg {
+            if let jpeg = pairs[p.source + "|" + p.stem], p.url.isRawImage, hidden.insert(jpeg.id).inserted {
+                paired[p.id] = jpeg
+            }
+        }
+        let stacks = Dictionary(grouping: filtered.filter { !$0.stack.isEmpty }) { $0.source + "|" + $0.stack }
+        var seen = Set<String>()
+        var tiles = [LibraryTile]()
+        for p in filtered where !hidden.contains(p.id) {
+            let key = p.stack.isEmpty ? p.id : p.source + "|" + p.stack
+            guard seen.insert(key).inserted else { continue }
+            let members = (stacks[key] ?? [p]).sorted { $0.position < $1.position }
+            let group = members.flatMap { item in [item] + (paired[item.id].map { [$0] } ?? []) }
+            let open = expandAll != expanded.contains(key)
+            for (i,item) in group.prefix(open ? group.count : 1).enumerated() {
+                tiles.append(LibraryTile(photo: item, group: key, count: group.count, paired: paired[item.id] != nil, member: i > 0))
+            }
+        }
+        return tiles
+    }
+}
+
+@MainActor @Observable
+final class PhotoLibrary {
+    let store = PhotoCatalogStore()
+    var data = LibrarySnapshot()
+    var tiles = [LibraryTile]()
+    var source: String? { didSet { rebuild() } }
+    var search = "" { didSet { rebuild() } }
+    var editedOnly = false { didSet { rebuild() } }
+    var expanded = Set<String>()
+    var expandAll = false { didSet { expanded.removeAll(); rebuild() } }
+    var selection = Set<String>()
+    var anchor: String?
+    var session: PhotoSession?
+    var current: String?
+    var copied: Adjustments?
+    var busy = false
+    var error: String?
+    var offline = [String:String]()
+    var presets = [LightroomPreset]()
+    var exportTask: Task<Void,Never>?
+    var progress = 0
+    var total = 0
+    var status = ""
+    private var signatures = [String:String]()
+    private var pending = [String:Adjustments]()
+    var initial: Adjustments { LooksStore.shared.defaultLook?.applied(to: Adjustments()) ?? Adjustments() }
+    var selected: [LibraryPhoto] { tiles.compactMap { selection.contains($0.id) ? $0.photo : nil } }
+    var index: Int? { tiles.firstIndex { $0.id == current } }
+    var title: String {
+        guard let source else { return "All Photos" }
+        return source.isEmpty ? "Spektrafilm" : URL(fileURLWithPath: source).deletingPathExtension().lastPathComponent
+    }
+
+    func rebuild() {
+        tiles = data.tiles(source: source, search: search, editedOnly: editedOnly, expanded: expanded, expandAll: expandAll)
+        selection.formIntersection(tiles.map(\.id))
+    }
+
+    func toggle(_ group: String) {
+        if !expanded.insert(group).inserted { expanded.remove(group) }
+        rebuild()
+    }
+
+    func select(_ id: String, flags: NSEvent.ModifierFlags) {
+        if flags.contains(.shift), let a = tiles.firstIndex(where: { $0.id == anchor }),
+           let b = tiles.firstIndex(where: { $0.id == id }) {
+            let range = tiles[min(a,b)...max(a,b)].map(\.id)
+            if flags.contains(.command) { selection.formUnion(range) } else { selection = Set(range) }
+        } else {
+            anchor = id
+            if flags.contains(.command) {
+                if !selection.insert(id).inserted { selection.remove(id) }
+            } else { selection = [id] }
+        }
+    }
+
+    func reload() async throws {
+        data = try await store.snapshot()
+        if let source, !source.isEmpty, !data.sources.contains(source) { self.source = nil }
+        pending.removeAll()
+        rebuild()
+    }
+
+    func perform(_ action: @escaping @MainActor () async throws -> Void) {
+        guard !busy else { return }
+        busy = true
+        status = ""
+        Task {
+            defer { busy = false }
+            do { try await action(); try await reload() }
+            catch { self.error = error.localizedDescription }
+        }
+    }
+
+    private func signature(_ path: String) -> String {
+        [path, path + "-wal"].map {
+            guard let a = try? FileManager.default.attributesOfItem(atPath: $0) else { return "-" }
+            return "\((a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)/\(a[.size] ?? 0)/\(a[.systemFileNumber] ?? 0)"
+        }.joined(separator: "|")
+    }
+
+    func watch() async {
+        if !busy {
+            busy = true
+            do { try await reload() } catch { self.error = error.localizedDescription }
+            busy = false
+        }
+        signatures.removeAll()
+        while !Task.isCancelled {
+            await refresh()
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+        }
+    }
+
+    func refresh(force: Bool = false) async {
+        guard !busy, session == nil else { return }
+        let changed = data.sources.filter { force || signatures[$0] != signature($0) }
+        guard !changed.isEmpty else { return }
+        busy = true
+        defer { busy = false }
+        for path in changed {
+            let stamp = signature(path)
+            do {
+                try await store.sync(URL(fileURLWithPath: path), initial: initial)
+                signatures[path] = stamp
+                offline[path] = nil
+            } catch {
+                offline[path] = error.localizedDescription
+                if force { self.error = error.localizedDescription }
+            }
+        }
+        do { try await reload() } catch { self.error = error.localizedDescription }
+    }
+
+    func add(_ files: [URL]) {
+        perform {
+            try await self.store.add(files, initial: self.initial)
+            self.search = ""
+            self.editedOnly = false
+            self.source = ""
+        }
+    }
+
+    func choose(lightroom: Bool) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = !lightroom
+        panel.allowsMultipleSelection = !lightroom
+        panel.prompt = lightroom ? "Connect" : "Add"
+        panel.message = lightroom ? "Read photos and stacks from Lightroom Classic. Edits stay in Spektrafilm." : "Photos stay in their current folders."
+        if lightroom, let type = UTType(filenameExtension: "lrcat") { panel.allowedContentTypes = [type] }
+        else { panel.allowedContentTypes = [.image, .rawImage, .folder] }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if !lightroom { add(panel.urls); return }
+        let path = url.standardizedFileURL.path
+        let stamp = signature(path)
+        perform {
+            try await self.store.sync(url, initial: self.initial)
+            self.signatures[path] = stamp
+            self.offline[path] = nil
+            self.search = ""
+            self.editedOnly = false
+            self.source = path
+        }
+    }
+
+    func apply(_ change: LibraryChange) {
+        let photos = selected
+        guard !photos.isEmpty else { return }
+        perform {
+            try await self.store.apply(change, to: photos, recipes: self.data.recipes)
+            self.status = "Updated \(photos.count.formatted())"
+        }
+    }
+
+    func edit(_ photo: LibraryPhoto) {
+        guard !busy, session?.activity == nil, session?.flushCatalog() != false else { return }
+        guard FileManager.default.isReadableFile(atPath: photo.path) else {
+            error = "Original unavailable. Reconnect the drive or restore \(photo.path)."
+            return
+        }
+        guard let edits = pending[photo.id] ?? data.recipes[photo.recipe] else { return }
+        session?.leaveCatalogPhoto()
+        let next = PhotoSession(catalog: .bundled, fileURL: photo.url, isLightroomSession: false, isRaw: photo.url.isRawImage, catalogOnly: true)
+        next.startCatalog(edits) { [weak self, store] value in
+            try store.save(value, id: photo.id)
+            self?.pending[photo.id] = value
+        }
+        next.surround = Surround(rawValue: UserDefaults.standard.string(forKey:"defaultSurround") ?? "") ?? .dark
+        current = photo.id
+        if !selection.contains(photo.id) { selection = [photo.id] }
+        anchor = photo.id
+        session = next
+    }
+
+    func back() {
+        guard session?.flushCatalog() != false else { return }
+        session?.leaveCatalogPhoto()
+        session = nil
+        if !pending.isEmpty { perform {} }
+    }
+
+    func export() {
+        let photos = selected
+        guard !photos.isEmpty, exportTask == nil else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "Export"
+        panel.message = "Export \(photos.count.formatted()) selected photos"
+        let options = ExportOptions(settings: .remembered)
+        panel.accessoryView = NSHostingView(rootView: ExportOptionsForm(options: options, pixelSize: nil))
+        panel.isAccessoryViewDisclosed = true
+        guard panel.runModal() == .OK, let folder = panel.url else { return }
+        let settings = options.settings
+        settings.remember()
+        let recipes = data.recipes
+        total = photos.count
+        progress = 0
+        status = ""
+        exportTask = Task {
+            let renderer = NativeRenderer(allowLightroom: false)
+            var failures = [String]()
+            for photo in photos {
+                if Task.isCancelled { break }
+                do {
+                    guard let edits = recipes[photo.recipe] else { throw LibraryError(message: "Missing settings") }
+                    try await CatalogExport.write(photo.url, edits: edits, folder: folder, settings: settings, renderer: renderer)
+                } catch is CancellationError { break }
+                catch { failures.append(photo.name + " — " + error.localizedDescription) }
+                progress += 1
+            }
+            status = (Task.isCancelled ? "Canceled · " : "") + "Exported \(progress - failures.count) of \(total)"
+            if !failures.isEmpty { error = "\(failures.count) failed\n" + failures.prefix(8).joined(separator: "\n") }
+            exportTask = nil
+        }
+    }
+}
+
+enum CatalogExport {
+    static func write(_ input: URL, edits: Adjustments, folder: URL, settings: ExportSettings, renderer: NativeRenderer) async throws {
+        let ext = settings.format.fileExtension
+        let temporary = folder.appendingPathComponent(".\(UUID().uuidString).\(ext)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try await renderer.export(temporary, input: input, edits: edits, exact: UserDefaults.standard.bool(forKey: "exactRendering"),
+            format: settings.format, compression: settings.compression, space: settings.colorSpace, linear: settings.isLinear,
+            metadata: settings.includesMetadata ? input : nil)
+        try Task.checkCancellation()
+        let stem = input.deletingPathExtension().lastPathComponent + "-film"
+        var version = 1
+        while true {
+            let suffix = version == 1 ? "" : "-\(version)"
+            let target = folder.appendingPathComponent(stem + suffix + "." + ext)
+            do { try FileManager.default.moveItem(at: temporary, to: target); return }
+            catch CocoaError.fileWriteFileExists { version += 1 }
+        }
+    }
+}

@@ -1,0 +1,297 @@
+import Foundation
+import SQLite3
+
+struct LibraryPhoto: Identifiable, Sendable {
+    let id: String
+    let source: String
+    let path: String
+    var stack = ""
+    var position = 0.0
+    var copy = ""
+    var captured = ""
+    var rating = 0
+    var recipe = 0
+    var edited = false
+    var url: URL { URL(fileURLWithPath: path) }
+    var name: String { (path as NSString).lastPathComponent }
+    var folder: String { (path as NSString).deletingLastPathComponent }
+    var ext: String { (path as NSString).pathExtension.lowercased() }
+    var stem: String { (path as NSString).deletingPathExtension }
+    var jpeg: Bool { ext == "jpg" || ext == "jpeg" }
+}
+
+struct LibrarySnapshot: Sendable {
+    var photos: [LibraryPhoto] = []
+    var recipes: [Int: Adjustments] = [:]
+    var sources: [String] = []
+}
+
+struct LibraryError: LocalizedError {
+    let message: String
+    var errorDescription: String? { message }
+}
+
+/// Connections are confined to one synchronous operation. Only the private database can be writable.
+private final class Database {
+    let db: OpaquePointer
+    init(_ url: URL, readOnly: Bool = false) throws {
+        var handle: OpaquePointer?
+        let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
+        guard sqlite3_open_v2(url.path, &handle, flags, nil) == SQLITE_OK, let handle else {
+            sqlite3_close(handle)
+            throw LibraryError(message: "Couldn’t open \(url.lastPathComponent). Check the file location and permissions.")
+        }
+        db = handle
+        sqlite3_busy_timeout(db, 2500)
+        if readOnly {
+            try run("PRAGMA query_only=ON")
+            try run("PRAGMA trusted_schema=OFF")
+        }
+    }
+    deinit { sqlite3_close(db) }
+
+    func statement(_ sql: String) throws -> Statement { try Statement(self, sql) }
+    func run(_ sql: String, _ args: [String] = []) throws {
+        try statement(sql).run(args)
+    }
+    func transaction(_ body: () throws -> Void) throws {
+        try run("BEGIN IMMEDIATE")
+        do { try body(); try run("COMMIT") }
+        catch { try? run("ROLLBACK"); throw error }
+    }
+    var error: LibraryError { LibraryError(message: String(cString: sqlite3_errmsg(db))) }
+
+    final class Statement {
+        let database: Database
+        let pointer: OpaquePointer
+        init(_ database: Database, _ sql: String) throws {
+            self.database = database
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(database.db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { throw database.error }
+            pointer = stmt
+        }
+        deinit { sqlite3_finalize(pointer) }
+        func run(_ values: [String] = [], row: ((Statement) throws -> Void)? = nil) throws {
+            defer { sqlite3_reset(pointer); sqlite3_clear_bindings(pointer) }
+            for (i, value) in values.enumerated() {
+                guard sqlite3_bind_text(pointer, Int32(i + 1), value, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) == SQLITE_OK else { throw database.error }
+            }
+            while true {
+                switch sqlite3_step(pointer) {
+                case SQLITE_ROW: try row?(self)
+                case SQLITE_DONE: return
+                default: throw database.error
+                }
+            }
+        }
+        subscript(_ index: Int32) -> String {
+            sqlite3_column_text(pointer, index).map { String(cString: $0) } ?? ""
+        }
+        func int(_ index: Int32) -> Int { Int(sqlite3_column_int64(pointer, index)) }
+    }
+}
+
+enum LibraryChange: Sendable {
+    case film(Stock), look(SavedLook), preset(PostDevelopSettings), settings(Adjustments), reset(Adjustments)
+    func applying(to old: Adjustments) -> Adjustments {
+        switch self {
+        case .film(let stock):
+            var next = old
+            next.look.film.stock = stock.id
+            if stock.isBlackAndWhite, Catalog.bundled.paper(old.look.print.paper)?.isBlackAndWhite != true,
+               let paper = stock.targetPrint, Catalog.bundled.paper(paper) != nil { next.look.print.paper = paper }
+            return next
+        case .look(let saved): return saved.applied(to: old)
+        case .preset(let post):
+            var next = old
+            next.look.post = post
+            return next
+        case .settings(let edits), .reset(let edits): return edits
+        }
+    }
+}
+
+actor PhotoCatalogStore {
+    let location: URL
+    init(location: URL = URL.applicationSupportDirectory.appending(path: "Spektrafilm/Photos.sqlite")) {
+        self.location = location
+    }
+
+    private func open() throws -> Database {
+        try FileManager.default.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let db = try Database(location)
+        try db.run("PRAGMA journal_mode=WAL")
+        try db.run("CREATE TABLE IF NOT EXISTS sources(path TEXT PRIMARY KEY, connected INTEGER NOT NULL)")
+        try db.run("CREATE TABLE IF NOT EXISTS recipes(id INTEGER PRIMARY KEY, json TEXT UNIQUE NOT NULL)")
+        try db.run("""
+            CREATE TABLE IF NOT EXISTS photos(
+                id TEXT PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL, stack TEXT, position REAL,
+                copy TEXT, captured TEXT, rating INTEGER, recipe INTEGER NOT NULL, edited INTEGER DEFAULT 0,
+                visible INTEGER DEFAULT 1)
+            """)
+        try db.run("CREATE INDEX IF NOT EXISTS photo_source ON photos(source,visible)")
+        try db.run("CREATE INDEX IF NOT EXISTS photo_recipe ON photos(recipe)")
+        return db
+    }
+
+    private nonisolated static func recipe(_ edits: Adjustments, db: Database) throws -> Int {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let json = String(decoding: try encoder.encode(edits), as: UTF8.self)
+        try db.run("INSERT OR IGNORE INTO recipes(json) VALUES(?)", [json])
+        var id = 0
+        try db.statement("SELECT id FROM recipes WHERE json=?").run([json]) { id = $0.int(0) }
+        return id
+    }
+
+    func snapshot() throws -> LibrarySnapshot {
+        let db = try open()
+        var result = LibrarySnapshot()
+        try db.statement("SELECT path FROM sources WHERE connected=1 ORDER BY path").run { result.sources.append($0[0]) }
+        try db.statement("""
+            SELECT id,source,path,stack,position,copy,captured,rating,recipe,edited FROM photos
+            WHERE visible=1 AND (source='' OR source IN (SELECT path FROM sources WHERE connected=1))
+            ORDER BY captured DESC, path COLLATE NOCASE, copy, id
+            """).run { row in
+            result.photos.append(LibraryPhoto(id: row[0], source: row[1], path: row[2], stack: row[3],
+                position: Double(row[4]) ?? 0, copy: row[5], captured: row[6], rating: row.int(7),
+                recipe: row.int(8), edited: row.int(9) != 0))
+        }
+        try db.statement("SELECT id,json FROM recipes WHERE id IN (SELECT DISTINCT recipe FROM photos)").run { row in
+            let data = Data(row[1].utf8)
+            result.recipes[row.int(0)] = try JSONDecoder().decode(Adjustments.self, from: data)
+        }
+        return result
+    }
+
+    /// A single short write at the end of a gesture. Closing the window cannot drop queued edits.
+    nonisolated func save(_ edits: Adjustments, id: String) throws {
+        let db = try Database(location)
+        try db.transaction {
+            let new = try Self.recipe(edits, db: db)
+            try db.run("UPDATE photos SET recipe=?,edited=1 WHERE id=?", [String(new), id])
+            guard sqlite3_changes(db.db) == 1 else { throw LibraryError(message: "The photo is no longer in the catalog.") }
+            try db.run("DELETE FROM recipes WHERE NOT EXISTS (SELECT 1 FROM photos WHERE recipe=recipes.id)")
+        }
+    }
+
+    func apply(_ change: LibraryChange, to photos: [LibraryPhoto], recipes: [Int: Adjustments]) throws {
+        let db = try open()
+        try db.transaction {
+            let update = try db.statement("UPDATE photos SET recipe=?,edited=? WHERE id=?")
+            let flag = if case .reset = change { "0" } else { "1" }
+            for (old, members) in Dictionary(grouping: photos, by: \.recipe) {
+                guard let edits = recipes[old] else { throw LibraryError(message: "Missing photo settings.") }
+                let new = try Self.recipe(change.applying(to: edits), db: db)
+                for photo in members { try update.run([String(new), flag, photo.id]) }
+            }
+            try db.run("DELETE FROM recipes WHERE NOT EXISTS (SELECT 1 FROM photos WHERE recipe=recipes.id)")
+        }
+    }
+
+    func add(_ urls: [URL], initial: Adjustments) throws {
+        let fm = FileManager.default
+        var files = Set<String>()
+        func collect(_ file: URL) {
+            guard file.isRawImage || ["jpg","jpeg","tif","tiff","png","heic","heif","avif","exr","webp","bmp"].contains(file.pathExtension.lowercased()) else { return }
+            files.insert(file.standardizedFileURL.path)
+        }
+        for url in urls {
+            if try url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
+                var failure: Error?
+                guard let contents = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey],
+                    options: [.skipsHiddenFiles, .skipsPackageDescendants], errorHandler: { _, error in failure = error; return false })
+                else { throw CocoaError(.fileReadNoPermission) }
+                for case let file as URL in contents where try file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true { collect(file) }
+                if let failure { throw failure }
+            } else { collect(url) }
+        }
+        guard !files.isEmpty else { throw LibraryError(message: "No supported photos were found.") }
+        let db = try open()
+        try db.transaction {
+            let recipe = String(try Self.recipe(initial, db: db))
+            let insert = try db.statement("""
+                INSERT INTO photos(id,source,path,recipe) VALUES(?,'',?,?)
+                ON CONFLICT(id) DO UPDATE SET visible=1
+                """)
+            for path in files { try insert.run(["file:" + path, path, recipe]) }
+        }
+    }
+
+    func group(_ photos: [LibraryPhoto], stacked: Bool) throws {
+        let db = try open()
+        let stack = stacked ? UUID().uuidString : ""
+        try db.transaction {
+            let update = try db.statement("UPDATE photos SET stack=?,position=? WHERE id=? AND source=''")
+            for (i, photo) in photos.enumerated() { try update.run([stack, String(i+1), photo.id]) }
+        }
+    }
+
+    func remove(_ photos: [LibraryPhoto]) throws {
+        let db = try open()
+        try db.transaction {
+            let hide = try db.statement("UPDATE photos SET visible=0 WHERE id=? AND source=''")
+            for photo in photos { try hide.run([photo.id]) }
+        }
+    }
+
+    func disconnect(_ path: String) throws {
+        try open().run("UPDATE sources SET connected=0 WHERE path=?", [path])
+    }
+
+    /// Lightroom is solely a source of membership and file metadata. Its develop tables are never read.
+    func sync(_ url: URL, initial: Adjustments) throws {
+        let source = url.standardizedFileURL.path
+        let lr = try Database(url, readOnly: true)
+        var rows = [LibraryPhoto]()
+        var companions = [LibraryPhoto]()
+        var jpegStems = Set<String>()
+        try lr.statement("""
+            SELECT i.id_global,r.absolutePath,d.pathFromRoot,f.baseName,f.extension,
+                   st.id_global,si.position,i.copyName,i.captureTime,i.rating,f.sidecarExtensions,i.masterImage
+            FROM Adobe_images i
+            JOIN AgLibraryFile f ON f.id_local=i.rootFile
+            JOIN AgLibraryFolder d ON d.id_local=f.folder
+            JOIN AgLibraryRootFolder r ON r.id_local=d.rootFolder
+            LEFT JOIN AgLibraryFolderStackImage si ON si.image=i.id_local
+            LEFT JOIN AgLibraryFolderStack st ON st.id_local=si.stack
+            WHERE upper(i.fileFormat) <> 'VIDEO'
+            """).run { row in
+            guard !row[0].isEmpty, !row[1].isEmpty, !row[3].isEmpty else {
+                throw LibraryError(message: "This Lightroom catalog contains incomplete file references.")
+            }
+            let stem = ((row[1] as NSString).appendingPathComponent(row[2]) as NSString).appendingPathComponent(row[3])
+            let id = source + "|" + row[0]
+            let photo = LibraryPhoto(id: id, source: source, path: stem + "." + row[4], stack: row[5],
+                position: Double(row[6]) ?? 0, copy: row[11].isEmpty ? "" : (row[7].isEmpty ? "Virtual Copy" : row[7]),
+                captured: row[8], rating: row.int(9))
+            rows.append(photo)
+            if photo.jpeg { jpegStems.insert(stem) }
+            guard photo.copy.isEmpty, photo.url.isRawImage,
+                let ext = row[10].split(separator: ",").map({ $0.trimmingCharacters(in: .whitespaces) })
+                    .first(where: { ["jpg","jpeg"].contains($0.lowercased()) }) else { return }
+            companions.append(LibraryPhoto(id: id + "|jpeg", source: source, path: stem + "." + ext, captured: photo.captured))
+        }
+        for photo in companions where jpegStems.insert(photo.stem).inserted { rows.append(photo) }
+        let db = try open()
+        try db.transaction {
+            try db.run("INSERT OR REPLACE INTO sources(path,connected) VALUES(?,1)", [source])
+            let recipe = String(try Self.recipe(initial, db: db))
+            try db.run("CREATE TEMP TABLE seen(id TEXT PRIMARY KEY)")
+            let seen = try db.statement("INSERT INTO seen VALUES(?)")
+            let upsert = try db.statement("""
+                INSERT INTO photos(id,source,path,stack,position,copy,captured,rating,recipe)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(id) DO UPDATE SET path=excluded.path,stack=excluded.stack,position=excluded.position,
+                    copy=excluded.copy,captured=excluded.captured,rating=excluded.rating,visible=1
+                WHERE visible=0 OR (path,stack,position,copy,captured,rating) IS NOT
+                    (excluded.path,excluded.stack,excluded.position,excluded.copy,excluded.captured,excluded.rating)
+                """)
+            for photo in rows {
+                try seen.run([photo.id])
+                try upsert.run([photo.id,source,photo.path,photo.stack,String(photo.position),photo.copy,photo.captured,String(photo.rating),recipe])
+            }
+            try db.run("UPDATE photos SET visible=0 WHERE source=? AND visible=1 AND id NOT IN (SELECT id FROM seen)", [source])
+        }
+    }
+}

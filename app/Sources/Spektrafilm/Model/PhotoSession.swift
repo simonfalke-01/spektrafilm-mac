@@ -13,6 +13,43 @@ final class PhotoSession {
     let isLightroomSession: Bool
     var lightroomTarget: URL?
     let isRaw: Bool
+    @ObservationIgnored private var catalogSave: ((Adjustments) throws -> Void)?
+    var isCatalogPhoto: Bool { catalogSave != nil }
+    private var hasUnsavedCatalogEdits = false
+
+    func startCatalog(_ edits: Adjustments, save: @escaping (Adjustments) throws -> Void) {
+        let renderer = pipeline
+        pipeline = nil
+        restore(edits)
+        catalogSave = save
+        pipeline = renderer
+    }
+
+    private func persistCatalog() {
+        guard let catalogSave else { return }
+        do {
+            try catalogSave(committed)
+            hasUnsavedCatalogEdits = false
+        } catch {
+            hasUnsavedCatalogEdits = true
+            saveFailure = SaveFailure(title: "Couldn’t save catalog edits", message: error.localizedDescription)
+        }
+    }
+
+    @discardableResult
+    func flushCatalog() -> Bool {
+        if isCropping { commitCrop() }
+        commitNow(named: nil)
+        if hasUnsavedCatalogEdits { persistCatalog() }
+        return !hasUnsavedCatalogEdits
+    }
+
+    func leaveCatalogPhoto() {
+        undoManager?.removeAllActions(withTarget: self)
+        pipeline?.close()
+        histogramTask?.cancel()
+    }
+
 
     // The settings, stored in slices observed separately: a view reads only the slice it shows,
     // so dragging one setting re-renders that card and the photo, not the whole window.
@@ -297,13 +334,13 @@ final class PhotoSession {
     @ObservationIgnored private var histogramTask: Task<Void, Never>?
     @ObservationIgnored private var isRestoring = false
 
-    init(catalog: Catalog, fileURL: URL, isLightroomSession: Bool, isRaw: Bool) {
+    init(catalog: Catalog, fileURL: URL, isLightroomSession: Bool, isRaw: Bool, catalogOnly: Bool = false) {
         self.catalog = catalog
         self.fileURL = fileURL
         self.isLightroomSession = isLightroomSession
         self.isRaw = isRaw
         self.info = ImageInfo.read(from: fileURL)
-        self.pipeline = RenderPipeline(session: self)
+        self.pipeline = RenderPipeline(session: self, allowLightroom: !catalogOnly)
     }
 
     func startRendering() { pipeline?.open() }
@@ -793,6 +830,7 @@ final class PhotoSession {
         guard adjustments != committed else { return }
         let previous = committed
         committed = adjustments
+        persistCatalog()
         registerUndo(restoring: previous, name: name ?? actionName(from: previous, to: adjustments))
     }
 
@@ -802,6 +840,7 @@ final class PhotoSession {
             MainActor.assumeIsolated {
                 let current = session.adjustments
                 session.restore(previous)
+                session.persistCatalog()
                 session.registerUndo(restoring: current, name: name)
             }
         }

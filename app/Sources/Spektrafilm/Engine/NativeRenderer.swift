@@ -14,6 +14,10 @@ struct OpenedSource: Sendable {
 
 /// One serialized Metal context per photo. No image or request crosses a process boundary.
 actor NativeRenderer {
+    private let allowLightroom: Bool
+    init(allowLightroom: Bool = true) { self.allowLightroom = allowLightroom }
+    nonisolated var usesLightroom: Bool { allowLightroom && PostRenderMode.current.usesLightroom }
+
     private var engine: FilmPipeline?
     private var stocks: [String: Profile] = [:]
     private var selection: [String] = []
@@ -237,7 +241,7 @@ actor NativeRenderer {
         // A post-only edit neither changes the scan nor needs the film pipeline.
         if pass == .actualPixels, look.post.isActive, let cached = postActualCache,
            cached.key == PostPreviewKey(look: look, source: activeSource, exact: exact),
-           !PostRenderMode.current.usesLightroom,
+           !usesLightroom,
            let frame = NativePostDevelopMetal.shared?.renderDisplayP3CGImage(
                cached.image, settings: look.post, bits: 16, cacheKey: cached.cacheID) {
             try Task.checkCancellation()
@@ -317,7 +321,7 @@ actor NativeRenderer {
             scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
         }
         // Fast fused Metal+MPS GPU path: skip CPU round-trips and redundant ProPhoto->DisplayP3 copies.
-        let useDraftGPU = pass == .live || !PostRenderMode.current.usesLightroom || !LightroomPostRenderer.isReady
+        let useDraftGPU = pass == .live || !usesLightroom || !LightroomPostRenderer.isReady
         if post.isActive && useDraftGPU,
            let metal = NativePostDevelopMetal.shared,
            let directCG = metal.renderDisplayP3CGImage(scanned, settings: post, bits: quick ? 8 : 16, cacheKey: postCacheID) {
@@ -477,7 +481,7 @@ actor NativeRenderer {
     func export(_ url: URL, input: URL, edits: Adjustments, exact: Bool, format: ExportFormat,
                 compression: TIFFCompression = .current,
                 space: ColorSpaceOption, linear: Bool, metadata: URL?) throws {
-        if openedURL != input || settings?.needsDecode(from: edits.source) != false {
+        if openedURL != input || settings != edits.source {
             _ = try open(input, source: edits.source)
         }
         if full == nil, let decodedLinear {
@@ -501,7 +505,7 @@ actor NativeRenderer {
                             linear: Bool, pipeline: FilmPipeline, draft: Bool = false) throws -> RGBImage {
         guard settings.isActive else { return scanned }
         // Give the canvas feedback during a gesture. Lightroom renders the settled frame and export.
-        if !draft && PostRenderMode.current.usesLightroom {
+        if !draft && usesLightroom {
             return try LightroomPostRenderer.render(scanned, adjustments: settings.values, output: output,
                                                     linear: linear, pipeline: pipeline)
         }

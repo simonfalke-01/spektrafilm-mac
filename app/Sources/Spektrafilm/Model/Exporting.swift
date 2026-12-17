@@ -165,6 +165,7 @@ extension PhotoSession {
     /// any other photo is written again to its last export, or asks where to export it.
     func save() {
         guard activity == nil else { return }
+        if isCatalogPhoto { flushCatalog(); return }
         if let target = lightroomTarget {
             write(to: target, settings: .lightroom, title: "Saving to Lightroom…", metadataSource: target)
         } else if let destination = saveDestination {
@@ -193,6 +194,10 @@ extension PhotoSession {
         panel.accessoryView = accessory
         Task {
             guard await panel.beginSheetModal(for: window) == .OK, let url = panel.url else { return }
+            if isCatalogPhoto && FileManager.default.fileExists(atPath: url.path) {
+                saveFailure = SaveFailure(title: "Choose a new export name", message: "Catalog exports always create a new file.")
+                return
+            }
             let settings = options.settings
             settings.remember()
             write(to: url, settings: settings, title: "Exporting “\(url.lastPathComponent)”…") {

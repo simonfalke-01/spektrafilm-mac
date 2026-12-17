@@ -4,7 +4,7 @@ import SpektraEngine
 @MainActor
 final class RenderPipeline {
     private weak var owner: PhotoSession?
-    private let renderer = NativeRenderer()
+    private let renderer: NativeRenderer
     private var opening: Task<Void,Never>?
     private var rendering: Task<Void,Never>?
     private var draft: Task<Void, Never>?
@@ -25,7 +25,21 @@ final class RenderPipeline {
         UserDefaults.standard.object(forKey: "fullResPreview") as? Bool ?? true
     }
 
-    init(session: PhotoSession) { owner = session }
+    init(session: PhotoSession, allowLightroom: Bool = true) {
+        owner = session
+        renderer = NativeRenderer(allowLightroom: allowLightroom)
+    }
+
+    func close() {
+        endScrub()
+        cancelDraft()
+        opening?.cancel()
+        rendering?.cancel()
+        actualPixelsTask?.cancel()
+        cropPreviewTask?.cancel()
+        thumbs?.cancel()
+        owner = nil
+    }
 
     func open() {
         guard let session = owner else { return }
@@ -176,7 +190,7 @@ final class RenderPipeline {
         }
         let source = session.sourceSettings
         let quality = exact
-        let wantsLightroom = look.post.isActive && PostRenderMode.current.usesLightroom
+        let wantsLightroom = look.post.isActive && renderer.usesLightroom
         let key = NativeRenderer.PostPreviewKey(look: look, source: source, exact: quality)
         if look.post.isActive, !wantsLightroom, fullScanKey == key {
             // The 1:1 film scan is resident. Do one full-resolution pass now,
@@ -225,7 +239,7 @@ final class RenderPipeline {
                     let directActual = await renderer.hasActualPixelsCache(for: look, source: source, exact: quality)
                     frame = try await renderer.render(look, source: source, pass: directActual ? .actualPixels : .full, exact: quality)
                     settledIsActual = directActual
-                    session?.lightroomNotice = (look.post.isActive && PostRenderMode.current == .lightroom && !LightroomPostRenderer.isReady)
+                    session?.lightroomNotice = (session?.isCatalogPhoto != true && look.post.isActive && PostRenderMode.current == .lightroom && !LightroomPostRenderer.isReady)
                         ? "Lightroom Classic render catalog is not connected. Using Native for preview and export. Open the Spektrafilm Render catalog in Lightroom Classic, or set Renderer to Automatic in Settings."
                         : nil
                 }
@@ -331,7 +345,7 @@ final class RenderPipeline {
                 guard !Task.isCancelled, let self, let session, currentGeneration == id else { return }
                 currentFrame = frame
                 currentFrameIsActualPixels = true
-                if look.post.isActive && !PostRenderMode.current.usesLightroom {
+                if look.post.isActive && !renderer.usesLightroom {
                     fullScanKey = NativeRenderer.PostPreviewKey(look: look, source: source, exact: quality)
                 }
                 session.show(frame, refined: true)

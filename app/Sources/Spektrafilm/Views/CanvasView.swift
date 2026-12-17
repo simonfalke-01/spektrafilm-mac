@@ -54,7 +54,7 @@ private struct RenderStatusLabel: View {
         if session.isRenderingDetail { return "Rendering full resolution…" }
         if session.renderStatus == .refining {
             if session.postDevelop.isActive {
-                return PostRenderMode.current.usesLightroom ? "Rendering with Lightroom Classic…" : nil
+                return !session.isCatalogPhoto && PostRenderMode.current.usesLightroom ? "Rendering with Lightroom Classic…" : nil
             }
             return "Rendering grain and halation…"
         }

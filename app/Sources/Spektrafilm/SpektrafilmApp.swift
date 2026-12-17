@@ -15,6 +15,13 @@ struct SpektrafilmApp: App {
         .windowToolbarStyle(.unified)
         .commands { AppCommands() }
 
+        Window("Catalog", id: "photo-catalog") {
+            LibraryWindow()
+        }
+        .defaultSize(width: 1440, height: 920)
+        .defaultLaunchBehavior(.suppressed)
+        .windowToolbarStyle(.unified)
+
         Settings {
             SettingsView()
         }
@@ -35,8 +42,9 @@ struct PhotoWindowRoot: View {
                 ContentUnavailableView {
                     Label("Spektrafilm", systemImage: "camera.aperture")
                 } description: {
-                    Text("Open a photo to develop it.")
+                    Text("Open a photo or browse your catalog.")
                 } actions: {
+                    Button("Browse Catalog") { openWindow(id: "photo-catalog") }
                     Button("Open Photo…") { open(PhotoDocument.choose()) }.buttonStyle(.borderedProminent)
                 }
                 .navigationTitle("Spektrafilm")
@@ -98,10 +106,12 @@ struct AppCommands: Commands {
                 if let openPhotos { openPhotos(urls) } else { urls.forEach { openWindow(value: $0.standardizedFileURL) } }
             }
             .keyboardShortcut("o")
+            Button("Browse Catalog") { openWindow(id: "photo-catalog") }
+                .keyboardShortcut("l")
         }
         // after Close, which stays in this group
         CommandGroup(after: .saveItem) {
-            Button(session?.lightroomTarget != nil ? "Save to Lightroom" : (session?.saveDestination != nil ? "Save" : "Save…")) {
+            Button(session?.isCatalogPhoto == true ? "Save Catalog Edits" : session?.lightroomTarget != nil ? "Save to Lightroom" : (session?.saveDestination != nil ? "Save" : "Save…")) {
                 session?.save()
             }
             .keyboardShortcut("s")

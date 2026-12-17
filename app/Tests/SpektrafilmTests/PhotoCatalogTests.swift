@@ -1,0 +1,82 @@
+import Foundation
+import Testing
+import ImageIO
+@testable import Spektrafilm
+
+@Test func photoCatalogPersistence() async throws {
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let urls = ["one.RAF","one.jpg","two.tif","one.xmp"].map { dir.appending(path: $0) }
+    for url in urls { try Data("original".utf8).write(to: url) }
+    let store = PhotoCatalogStore(location: dir.appending(path: "test.sqlite"))
+    let base = Adjustments()
+    try await store.add([dir], initial: base)
+    let before = try await store.snapshot()
+    #expect(before.photos.count == 3)
+    #expect(before.tiles(source: nil, search: "", editedOnly: false, expanded: [], expandAll: false).count == 2)
+    try await store.apply(.look(BuiltInLooks.look), to: before.photos, recipes: before.recipes)
+    let after = try await store.snapshot()
+    #expect(after.recipes.count == 1)
+    #expect(after.photos.allSatisfy { $0.edited })
+    let originals = after.photos.filter { !$0.jpeg }
+    try await store.group(originals, stacked: true)
+    var edits = base
+    edits.source.quarterTurns = 1
+    try store.save(edits, id: originals[0].id)
+    try await store.add(urls, initial: base)
+    let reopened = try await PhotoCatalogStore(location: store.location).snapshot()
+    #expect(reopened.photos.count == 3)
+    #expect(reopened.tiles(source: nil, search: "", editedOnly: false, expanded: [], expandAll: false).count == 1)
+    #expect(reopened.tiles(source: nil, search: "", editedOnly: false, expanded: [], expandAll: true).count == 3)
+    let changed = try #require(reopened.photos.first { $0.id == originals[0].id })
+    #expect(reopened.recipes[changed.recipe] == edits)
+    for url in urls { #expect(try Data(contentsOf: url) == Data("original".utf8)) }
+}
+
+@Test func photoCatalogLightroom() async throws {
+    guard let path = ProcessInfo.processInfo.environment["SFM_TEST_LRCAT"] else { try Test.cancel("No Lightroom fixture") }
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = PhotoCatalogStore(location: dir.appending(path: "test.sqlite"))
+    let url = URL(fileURLWithPath: path)
+    try await store.sync(url, initial: Adjustments())
+    let data = try await store.snapshot()
+    let grid = data.tiles(source: nil, search: "", editedOnly: false, expanded: [], expandAll: false)
+    print("Catalog references", data.photos.count, "visible", grid.count, "pairs", grid.filter(\.paired).count,
+          "stack members", data.photos.filter { !$0.stack.isEmpty }.count)
+    let photo = try #require(grid.first(where: { $0.paired })?.photo)
+    #expect(data.photos.contains { !$0.stack.isEmpty })
+    #expect(data.photos.contains { FileManager.default.isReadableFile(atPath: $0.path) })
+    try store.save(BuiltInLooks.look.applied(to: Adjustments()), id: photo.id)
+    try await store.sync(url, initial: Adjustments())
+    let refreshed = try await store.snapshot()
+    #expect(refreshed.photos.count == data.photos.count)
+    #expect(refreshed.photos.first { $0.id == photo.id }?.edited == true)
+    try await store.disconnect(path)
+    #expect(try await store.snapshot().photos.isEmpty)
+}
+
+@Test func photoCatalogExport() async throws {
+    guard let path = ProcessInfo.processInfo.environment["SFM_STANDALONE_DIR"] else { try Test.cancel("No RAW fixture") }
+    let input = URL(fileURLWithPath: path).appending(path: "source.RAF")
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = PhotoCatalogStore(location: dir.appending(path: "photos.sqlite"))
+    try await store.add([input], initial: Adjustments())
+    let data = try await store.snapshot()
+    try await store.apply(.preset(BuiltInLooks.preset), to: data.photos, recipes: data.recipes)
+    let edited = try await store.snapshot()
+    let edits = try #require(edited.recipes.values.first)
+    #expect(edits.look.post == BuiltInLooks.preset)
+    let existing = dir.appending(path: "source-film.tif")
+    try Data("keep".utf8).write(to: existing)
+    let renderer = NativeRenderer(allowLightroom: false)
+    try await CatalogExport.write(input, edits: edits, folder: dir, settings: ExportSettings(), renderer: renderer)
+    #expect(try Data(contentsOf: existing) == Data("keep".utf8))
+    let result = dir.appending(path: "source-film-2.tif")
+    let source = try #require(CGImageSourceCreateWithURL(result as CFURL, nil))
+    let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+    #expect(image.width > 1000 && image.height > 1000)
+    print("Catalog TIFF", image.width, image.height)
+}
