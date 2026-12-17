@@ -646,16 +646,20 @@ struct LooksPanel: View {
                     .draggable(saved)
                     .contextMenu {
                         Button("Apply") { session.apply(saved) }
-                        Button("Update with Current Settings") {
-                            store.update(saved.id, look: session.adjustments.look, lens: session.sourceSettings.lens.correction)
+                        if saved.id != BuiltInLooks.look.id {
+                            Button("Update with Current Settings") {
+                                store.update(saved.id, look: session.adjustments.look, lens: session.sourceSettings.lens.correction)
+                            }
+                            .disabled(session.shows(saved) && saved.lens != nil)
+                            Button("Rename…") { name = saved.name; renaming = saved }
                         }
-                        .disabled(session.shows(saved) && saved.lens != nil)
                         Divider()
-                        Button("Rename…") { name = saved.name; renaming = saved }
                         Toggle("Default Look", isOn: Binding { store.defaultLookID == saved.id }
                                set: { store.defaultLookID = $0 ? saved.id : nil })
-                        Divider()
-                        Button("Delete", role: .destructive) { store.delete(saved.id) }
+                        if saved.id != BuiltInLooks.look.id {
+                            Divider()
+                            Button("Delete", role: .destructive) { store.delete(saved.id) }
+                        }
                     }
                 }
                 Button { session.isNamingLook = true } label: {

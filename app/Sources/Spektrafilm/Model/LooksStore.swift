@@ -50,23 +50,34 @@ extension Look: Transferable {
 final class LooksStore {
     static let shared = LooksStore()
 
-    private(set) var looks: [SavedLook] = []
+    private var userLooks: [SavedLook] = []
+    var looks: [SavedLook] { [BuiltInLooks.look] + userLooks }
+
+    private let defaults: UserDefaults
     var defaultLookID: UUID? {
-        didSet { UserDefaults.standard.set(defaultLookID?.uuidString, forKey: "defaultLookID") }
+        // An empty selection means the user explicitly chose None.
+        didSet { defaults.set(defaultLookID?.uuidString ?? "", forKey: "defaultLookID") }
     }
 
-    private let fileURL: URL = {
+    private let fileURL: URL
+    private static let libraryURL: URL = {
         let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Spektrafilm", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         return folder.appendingPathComponent("Looks.json")
     }()
 
-    private init() {
+    init(fileURL: URL = LooksStore.libraryURL, defaults: UserDefaults = .standard) {
+        self.fileURL = fileURL
+        self.defaults = defaults
         if let data = try? Data(contentsOf: fileURL), let decoded = try? LookMigration.savedLooks(from: data) {
-            looks = decoded
+            userLooks = decoded.filter { $0.id != BuiltInLooks.look.id }
         }
-        defaultLookID = UserDefaults.standard.string(forKey: "defaultLookID").flatMap(UUID.init(uuidString:))
+        if let stored = defaults.string(forKey: "defaultLookID") {
+            defaultLookID = UUID(uuidString: stored)
+        } else {
+            defaultLookID = BuiltInLooks.look.id
+        }
     }
 
     var defaultLook: SavedLook? { looks.first { $0.id == defaultLookID } }
@@ -74,7 +85,7 @@ final class LooksStore {
     @discardableResult
     func save(_ look: Look, lens: LensCorrection?, named name: String) -> SavedLook {
         let saved = SavedLook(name: uniqueName(name), look: look, lens: lens)
-        looks.append(saved)
+        userLooks.append(saved)
         persist()
         return saved
     }
@@ -83,34 +94,37 @@ final class LooksStore {
         var copy = imported
         copy.id = UUID()
         copy.name = uniqueName(imported.name)
-        looks.append(copy)
+        userLooks.append(copy)
         persist()
     }
 
     func rename(_ id: UUID, to name: String) {
-        guard let index = looks.firstIndex(where: { $0.id == id }) else { return }
+        guard let index = userLooks.firstIndex(where: { $0.id == id }) else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        looks[index].name = trimmed
+        userLooks[index].name = trimmed
         persist()
     }
 
     /// Replaces a look's settings with these, keeping its name and place.
     func update(_ id: UUID, look: Look, lens: LensCorrection?) {
-        guard let index = looks.firstIndex(where: { $0.id == id }) else { return }
-        looks[index].look = look
-        looks[index].lens = lens
+        guard let index = userLooks.firstIndex(where: { $0.id == id }) else { return }
+        userLooks[index].look = look
+        userLooks[index].lens = lens
         persist()
     }
 
     func delete(_ id: UUID) {
-        looks.removeAll { $0.id == id }
+        guard id != BuiltInLooks.look.id else { return }
+        userLooks.removeAll { $0.id == id }
         if defaultLookID == id { defaultLookID = nil }
         persist()
     }
 
     func move(fromOffsets source: IndexSet, toOffset destination: Int) {
-        looks.move(fromOffsets: source, toOffset: destination)
+        guard !source.contains(0) else { return }
+        let offsets = IndexSet(source.map { $0 - 1 })
+        userLooks.move(fromOffsets: offsets, toOffset: max(0, destination - 1))
         persist()
     }
 
@@ -126,7 +140,7 @@ final class LooksStore {
     }
 
     private func persist() {
-        guard let data = try? JSONEncoder().encode(looks) else { return }
+        guard let data = try? JSONEncoder().encode(userLooks) else { return }
         try? data.write(to: fileURL, options: .atomic)
     }
 }

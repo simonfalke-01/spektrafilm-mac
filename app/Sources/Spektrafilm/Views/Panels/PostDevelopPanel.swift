@@ -391,11 +391,18 @@ struct PostDevelopPanel: View {
                 session.commitNow(named: "Clear Post-Develop")
             }
         ]
+        let builtIn = BuiltInLooks.preset
+        entries.append(.divider)
+        entries.append(.header("Built-in"))
+        entries.append(.item(BuiltInLooks.presetName, checked: session.postDevelop.presetName == BuiltInLooks.presetName) {
+            apply(builtIn)
+        })
         if !presets.isEmpty {
             entries.append(.divider)
+            entries.append(.header("Lightroom Classic"))
             for preset in presets {
                 let title = preset.settings.presetName ?? preset.id.lastPathComponent
-                entries.append(.item(title, checked: session.postDevelop.presetName == title) { apply(preset) })
+                entries.append(.item(title, checked: session.postDevelop.presetName == title) { apply(preset.settings) })
             }
         }
         entries.append(.divider)
@@ -472,10 +479,10 @@ struct PostDevelopPanel: View {
         labelWidth: labelWidth, valueWidth: valueWidth)
     }
 
-    private func apply(_ preset: LightroomPreset) {
+    private func apply(_ preset: PostDevelopSettings) {
         presetError = nil
-        session.postDevelop = preset.settings
-        session.commitNow(named: "Apply Lightroom Preset")
+        session.postDevelop = preset
+        session.commitNow(named: "Apply Preset")
     }
 
     private func choosePresets(folder: Bool) {
@@ -492,7 +499,7 @@ struct PostDevelopPanel: View {
                 presets += additional.filter { !known.contains($0.id) }
                 presetError = additional.isEmpty ? "No Lightroom Develop presets were found in this folder." : nil
             } else {
-                do { apply(try LightroomPreset.read(url)) }
+                do { apply(try LightroomPreset.read(url).settings) }
                 catch { presetError = "This XMP file contains no readable Develop settings." }
             }
         }
