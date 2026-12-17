@@ -80,6 +80,15 @@ struct PostDevelopSettings: Codable, Equatable, Sendable {
         }
     }
 
+    // Point-curve coordinates use the sRGB transfer function on ProPhoto primaries.
+    static func curveEncode(_ x: Double) -> Double {
+        x <= 0.0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - 0.055
+    }
+
+    static func curveDecode(_ y: Double) -> Double {
+        y <= 0.04045 ? y / 12.92 : pow((y + 0.055) / 1.055, 2.4)
+    }
+
     /// Exact Adobe Camera Raw ProPhoto 1.8 smooth transfer function (`0xed1b14`, linear -> 1.8 encoded).
     /// C1-continuous cubic Hermite below `tLin = 0.00082118790552` (slope 32 at 0), `x^(1/1.8)` above.
     static func proPhoto18Encode(_ x: Double) -> Double {
@@ -200,7 +209,7 @@ struct PostDevelopSettings: Codable, Equatable, Sendable {
         }
     }
 
-    /// Exact CameraRaw PV2012 Natural Cubic Spline sampled on 0...255 (encoded ProPhoto 1.8 domain).
+    /// Exact CameraRaw PV2012 Natural Cubic Spline sampled on the 0...255 point-curve grid.
     static func sampleCurve(_ points: [Int]) -> [Float] {
         guard validCurve(points) else {
             return (0...255).map { Float($0) / 255 }

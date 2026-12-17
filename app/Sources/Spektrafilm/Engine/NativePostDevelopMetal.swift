@@ -104,7 +104,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         var calRow0: SIMD4<Float>
         var calRow1: SIMD4<Float>
         var calRow2: SIMD4<Float>
-        // flags0: (wbActive, calActive, expActive, monochrome)
+        // flags0: (wbActive, calActive, usesBaselineTone, monochrome)
         var flags0: SIMD4<UInt32>
         // flags1: (hasBlacks, hasContrast, hasParametric, hasPointCurve)
         var flags1: SIMD4<UInt32>
@@ -122,7 +122,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         var tone1: SIMD4<Float>
         // tone2: (texture, clarity, sharpness, sharpenMasking)
         var tone2: SIMD4<Float>
-        // tone3: (curveS0, vibrance, saturation, 0)
+        // tone3: (curveS0, vibrance, saturation, negativeEV)
         var tone3: SIMD4<Float>
         // vig0: (amount, midpoint, feather, roundness)
         var vig0: SIMD4<Float>
@@ -132,7 +132,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         var tm0: SIMD4<Float>
         // tm1: (rampLoSlope, rampLoInt, rampHiSlope, rampHiInt)
         var tm1: SIMD4<Float>
-        // tm2: (midShift, rangeW, 0, 0)
+        // tm2: (midShift, rangeW, minimumLuminance, 0)
         var tm2: SIMD4<Float>
     }
 
@@ -177,8 +177,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
               let pFusedP3_16 = pipe("post_fused_p3_16"),
               let pClipBothBGRA8 = pipe("clip_overlay_both_bgra8"),
               let pClipBothRGBA16 = pipe("clip_overlay_both_rgba16"),
-              let blacksBuf = device.makeBuffer(length: lutLen, options: .storageModeShared),
-              let contrastBuf = device.makeBuffer(length: lutLen, options: .storageModeShared),
+              let blacksBuf = device.makeBuffer(length: 2 * lutLen, options: .storageModeShared),
+              let contrastBuf = device.makeBuffer(length: 3 * lutLen, options: .storageModeShared),
               let parametricBuf = device.makeBuffer(length: lutLen, options: .storageModeShared),
               let pointCurveBuf = device.makeBuffer(length: lutLen, options: .storageModeShared),
               let rgbCurvesBuf = device.makeBuffer(length: lut4Len, options: .storageModeShared),
@@ -210,7 +210,11 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         self.pClipBothBGRA8 = pClipBothBGRA8
         self.pClipBothRGBA16 = pClipBothRGBA16
         self.blacksBuf = blacksBuf
+        // One allocation for the per-frame contrast table and the immutable
+        // forward and inverse baseline curves. Keep the first table writable.
         self.contrastBuf = contrastBuf
+        _ = BaselineTone.forward.withUnsafeBytes { memcpy(contrastBuf.contents() + lutLen, $0.baseAddress!, lutLen) }
+        _ = BaselineTone.inverse.withUnsafeBytes { memcpy(contrastBuf.contents() + 2 * lutLen, $0.baseAddress!, lutLen) }
         self.parametricBuf = parametricBuf
         self.pointCurveBuf = pointCurveBuf
         self.rgbCurvesBuf = rgbCurvesBuf
@@ -409,6 +413,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
     private func sceneHash(params: NativePostDevelop.Params) -> Int {
         var hasher = Hasher()
+        hasher.combine(params.usesBaselineTone)
         hasher.combine(params.wbActive)
         hasher.combine(params.wbMatrix.columns.0)
         hasher.combine(params.wbMatrix.columns.1)
@@ -636,6 +641,10 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     ) -> Bool {
         // Upload active LUTs (4097 entries each -> ~16 KB memcpy in unified memory)
         let lutCount = NativePostDevelop.linearLUTSize + 1
+        if let inverse = frameLUTs.inverseShoulder {
+            let offset = lutCount * MemoryLayout<Float>.stride
+            _ = inverse.withUnsafeBytes { memcpy(blacksBuf.contents() + offset, $0.baseAddress!, offset) }
+        }
         if let b = frameLUTs.blacks {
             _ = b.withUnsafeBytes { memcpy(blacksBuf.contents(), $0.baseAddress!, lutCount * MemoryLayout<Float>.stride) }
         }
@@ -686,7 +695,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             let f = tm.field
             tm0 = SIMD4(f.eps, f.logEps, f.invRangeSigma2, f.mid)
             tm1 = SIMD4(f.rampLoSlope, f.rampLoInt, f.rampHiSlope, f.rampHiInt)
-            tm2 = SIMD4(f.midShift, f.rangeW, 0, 0)
+            tm2 = SIMD4(f.midShift, f.rangeW, f.minimumLuminance, 0)
         }
 
         var uniforms = PostUniforms(
@@ -697,7 +706,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             calRow1: SIMD4(cal.columns.0.y, cal.columns.1.y, cal.columns.2.y, 0),
             calRow2: SIMD4(cal.columns.0.z, cal.columns.1.z, cal.columns.2.z, 0),
             flags0: SIMD4(params.wbActive ? 1 : 0, params.calibrationActive ? 1 : 0,
-                          params.exposureActive ? 1 : 0, params.monochrome ? 1 : 0),
+                          params.usesBaselineTone ? 1 : 0, params.monochrome ? 1 : 0),
             flags1: SIMD4(frameLUTs.blacks != nil ? 1 : 0, frameLUTs.contrast != nil ? 1 : 0,
                           frameLUTs.parametric != nil ? 1 : 0, frameLUTs.pointCurve != nil ? 1 : 0),
             flags2: SIMD4(frameLUTs.redCurve != nil ? 1 : 0, frameLUTs.hueMixer != nil ? 1 : 0,
@@ -711,7 +720,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             tone0: SIMD4(stats.exposureGain, stats.exposureShoulderEV, params.shadowTint, params.highlights),
             tone1: SIMD4(params.shadows, params.whites, whitesW2, whitesNegG),
             tone2: SIMD4(params.texture, params.clarity, params.sharpness, params.sharpenMasking),
-            tone3: SIMD4(1.0 - params.curveRefineSat, params.vibrance, params.saturation, 0),
+            tone3: SIMD4(1.0 - params.curveRefineSat, params.vibrance, params.saturation, min(0, params.exposureEV)),
             vig0: SIMD4(params.vignetteAmount, params.vignetteMidpoint, params.vignetteFeather, params.vignetteRoundness),
             vig1: SIMD4(params.vignetteHighlights, Float(width), Float(height), 0),
             tm0: tm0,
@@ -749,6 +758,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         guard let enc1 = cmd.makeComputeCommandEncoder() else { return false }
         enc1.setBuffer(input, offset: 0, index: 0)
         enc1.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 1)
+        enc1.setBuffer(contrastBuf, offset: 0, index: 2)
         enc1.setTexture(work, index: 0)
         enc1.setTexture(guide, index: 1)
         dispatch(enc1, pStage1, width: width, height: height)
@@ -869,7 +879,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     struct PostUniforms {
         float4 wbRow0, wbRow1, wbRow2;
         float4 calRow0, calRow1, calRow2;
-        uint4 flags0; // (wbActive, calActive, expActive, monochrome)
+        uint4 flags0; // (wbActive, calActive, usesBaselineTone, monochrome)
         uint4 flags1; // (hasBlacks, hasContrast, hasParametric, hasPointCurve)
         uint4 flags2; // (hasChannelCurves, hasHueLUT, hasColorGrade, hasHS)
         uint4 flags3; // (hasTexture, hasClarity, hasSharpness, vignetteStyle)
@@ -878,12 +888,12 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float4 tone0; // (linearExposureGain, exposureShoulderEV, shadowTint, highlights)
         float4 tone1; // (shadows, whites, whitesW2, whitesNegG)
         float4 tone2; // (texture, clarity, sharpness, sharpenMasking)
-        float4 tone3; // (curveS0, vibrance, saturation, 0)
+        float4 tone3; // (curveS0, vibrance, saturation, negativeEV)
         float4 vig0;  // (amount, midpoint, feather, roundness)
         float4 vig1;  // (highlights, widthF, heightF, 0)
         float4 tm0;   // (eps, logEps, invRangeSigma2, mid)
         float4 tm1;   // (rampLoSlope, rampLoInt, rampHiSlope, rampHiInt)
-        float4 tm2;   // (midShift, rangeW, 0, 0)
+        float4 tm2;   // (midShift, rangeW, minimumLuminance, 0)
     };
 
     struct GuidedUniforms {
@@ -959,11 +969,15 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         return u * tLin;
     }
 
-    inline float encodeDisplayP3(float x) {
+    inline float encodeSRGB(float x) {
         x = clamp01(x);
         return x <= 0.0031308f ? x * 12.92f : 1.055f * pow(x, 1.0f / 2.4f) - 0.055f;
     }
-    inline float3 encodeDisplayP3_3(float3 c) { return float3(encodeDisplayP3(c.x), encodeDisplayP3(c.y), encodeDisplayP3(c.z)); }
+    inline float3 encodeSRGB_3(float3 c) { return float3(encodeSRGB(c.x), encodeSRGB(c.y), encodeSRGB(c.z)); }
+
+    inline float decodeSRGB(float v) {
+        return v <= 0.04045f ? v / 12.92f : pow((v + 0.055f) / 1.055f, 2.4f);
+    }
 
     inline float lookup4096(device const float* lut, float x) {
         if (x <= 0.0f) return lut[0];
@@ -1076,8 +1090,12 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         }
     }
 
-    inline float3 applyWBAndCal(float3 rawROMM, constant PostUniforms& u) {
+    inline float3 applyRGBTone(float3 rgb, device const float* lut, float s0, bool sqrtIndexed);
+    inline float3 applyWBAndCal(float3 rawROMM, constant PostUniforms& u, device const float* contrastLUT) {
         float3 lin = decodeROMM3(rawROMM);
+        if (u.flags0.z != 0) {
+            lin = applyRGBTone(lin, contrastLUT + 2 * 4097, 0.0f, false);
+        }
         if (u.flags0.x != 0) {
             lin = max(float3(dot(u.wbRow0.xyz, lin), dot(u.wbRow1.xyz, lin), dot(u.wbRow2.xyz, lin)), float3(0.0f));
         }
@@ -1114,7 +1132,12 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float3 lin = max(inputLin, float3(0.0f));
 
         // 5a. Linear portion of Exposure2012. The shoulder follows Whites.
-        lin *= u.tone0.x;
+        if (u.tone3.w < 0.0f) {
+            lin *= exp2(min(0.0f, u.tone3.w + 1.0f));
+            lin = applyRGBTone(lin, blacksLUT + 4097, 0.0f, false);
+        } else {
+            lin *= u.tone0.x;
+        }
 
         // 5b. Exact CameraRaw Whites2012 (0xf41b04..0xf41c94 + 0x955cd8 for >0, 0x435e50 + 0x955c30 for <0)
         float whites = u.tone1.y;
@@ -1338,27 +1361,30 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             lin = float3(clamp01(bw));
         }
 
+        if (u.flags0.z != 0) {
+            lin = applyRGBTone(lin, contrastLUT + 4097, 0.0f, false);
+        }
+
         // Stage 11a: Contrast2012 (0x9548bc + 0xf4cec8 in Linear ProPhoto)
         if (u.flags1.y != 0) {
             lin = applyRGBTone(lin, contrastLUT, 0.0f, true);
         }
 
-        // Stages 11b, 11c, 12: Exact CameraRaw 0x952d90 + 0xf4d498 in PROPHOTO 1.8 SPACE
-        if (u.flags1.z != 0 || u.flags1.w != 0 || u.flags2.x != 0) {
+        if (u.flags1.z != 0) {
             float3 enc = float3(encodePro18(lin.x), encodePro18(lin.y), encodePro18(lin.z));
-            // Stage 11b: ParametricCurve (0x94e660 + 0xf4d71c in ProPhoto 1.8)
-            if (u.flags1.z != 0) {
-                enc = applyRGBTone(enc, parametricLUT, 0.0f, false);
-            }
-            // Stage 11c: ToneCurvePV2012 (0x958958 + 0xf4d498 in ProPhoto 1.8)
+            enc = applyRGBTone(enc, parametricLUT, 0.0f, false);
+            lin = float3(decodePro18(enc.x), decodePro18(enc.y), decodePro18(enc.z));
+        }
+        // sRGB transfer only. The primaries stay in ProPhoto throughout.
+        if (u.flags1.w != 0 || u.flags2.x != 0) {
+            float3 enc = encodeSRGB_3(lin);
             if (u.flags1.w != 0) {
                 enc = applyRGBTone(enc, pointCurveLUT, u.tone3.x, false);
             }
-            // Stage 12: Per-Channel R/G/B Curves in ProPhoto 1.8
             if (u.flags2.x != 0) {
                 enc = lookupUniform4096_rgb(rgbCurvesLUT, enc);
             }
-            lin = float3(decodePro18(enc.x), decodePro18(enc.y), decodePro18(enc.z));
+            lin = float3(decodeSRGB(enc.x), decodeSRGB(enc.y), decodeSRGB(enc.z));
         }
 
         // Stage 13: Color Grading (cr_stage_SplitTone in Linear ProPhoto)
@@ -1431,7 +1457,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     ) {
         uint idx = (gid.y * u.flags5.z + gid.x) * 3;
         float3 raw = float3(inBuf[idx], inBuf[idx + 1], inBuf[idx + 2]);
-        float3 lin = applyWBAndCal(raw, u);
+        float3 lin = applyWBAndCal(raw, u, contrastLUT);
         lin = applyExposureWhitesBlacks(lin, u, blacksLUT);
         float sat = u.tone3.z;
         if (sat != 0.0f) {
@@ -1478,7 +1504,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     ) {
         if (gid.x >= u.flags5.z || gid.y >= u.flags5.w) return;
         float3 lin = runFusedCore(gid, inBuf, u, blacksLUT, contrastLUT, parametricLUT, pointCurveLUT, rgbCurvesLUT, hueLUT, gradeLUT);
-        float3 p3 = encodeDisplayP3_3(kProPhotoToDisplayP3 * lin);
+        float3 p3 = encodeSRGB_3(kProPhotoToDisplayP3 * lin);
         uchar3 q = uchar3(clamp01(p3) * 255.0f + 0.5f);
         outBuf[gid.y * u.flags5.z + gid.x] = uchar4(q.z, q.y, q.x, 255);
     }
@@ -1498,7 +1524,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     ) {
         if (gid.x >= u.flags5.z || gid.y >= u.flags5.w) return;
         float3 lin = runFusedCore(gid, inBuf, u, blacksLUT, contrastLUT, parametricLUT, pointCurveLUT, rgbCurvesLUT, hueLUT, gradeLUT);
-        float3 p3 = encodeDisplayP3_3(kProPhotoToDisplayP3 * lin);
+        float3 p3 = encodeSRGB_3(kProPhotoToDisplayP3 * lin);
         ushort3 q = ushort3(clamp01(p3) * 65535.0f + 0.5f);
         outBuf[gid.y * u.flags5.z + gid.x] = ushort4(q.x, q.y, q.z, 65535);
     }
@@ -1510,6 +1536,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     kernel void post_stage1(
         device const float* inBuf [[buffer(0)]],
         constant PostUniforms& u [[buffer(1)]],
+        device const float* contrastLUT [[buffer(2)]],
         texture2d<float, access::write> workTex [[texture(0)]],
         texture2d<float, access::write> guideTex [[texture(1)]],
         uint2 gid [[thread_position_in_grid]]
@@ -1518,7 +1545,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         if (gid.x >= w || gid.y >= h) return;
         uint idx = (gid.y * w + gid.x) * 3;
         float3 raw = float3(inBuf[idx], inBuf[idx + 1], inBuf[idx + 2]);
-        float3 lin = applyWBAndCal(raw, u);
+        float3 lin = applyWBAndCal(raw, u, contrastLUT);
         float g = encodePro18(max(0.0f, rec601Y(lin)));
         workTex.write(float4(lin, 1.0f), gid);
         guideTex.write(float4(g, 0.0f, 0.0f, 1.0f), gid);
@@ -1671,7 +1698,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         // Stage 4: Exact CameraRaw PV15.4 `cr_stage_tone_map` (`0x945ea8` + `0xf42850`/`0xf430c0`)
         if (u.flags2.w != 0) {
             float l = max(0.0f, rec601Y(lin));
-            const float minL = 1.9073486328125e-6f; // 2^-19
+            const float minL = u.tm2.z;
             if (l > minL) {
                 float eps = u.tm0.x;
                 float logEps = u.tm0.y;
@@ -1846,7 +1873,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         if (gid.x >= w || gid.y >= h) return;
         float3 lin = runFinishCore(gid, workTex, guideTex, texMedTex, texFineTex, clarAB, sharpBlurTex,
                                    u, contrastLUT, parametricLUT, pointCurveLUT, rgbCurvesLUT, hueLUT, gradeLUT);
-        float3 p3 = encodeDisplayP3_3(kProPhotoToDisplayP3 * lin);
+        float3 p3 = encodeSRGB_3(kProPhotoToDisplayP3 * lin);
         uchar3 q = uchar3(clamp01(p3) * 255.0f + 0.5f);
         outBuf[gid.y * w + gid.x] = uchar4(q.z, q.y, q.x, 255);
     }
@@ -1872,7 +1899,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         if (gid.x >= w || gid.y >= h) return;
         float3 lin = runFinishCore(gid, workTex, guideTex, texMedTex, texFineTex, clarAB, sharpBlurTex,
                                    u, contrastLUT, parametricLUT, pointCurveLUT, rgbCurvesLUT, hueLUT, gradeLUT);
-        float3 p3 = encodeDisplayP3_3(kProPhotoToDisplayP3 * lin);
+        float3 p3 = encodeSRGB_3(kProPhotoToDisplayP3 * lin);
         ushort3 q = ushort3(clamp01(p3) * 65535.0f + 0.5f);
         outBuf[gid.y * w + gid.x] = ushort4(q.x, q.y, q.z, 65535);
     }

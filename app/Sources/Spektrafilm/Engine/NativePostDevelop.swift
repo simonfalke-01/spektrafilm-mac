@@ -20,11 +20,12 @@ enum PostRenderMode: String, CaseIterable, Identifiable {
 }
 
 /// Native SDR finishing in encoded ProPhoto RGB (ISO 22028-2 ROMM RGB), implementing
-/// Adobe Lightroom Classic 15.5.1 (CameraRaw 18.5.1 / PV15.4) in Linear ProPhoto RGB
+/// adjustments for Lightroom Classic 15.5.1 (CameraRaw 18.5.1 / PV15.4) in Linear ProPhoto RGB
 /// with exact ProPhoto 1.8 smooth TRC (`0xed1b14`/`0xed1bd0`) where CameraRaw uses it.
 ///
-/// Exact verified CameraRaw PV15.4 stage order (`0x8875c8..0x88a108`):
-///  1. White Balance (`cr_stage_white_balance_3`, Robertson 31-entry table + Bradford D50)
+/// Non-raw scans use the inverse ACR 3 baseline before white balance and
+/// the forward baseline after the color mixer. PV15.4 processing stages:
+///  1. White Balance (`cr_stage_white_balance_3`, Robertson neutral and quantized RGB gains)
 ///  2. Camera Calibration (linear ProPhoto primary matrix + shadow tint)
 ///  3. Dehaze (dark channel prior + guided transmission)
 ///  4. Highlights2012 & Shadows2012 (`cr_stage_tone_map`, log2 linear luminance space)
@@ -37,9 +38,9 @@ enum PostRenderMode: String, CaseIterable, Identifiable {
 /// 11. RGB Tone (`cr_stage_rgb_tone` x3 in linear ProPhoto):
 ///     (a) Contrast2012 (`0x9548bc` + `0xf4cec8`)
 ///     (b) ParametricCurve (`0x94e660`/`0x94edcc` + `0xf4d71c`)
-///     (c) ToneCurvePV2012 (`0x958958` ProPhoto 1.8 natural cubic spline + `0xf4d498`)
-/// 12. Per-channel R/G/B Point Curves (ProPhoto 1.8 natural cubic spline)
-/// 13. Color Grading (`cr_stage_SplitTone`, linear ProPhoto 3x1D LUT with ProPhoto 1.8 toe/shoulder)
+///     (c) ToneCurvePV2012 (`0x958958` sRGB-encoded natural cubic spline + `0xf4d498`)
+/// 12. Per-channel R/G/B Point Curves (sRGB-encoded natural cubic spline)
+/// 13. Color Grading (`cr_stage_SplitTone`, linear ProPhoto 3x1D LUT with sRGB midpoint)
 /// 14. Post-Crop Vignette
 /// 15. Output encode (ROMM RGB or Display P3 on Metal GPU)
 enum NativePostDevelop {
@@ -74,6 +75,7 @@ enum NativePostDevelop {
     // MARK: - Scene Tone Analysis (`0x4e1b5c` / `0x4e3150` / `0x431730` / `0x431a80`)
 
     struct SceneStats: Sendable {
+        let minimumLuminance: Float
         let eps: Float           // min(1/4096, (1/4096)*exp2(-exposureEV)) (0x4ea4ec)
         let midtone: Float       // clamped to [0.09, 0.36] for Contrast2012 (0x9548bc)
         let blackMaxCut: Float   // Exposure-mapped p0.01% / sqrt(2) black clip ceiling (0x4323d0)
@@ -89,10 +91,11 @@ enum NativePostDevelop {
         let logSkew: Float       // stats + 0xd0 (skewness of log2(L + eps))
 
         init(
-            eps: Float, midtone: Float, blackMaxCut: Float, maxBlack: Float, whiteRef: Float,
+            minimumLuminance: Float = 0x1p-19, eps: Float, midtone: Float, blackMaxCut: Float, maxBlack: Float, whiteRef: Float,
             exposureGain: Float = 1.0, exposureShoulderEV: Float = 0.0,
             logP0001: Float, logP9999: Float, logMax: Float, logMean: Float, midLog: Float, logSkew: Float
         ) {
+            self.minimumLuminance = minimumLuminance
             self.eps = eps
             self.midtone = midtone
             self.blackMaxCut = blackMaxCut
@@ -206,6 +209,10 @@ enum NativePostDevelop {
             let transfer = min(d1, whitesStops)
             d1 -= transfer
             d0 += transfer
+        } else if whitesStops < 0 {
+            let transfer = max(0, min(d0, -whitesStops))
+            d0 -= transfer
+            d1 += transfer
         }
         let exposureGain = exp2(d0)
 
@@ -227,6 +234,7 @@ enum NativePostDevelop {
         let maxBlack = Float(min(0.90, max(0.0625, exposureMapped(exp2(maxBlackLog)))))
 
         return SceneStats(
+            minimumLuminance: min(0x1p-16, max(0x1p-120, exp2f(-19 - params.exposureEV))),
             eps: eps,
             midtone: Float(min(0.36, max(0.09, midLin))),
             blackMaxCut: blackMaxCut,
@@ -265,6 +273,7 @@ enum NativePostDevelop {
     /// All 1D linear-domain LUTs are `sqrt(clamp(x, 0, 1))`-indexed with 4097 entries,
     /// giving 409 bins below `x = 0.01` and `< 1e-6` interpolation error across `[0, 1]`.
     struct FrameLUTs: Sendable {
+        let inverseShoulder: [Float]?
         let blacks: [Float]?
         let contrast: [Float]?
         let parametric: [Float]?
@@ -276,6 +285,8 @@ enum NativePostDevelop {
         let colorGrade: [SIMD4<Float>]?
 
         init(params: Params, stats: SceneStats) {
+            self.inverseShoulder = params.exposureEV < 0
+                ? NativePostDevelop.makeInverseShoulder(ev: min(1, -params.exposureEV)) : nil
             self.blacks = params.blacks != 0
                 ? NativePostDevelop.makeBlacksLinearLUT(params.blacks, stats: stats)
                 : nil
@@ -283,17 +294,17 @@ enum NativePostDevelop {
                 ? NativePostDevelop.makeContrastLinearLUT(params.contrast, midtone: stats.midtone)
                 : nil
             // Exact CameraRaw 0x952d90 / 0x953a60 / 0x953b4c / 0xf4d498:
-            // ParametricCurve, ToneCurvePV2012, and R/G/B curves run in ProPhoto 1.8 space!
+            // Parametric and point curves use distinct transfer functions.
             self.parametric = params.parametricActive
                 ? NativePostDevelop.makeParametricPro18LUT(parametric: params.parametric, splits: params.splits)
                 : nil
             self.pointCurve = params.pointCurveActive
-                ? NativePostDevelop.makePointCurvePro18LUT(params.curves[0])
+                ? NativePostDevelop.makePointCurveLUT(params.curves[0])
                 : nil
             if params.channelCurvesActive {
-                self.redCurve = NativePostDevelop.makePointCurvePro18LUT(params.curves[1])
-                self.greenCurve = NativePostDevelop.makePointCurvePro18LUT(params.curves[2])
-                self.blueCurve = NativePostDevelop.makePointCurvePro18LUT(params.curves[3])
+                self.redCurve = NativePostDevelop.makePointCurveLUT(params.curves[1])
+                self.greenCurve = NativePostDevelop.makePointCurveLUT(params.curves[2])
+                self.blueCurve = NativePostDevelop.makePointCurveLUT(params.curves[3])
             } else {
                 self.redCurve = nil
                 self.greenCurve = nil
@@ -362,6 +373,7 @@ enum NativePostDevelop {
         let vignetteActive: Bool
 
         let needsSpatial: Bool
+        let usesBaselineTone: Bool
         let needsSceneStats: Bool
         let hasAnyEffect: Bool
 
@@ -426,9 +438,10 @@ enum NativePostDevelop {
             }
 
             self.wbActive = wbOn
-            self.wbMatrix = wbOn
-                ? NativePostDevelop.robertsonBradfordWBMatrix(kelvin: targetKelvin, tintDNG: targetTintDNG)
-                : matrix_identity_float3x3
+            let (wb, headroom) = wbOn
+                ? NativePostDevelop.whiteBalance(kelvin: targetKelvin, tintDNG: targetTintDNG)
+                : (matrix_identity_float3x3, Float(0))
+            self.wbMatrix = wb
 
             // Camera Calibration primary shifts (linear ProPhoto RGB, preserving D50 neutral axis).
             let sTint = clampUnit(n("ShadowTint") / 100)
@@ -446,7 +459,7 @@ enum NativePostDevelop {
                 ? NativePostDevelop.calibrationPrimaryMatrix(rHue: rHue, rSat: rSat, gHue: gHue, gSat: gSat, bHue: bHue, bSat: bSat)
                 : matrix_identity_float3x3
 
-            let ev = min(10, max(-10, n("Exposure2012")))
+            let ev = min(10, max(-10, n("Exposure2012"))) + headroom
             self.exposureEV = ev
             self.exposureActive = abs(ev) > 1e-6
 
@@ -532,6 +545,8 @@ enum NativePostDevelop {
             let spatial = dehaze != 0 || highlights != 0 || shadows != 0 || texture != 0 || clarity != 0 || sharpness > 1e-4
             self.needsSpatial = spatial
             self.needsSceneStats = exposureActive || highlights != 0 || shadows != 0 || contrast != 0 || whites > 0 || blacks < 0
+            self.usesBaselineTone = wbOn || calOn || exposureActive || spatial || whites != 0
+                || blacks != 0 || saturation != 0 || hslStageActive || bw
             self.hasAnyEffect = wbOn || calOn || exposureActive || spatial
                 || whites != 0 || blacks != 0 || contrast != 0
                 || saturation != 0 || hslStageActive || bw
@@ -686,9 +701,7 @@ enum NativePostDevelop {
         return (x, y)
     }
 
-    private static func robertsonBradfordWBMatrix(kelvin: Double, tintDNG: Double) -> simd_float3x3 {
-        // Exact CameraRaw ProPhoto RGB (ROMM RGB) D50 primaries and white point (0.3457, 0.3585).
-        let d50XYZ = SIMD3<Double>(0.9642956764295677, 1.0, 0.8251046025104602)
+    private static func whiteBalance(kelvin: Double, tintDNG: Double) -> (simd_float3x3, Float) {
         let rgbToXYZ = simd_double3x3(rows: [
             SIMD3(0.7976748465, 0.1351917082, 0.0313534088),
             SIMD3(0.2880402025, 0.7118741325, 0.0000856651),
@@ -700,23 +713,32 @@ enum NativePostDevelop {
         let zSrc = max(0.01, 1.0 - xSrc - ySrc)
         let srcXYZ = SIMD3<Double>(xSrc / ySrc, 1.0, zSrc / ySrc)
 
+        // Non-raw WB quantizes reciprocal neutral gains at 12 fractional bits.
+        // Reserve headroom before the tone map and restore it through exposure.
+        let neutral = xyzToRGB * srcXYZ
+        let peak = max(neutral.x, neutral.y, neutral.z)
+        func gain(_ channel: Double) -> Float {
+            let fixed = (4096 * peak / max(channel, 1e-12)).rounded()
+            return Float(min(65535, fixed) / 4096)
+        }
+        let gains = SIMD3(gain(neutral.x), gain(neutral.y), gain(neutral.z))
+        let scale = max(gains.x, gains.y, gains.z)
+        // DNG SetWhiteXY scales the camera-to-PCS transform by the largest
+        // neutral component. The quantized gains set exposure headroom only.
         let bradford = simd_double3x3(rows: [
-            SIMD3( 0.8951,  0.2664, -0.1614),
-            SIMD3(-0.7502,  1.7135,  0.0367),
-            SIMD3( 0.0389, -0.0685,  1.0296)
+            SIMD3(0.8951, 0.2664, -0.1614),
+            SIMD3(-0.7502, 1.7135, 0.0367),
+            SIMD3(0.0389, -0.0685, 1.0296)
         ])
-        let bradfordInv = bradford.inverse
-        let coneSrc = bradford * srcXYZ
-        let coneDst = bradford * d50XYZ
-        let diag = simd_double3x3(diagonal: coneDst / coneSrc)
-        let catXYZ = bradfordInv * diag * bradford
-        let wbDouble = xyzToRGB * catXYZ * rgbToXYZ
-
-        return simd_float3x3(columns: (
-            SIMD3<Float>(Float(wbDouble.columns.0.x), Float(wbDouble.columns.0.y), Float(wbDouble.columns.0.z)),
-            SIMD3<Float>(Float(wbDouble.columns.1.x), Float(wbDouble.columns.1.y), Float(wbDouble.columns.1.z)),
-            SIMD3<Float>(Float(wbDouble.columns.2.x), Float(wbDouble.columns.2.y), Float(wbDouble.columns.2.z))
+        let d50: SIMD3<Double> = rgbToXYZ * SIMD3<Double>(repeating: 1)
+        let coneRatio: SIMD3<Double> = (bradford * d50) / (bradford * srcXYZ)
+        let adaptation: simd_double3x3 = bradford.inverse * simd_double3x3(diagonal: coneRatio) * bradford
+        let wb: simd_double3x3 = xyzToRGB * adaptation * rgbToXYZ
+        let transform: simd_double3x3 = wb * (peak / Double(scale))
+        let matrix = simd_float3x3(columns: (
+            SIMD3<Float>(transform.columns.0), SIMD3<Float>(transform.columns.1), SIMD3<Float>(transform.columns.2)
         ))
+        return (matrix, log2f(scale))
     }
 
     // MARK: - Camera Calibration Primary Matrix
@@ -749,6 +771,9 @@ enum NativePostDevelop {
     @inline(__always)
     private static func applyWBAndCalibration(_ rawROMM: SIMD3<Float>, params: Params, luts: TransferLUTs) -> SIMD3<Float> {
         var lin = luts.decodeROMM(rawROMM)
+        if params.usesBaselineTone {
+            lin = applyRGBTone(lin, lut: BaselineTone.inverse, s0: 0, sqrtIndexed: false)
+        }
         if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
         if params.calibrationActive {
             lin = simd_max(params.calibrationMatrix * lin, .zero)
@@ -826,6 +851,24 @@ enum NativePostDevelop {
         return powf(clamp01(y), 2.2)
     }
 
+    // The first stop of negative exposure inverts the positive shoulder.
+    // Invert the monotonic samples once per frame, outside the pixel loop.
+    private static func makeInverseShoulder(ev: Float) -> [Float] {
+        let n = linearLUTSize
+        let scale = Float(n)
+        let forward = (0...n).map { exposureShoulderScalar(Float($0) / scale, ev: ev) }
+        var inverse = [Float](repeating: 0, count: n + 1)
+        var j = 0
+        for i in 1..<n {
+            let target = Float(i) / scale
+            while j < n - 1 && forward[j + 1] < target { j += 1 }
+            let t = (target - forward[j]) / (forward[j + 1] - forward[j])
+            inverse[i] = (Float(j) + t) / scale
+        }
+        inverse[n] = 1
+        return inverse
+    }
+
     /// Exact CameraRaw `0x955cd8` hue-preserving clip to `1.0` on sorted `(lo, mid, hi)`.
     @inline(__always)
     private static func applyOrderedEndpointMapClipped(_ rgb: SIMD3<Float>, _ mapScalar: (Float) -> Float) -> SIMD3<Float> {
@@ -861,12 +904,17 @@ enum NativePostDevelop {
         _ input: SIMD3<Float>,
         params: Params,
         stats: SceneStats,
-        blacksLUT: [Float]?
+        frameLUTs: FrameLUTs
     ) -> SIMD3<Float> {
         var lin = simd_max(input, .zero)
 
         // 5a. Linear portion of Exposure2012. The exact shoulder follows Whites.
-        lin *= stats.exposureGain
+        if let inverse = frameLUTs.inverseShoulder {
+            lin *= exp2f(min(0, params.exposureEV + 1))
+            lin = applyRGBTone(lin, lut: inverse, s0: 0, sqrtIndexed: false)
+        } else {
+            lin *= stats.exposureGain
+        }
 
         // 5b. Exact CameraRaw `Whites2012` (`0xf41b04..0xf41c94` + `0x955cd8` for > 0, `0x435e50` + `0x955c30` for < 0)
         if params.whites > 1e-5 {
@@ -891,7 +939,7 @@ enum NativePostDevelop {
         }
 
         // 5c. Blacks2012 (`0x431a80` / `0x4323d0` / `0x436240` / `0x436280` / `0x431584`)
-        if let bLUT = blacksLUT {
+        if let bLUT = frameLUTs.blacks {
             lin = SIMD3(
                 lookupLinear4096(bLUT, lin.x),
                 lookupLinear4096(bLUT, lin.y),
@@ -911,6 +959,28 @@ enum NativePostDevelop {
 
     // MARK: - Exact Linear & ProPhoto 1.8 LUT Builders (4097-entry)
 
+    // RGB MapParamToFlare (0x431efc). The first quarter is linear. Above
+    // the knot, the two endpoint tangents locate the quadratic control point.
+    private static func blackCut(_ amount: Double, limit: Double) -> Double {
+        let knot = 0.25, flare = 0.005
+        let slope = flare / knot
+        if amount <= knot { return slope * amount }
+        let rise = limit - flare
+        let secant = rise / (1 - knot)
+        guard secant > slope else { return flare + secant * (amount - knot) }
+        let endSlope = 1.5 * tan(2 * atan(secant) - atan(slope))
+        let epsilon = 1e-8
+        let intersection = (knot * slope + rise - endSlope + epsilon) / (slope - endSlope + epsilon)
+        let x = min(1 - 1e-6, max(knot + epsilon, intersection))
+        let y = flare + slope * (x - knot)
+        let a = knot - 2 * x + 1
+        let b = 2 * (x - knot)
+        // Rationalized positive root, including the linear case a == 0.
+        let t = min(1, 2 * (amount - knot) / (b + sqrt(max(0, b * b + 4 * a * (amount - knot)))))
+        let u = 1 - t
+        return u * u * flare + 2 * u * t * y + t * t * limit
+    }
+
     /// Exact CameraRaw `0x431a80` + `0x431efc` + `0x4323d0` + `0x436240` (linear black clip `d10`)
     /// + `0x436280` (quadratic Bezier toe on `d11 = max(0, cut - d10)` with `p0x = d11 * kToe`)
     /// & `0x431584` (Blacks > 0 lift) evaluated directly in Linear ProPhoto RGB.
@@ -920,16 +990,8 @@ enum NativePostDevelop {
 
         if blacks < 0 {
             let d8 = Double(min(1.0, max(0.0, -blacks)))
-            let baseFlare = 0.005
             let maxBlack = Double(min(0.90, max(0.0625, stats.maxBlack)))
-            // Exact 0x431efc piecewise cut: linear up to d8 = 0.25 -> baseFlare, quadratic to maxBlack at d8 = 1.0
-            let cut: Double
-            if d8 <= 0.25 {
-                cut = (d8 / 0.25) * baseFlare
-            } else {
-                let u = (d8 - 0.25) / 0.75
-                cut = baseFlare + (maxBlack - baseFlare) * (u * u * 0.75 + u * 0.25)
-            }
+            let cut = blackCut(d8, limit: maxBlack)
 
             // Exact 0x4323d0..0x43256c split:
             // d10 = min(cut, blackMaxCut) -> pure linear subtraction 0x436240
@@ -1053,8 +1115,8 @@ enum NativePostDevelop {
     }
 
     /// Exact Adobe Camera Raw `ToneCurvePV2012` (`0x958958` + `0x953b4c` -> `0xf4d498`):
-    /// Natural cubic spline evaluated directly in ProPhoto 1.8 (`0xed1aa0`) space.
-    static func makePointCurvePro18LUT(_ points: [Int]) -> [Float] {
+    /// Natural cubic spline evaluated in sRGB-encoded ProPhoto coordinates.
+    static func makePointCurveLUT(_ points: [Int]) -> [Float] {
         let spline = PostDevelopSettings.NaturalCubicSpline(points: points)
         let n = linearLUTSize
         var lut = [Float](repeating: 0, count: n + 1)
@@ -1086,7 +1148,7 @@ enum NativePostDevelop {
     // MARK: - Stage 11: Exact `cr_stage_rgb_tone` (`0xf4cec8` Linear Contrast + `0xf4d498`/`0xf4d71c`/`0xf4d864` ProPhoto 1.8 Curves)
 
     /// Exact CameraRaw `0xf4d498` RGB tone kernel (parametrized by LUT lookup so Linear Contrast uses `sqrt`-indexed
-    /// LUT and ProPhoto 1.8 ParametricCurve / ToneCurvePV2012 use uniform ProPhoto 1.8 LUTs):
+    /// LUT and the baseline, parametric and point curves use uniform LUTs):
     /// - `s0 = 0` (`CurveRefineSaturation = 100`, Contrast2012, ParametricCurve): exact `0xf4d71c` MMHG cubic endpoint map.
     /// - `s0 = 1` (`CurveRefineSaturation = 0`): exact `0xf4d864` per-channel LUT + Rec.601 luma shift + gamut clamp.
     /// - `0 < s0 < 1`: exact linear interpolation `lerp(branchMMHG, branchLuma, s0)`.
@@ -1173,39 +1235,43 @@ enum NativePostDevelop {
 
     /// Periodic Fritsch-Carlson spline across `[0, 360]` matching Adobe's `0x6ffe6c` 360-entry HSL table builder.
     private static func samplePeriodicSpline360(xs: [Double], ys: [Double]) -> [Float] {
-        let count = xs.count
-        var xExt = [Double]()
-        var yExt = [Double]()
-        xExt.reserveCapacity(count + 4)
-        yExt.reserveCapacity(count + 4)
-        xExt.append(xs[count - 2] - 360.0); yExt.append(ys[count - 2])
-        xExt.append(xs[count - 1] - 360.0); yExt.append(ys[count - 1])
-        for i in 0..<count { xExt.append(xs[i]); yExt.append(ys[i]) }
-        xExt.append(xs[0] + 360.0); yExt.append(ys[0])
-        xExt.append(xs[1] + 360.0); yExt.append(ys[1])
-
+        // Solve the natural spline over five periods before limiting slopes.
+        // This keeps the red/magenta seam away from both boundary conditions.
+        let xExt = (-2...2).flatMap { cycle in xs.map { $0 + Double(cycle) * 360 } }
+        let yExt = Array(repeating: ys, count: 5).flatMap { $0 }
         let m = xExt.count
-        var h = [Double](repeating: 1, count: m - 1)
-        var d = [Double](repeating: 0, count: m - 1)
-        for i in 0..<(m - 1) {
-            h[i] = max(1e-6, xExt[i + 1] - xExt[i])
-            d[i] = (yExt[i + 1] - yExt[i]) / h[i]
-        }
+        let h = (0..<(m - 1)).map { xExt[$0 + 1] - xExt[$0] }
+        let d = (0..<(m - 1)).map { (yExt[$0 + 1] - yExt[$0]) / h[$0] }
+        var upper = [Double](repeating: 0, count: m)
         var tang = [Double](repeating: 0, count: m)
-        for i in 1..<(m - 1) {
-            if d[i - 1] * d[i] <= 0 {
-                tang[i] = 0
-            } else {
-                let w1 = 2 * h[i] + h[i - 1]
-                let w2 = h[i] + 2 * h[i - 1]
-                tang[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+        upper[0] = 0.5
+        tang[0] = 1.5 * d[0]
+        for i in 1..<m {
+            let last = i == m - 1
+            let lower = last ? 0.5 : 0.5 * h[i] / (h[i - 1] + h[i])
+            let rhs = last ? 1.5 * d[i - 1] : 3 * (lower * d[i - 1] + (0.5 - lower) * d[i])
+            let pivot = 1 - lower * upper[i - 1]
+            upper[i] = (0.5 - lower) / pivot
+            tang[i] = (rhs - lower * tang[i - 1]) / pivot
+        }
+        for i in stride(from: m - 2, through: 0, by: -1) {
+            tang[i] -= upper[i] * tang[i + 1]
+        }
+        for i in d.indices {
+            if tang[i] * d[i] <= 0 { tang[i] = 0 }
+            if tang[i + 1] * d[i] <= 0 { tang[i + 1] = 0 }
+            let magnitude = hypot(tang[i], tang[i + 1])
+            if magnitude > 3 * abs(d[i]) {
+                let scale = 3 * abs(d[i]) / magnitude
+                tang[i] *= scale
+                tang[i + 1] *= scale
             }
         }
 
         var out = [Float](repeating: 0, count: 361)
         for deg in 0...360 {
             let x = Double(deg)
-            var seg = 2
+            var seg = 2 * xs.count
             while seg < m - 2 && xExt[seg + 1] < x { seg += 1 }
             let dx = h[seg]
             let t = min(1.0, max(0.0, (x - xExt[seg]) / dx))
@@ -1494,13 +1560,13 @@ enum NativePostDevelop {
         let hRaw = adobeWheelRGB(hueDeg: Double(grades[2].hue), sat01: Double(grades[2].sat), lo: 0.2, hi: 2.5, invert: true)
         let hGain = SIMD3<Double>(repeating: 3.0) - hRaw
 
-        func centeredWheel(_ wheel: GradeWheel) -> SIMD3<Double> {
+        func scaledWheel(_ wheel: GradeWheel) -> SIMD3<Double> {
             let raw = adobeWheelRGB(hueDeg: Double(wheel.hue), sat01: 1.0, lo: -1.0, hi: 1.0, invert: false)
-            let y = 0.2880859375 * raw.x + 0.7119140625 * raw.y
-            return (raw - SIMD3(repeating: y)) * Double(wheel.sat)
+            // 0x8f41e8 and 0x8f422c scale the wheel components directly.
+            return raw * Double(wheel.sat)
         }
-        let mColor = centeredWheel(grades[1])
-        let gColor = centeredWheel(grades[3])
+        let mColor = scaledWheel(grades[1])
+        let gColor = scaledWheel(grades[3])
 
         let bal = min(1.0, max(-1.0, Double(-balance)))
         let balDamp = 1.0 - abs(bal) * 0.85
@@ -1511,11 +1577,11 @@ enum NativePostDevelop {
         let mLum = Double(grades[1].lum)
         let gLum = Double(grades[3].lum)
 
-        // Exact CameraRaw ProPhoto 1.8 (`0xed1aa0`) balance pivot and midpoint!
-        let pivotLin = PostDevelopSettings.proPhoto18Decode(0.5 + 0.4 * bal)
+        // Color grading uses the same perceptual midpoint as the point curve.
+        let pivotLin = PostDevelopSettings.curveDecode(0.5 + 0.4 * bal)
         let kBal = (1.0 - pivotLin) / max(1e-6, pivotLin)
         let blendWarp = rational(Double(blending), 3.0 / 7.0)
-        let mid50Lin = PostDevelopSettings.proPhoto18Decode(0.5)
+        let mid50Lin = PostDevelopSettings.curveDecode(0.5)
         let kMid50 = (1.0 - mid50Lin) / mid50Lin
 
         let shActive = sGain != SIMD3(1, 1, 1) || hGain != SIMD3(2, 2, 2)
@@ -1670,32 +1736,32 @@ enum NativePostDevelop {
             lin = applyGrayscaleMixerLinear(lin, params: params, hueLUT: frameLUTs.hueMixer)
         }
 
+        if params.usesBaselineTone {
+            lin = applyRGBTone(lin, lut: BaselineTone.forward, s0: 0, sqrtIndexed: false)
+        }
+
         // Stage 11a: Contrast2012 (0x9548bc + 0xf4cec8 MMHG in Linear ProPhoto)
         if let cLUT = frameLUTs.contrast {
             lin = applyRGBTone(lin, lut: cLUT, s0: 0, sqrtIndexed: true)
         }
 
-        // Stages 11b, 11c, 12: Exact CameraRaw `0x952d90` + `0xf4d498` in PROPHOTO 1.8 SPACE (`0xed1b14` -> curve -> `0xed1bd0`)
-        let hasPro18Curve = frameLUTs.parametric != nil || frameLUTs.pointCurve != nil || frameLUTs.redCurve != nil
-        if hasPro18Curve {
-            var enc = SIMD3(luts.encodePro18(lin.x), luts.encodePro18(lin.y), luts.encodePro18(lin.z))
-            // Stage 11b: ParametricCurve (0x94e660/0x94edcc + 0xf4d71c MMHG in ProPhoto 1.8)
-            if let pLUT = frameLUTs.parametric {
-                enc = applyRGBTone(enc, lut: pLUT, s0: 0, sqrtIndexed: false)
-            }
-            // Stage 11c: ToneCurvePV2012 (0x958958 + 0xf4d498 in ProPhoto 1.8)
-            if let ptLUT = frameLUTs.pointCurve {
-                enc = applyRGBTone(enc, lut: ptLUT, s0: 1.0 - params.curveRefineSat, sqrtIndexed: false)
-            }
-            // Stage 12: Per-channel R/G/B Point Curves in ProPhoto 1.8
-            if let rLUT = frameLUTs.redCurve, let gLUT = frameLUTs.greenCurve, let bLUT = frameLUTs.blueCurve {
-                enc = SIMD3(
-                    lookupUniform4096(rLUT, enc.x),
-                    lookupUniform4096(gLUT, enc.y),
-                    lookupUniform4096(bLUT, enc.z)
-                )
-            }
+        if let pLUT = frameLUTs.parametric {
+            let value = SIMD3(luts.encodePro18(lin.x), luts.encodePro18(lin.y), luts.encodePro18(lin.z))
+            let enc = applyRGBTone(value, lut: pLUT, s0: 0, sqrtIndexed: false)
             lin = SIMD3(luts.decodePro18(enc.x), luts.decodePro18(enc.y), luts.decodePro18(enc.z))
+        }
+        if frameLUTs.pointCurve != nil || frameLUTs.redCurve != nil {
+            func encode(_ x: Float) -> Float { Float(PostDevelopSettings.curveEncode(Double(x))) }
+            func decode(_ y: Float) -> Float { Float(PostDevelopSettings.curveDecode(Double(y))) }
+            var enc = SIMD3(encode(lin.x), encode(lin.y), encode(lin.z))
+            if let ptLUT = frameLUTs.pointCurve {
+                enc = applyRGBTone(enc, lut: ptLUT, s0: 1 - params.curveRefineSat, sqrtIndexed: false)
+            }
+            if let rLUT = frameLUTs.redCurve, let gLUT = frameLUTs.greenCurve, let bLUT = frameLUTs.blueCurve {
+                enc = SIMD3(lookupUniform4096(rLUT, enc.x), lookupUniform4096(gLUT, enc.y),
+                            lookupUniform4096(bLUT, enc.z))
+            }
+            lin = SIMD3(decode(enc.x), decode(enc.y), decode(enc.z))
         }
 
         // Stage 13: Color Grading (cr_stage_SplitTone in Linear ProPhoto)
@@ -1738,7 +1804,7 @@ enum NativePostDevelop {
                             var lin = applyWBAndCalibration(SIMD3(inPtr.base[p], inPtr.base[p + 1], inPtr.base[p + 2]),
                                                             params: params, luts: luts)
                             // Stage 5: Exposure + Whites + Blacks
-                            lin = applyExposureWhitesBlacks(lin, params: params, stats: stats, blacksLUT: frameLUTs.blacks)
+                            lin = applyExposureWhitesBlacks(lin, params: params, stats: stats, frameLUTs: frameLUTs)
                             // Stage 7: Global Saturation (0x3af3c0)
                             if params.saturation != 0 {
                                 lin = applyGlobalSaturationLinear(lin, saturation: params.saturation)
@@ -1845,7 +1911,7 @@ enum NativePostDevelop {
                     for idx in iStart..<iEnd {
                         let p = idx * 3
                         var lin = SIMD3(wPtr.base[p], wPtr.base[p + 1], wPtr.base[p + 2])
-                        lin = applyExposureWhitesBlacks(lin, params: params, stats: stats, blacksLUT: frameLUTs.blacks)
+                        lin = applyExposureWhitesBlacks(lin, params: params, stats: stats, frameLUTs: frameLUTs)
                         wPtr.base[p] = lin.x
                         wPtr.base[p + 1] = lin.y
                         wPtr.base[p + 2] = lin.z
@@ -1988,6 +2054,7 @@ enum NativePostDevelop {
         /// Packed `(s11 = baseMap - logL, logL)` at proxy resolution for edge-preserving joint-bilateral upsampling
         /// (directly uploadable to Metal `.rg32Float` for 100% CPU/GPU parity).
         let packedRG: [SIMD2<Float>]
+        let minimumLuminance: Float
         let eps: Float
         let logEps: Float
         let invRangeSigma2: Float
@@ -2239,7 +2306,7 @@ enum NativePostDevelop {
         let s19 = stats.logP9999 + offset
         let s20 = baseHi + baseShift + offset
         let s27 = stats.midLog + offset
-        let minL: Float = 1.9073486328125e-6 // 2^-19
+        let minL = stats.minimumLuminance
 
         let rampLoSlope: Float = (s17 + minL < s27) ? (-0.5 / (s17 - s27)) : 0
         let rampLoInt: Float = (s17 + minL < s27) ? (-rampLoSlope * s17) : 0.5
@@ -2254,7 +2321,7 @@ enum NativePostDevelop {
 
         return ToneMapField(
             width: pw, height: ph, packedRG: packed,
-            eps: eps, logEps: logEps, invRangeSigma2: invRangeSigma2,
+            minimumLuminance: minL, eps: eps, logEps: logEps, invRangeSigma2: invRangeSigma2,
             mid: s27,
             rampLoSlope: rampLoSlope, rampLoInt: rampLoInt,
             rampHiSlope: rampHiSlope, rampHiInt: rampHiInt,
@@ -2371,7 +2438,7 @@ enum NativePostDevelop {
     ) -> SIMD3<Float> {
         let lin = simd_max(rgb, .zero)
         let l = max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
-        let minL: Float = 1.9073486328125e-6 // 2^-19
+        let minL = field.minimumLuminance
         guard l > minL else { return lin }
 
         let logL = log2f(l + field.eps)

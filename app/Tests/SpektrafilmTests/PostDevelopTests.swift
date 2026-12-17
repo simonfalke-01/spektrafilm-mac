@@ -290,3 +290,167 @@ import Testing
         #expect(mismatches == 0)
     }
 }
+
+// The input and reference are interleaved ProPhoto samples, without resizing,
+// color conversion or compression. Use the export's own Camera Raw settings.
+@Test func compareLosslessLightroomExport() throws {
+    let env = ProcessInfo.processInfo.environment
+    guard let path = env["SFM_LOSSLESS_DIR"] else {
+        try Test.cancel("No lossless Lightroom fixture supplied")
+    }
+    let folder = URL(filePath: path)
+    let settings = try LightroomPreset.read(folder.appending(path: "develop.xmp")).settings
+    let input = try Data(contentsOf: folder.appending(path: "input.rgb"))
+    let reference = try Data(contentsOf: folder.appending(path: "reference.rgb16"))
+    let width = try #require(Int(env["SFM_INPUT_WIDTH"] ?? ""))
+    try #require(width > 0 && width <= input.count / 3)
+    try #require(input.count % (3 * width) == 0 && reference.count == input.count * 2)
+    let height = input.count / (3 * width)
+    let image = RGBImage(width: width, height: height, pixels: input.map { Float($0) / 255 })
+    let native = try NativePostDevelop.render(image, settings: settings)
+    if let dump = env["SFM_DUMP_ROMM"] {
+        try native.pixels.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: URL(filePath: dump))
+    }
+    var total = 0, peak = 0, mismatches = 0
+    reference.withUnsafeBytes { bytes in
+        let target = bytes.bindMemory(to: UInt16.self)
+        for pixel in 0..<(width * height) {
+            var error = 0
+            for i in (3 * pixel)..<(3 * pixel + 3) {
+                let value = Int((min(1, max(0, native.pixels[i])) * 65535).rounded())
+                let delta = abs(value - Int(UInt16(littleEndian: target[i])))
+                total += delta
+                error = max(error, delta)
+            }
+            peak = max(peak, error)
+            if error > 0 { mismatches += 1 }
+        }
+    }
+    let mae = Double(total) / Double(input.count)
+    print("16-bit ProPhoto MAE \(mae) peak \(peak) mismatches \(mismatches)/\(width * height)")
+    #expect(mismatches == 0)
+}
+
+@Test func whitesRedistributePositiveExposureWithoutChangingTheTotal() {
+    for (level, whites, linearEV, shoulderEV) in [
+        (Float(0.12), -25.0, Float(0.15), Float(0.5)), (1, 25, 0.5, 0.15), (0.12, 0, 0.65, 0)
+    ] {
+        let image = RGBImage(width: 1, height: 1, pixels: [level, level, level])
+        var settings = PostDevelopSettings()
+        settings.setNumber(0.65, for: "Exposure2012")
+        settings.setNumber(whites, for: "Whites2012")
+        let stats = NativePostDevelop.analyzeScene(image, params: NativePostDevelop.Params(settings))
+        #expect(abs(log2f(stats.exposureGain) - linearEV) < 1e-5)
+        #expect(abs(stats.exposureShoulderEV - shoulderEV) < 1e-5)
+    }
+}
+
+@Test func blackCutFollowsTheNonRawCurveAboveQuarterStrength() {
+    let stats = NativePostDevelop.SceneStats(
+        eps: 1 / 4096, midtone: 0.18, blackMaxCut: 0.21, maxBlack: 0.2,
+        whiteRef: 0.35, logP0001: -7.5, logP9999: -0.3, logMax: -0.2,
+        logMean: -2.8, midLog: -2.6, logSkew: -0.3)
+    for (slider, cut) in [(Float(-0.25), Float(0.005)), (-0.50, 0.0221435455), (-0.75, 0.0741028693), (-1, 0.2)] {
+        let lut = NativePostDevelop.makeBlacksLinearLUT(slider, stats: stats)
+        let value = NativePostDevelop.lookupLinear4096(lut, 0.5)
+        #expect(abs(value - (0.5 - cut) / (1 - cut)) < 1e-5)
+    }
+}
+
+@Test func pointCurveMatchesLightroomProPhotoRamp() throws {
+    // Red, green and blue are equal. Reference is a 16-bit ProPhoto TIFF from Lightroom Classic 15.5.1.
+    let samples: [Float] = [0, 32, 96, 170, 240]
+    let expected: [Float] = [16.19, 31.32, 88.76, 176.05, 242.00]
+    let image = RGBImage(width: samples.count, height: 1,
+                         pixels: samples.flatMap { Array(repeating: $0 / 255, count: 3) })
+    var settings = PostDevelopSettings()
+    settings.setCurve([0, 20, 77, 67, 170, 174, 255, 255], for: "ToneCurvePV2012")
+    let result = try NativePostDevelop.render(image, settings: settings)
+    for i in samples.indices {
+        #expect(abs(result.pixels[3 * i] * 255 - expected[i]) < 0.03)
+    }
+}
+
+@Test func nonRawExposureAndGradeMatchIsolatedLightroomRamps() throws {
+    // Use the same ungraded 16-bit Lightroom export as the starting point
+    // to isolate the adjustment from the TIFF input profile conversion.
+    let values: [Float] = [6152, 24673, 30840, 43177, 61680]
+    let image = RGBImage(width: values.count, height: 1,
+                         pixels: values.flatMap { Array(repeating: $0 / 65535, count: 3) })
+    var exposure = PostDevelopSettings()
+    exposure.setNumber(0.65, for: "Exposure2012")
+    var grade = PostDevelopSettings()
+    grade.setNumber(52, for: "ColorGradeMidtoneHue")
+    grade.setNumber(12, for: "ColorGradeMidtoneSat")
+    let cases: [(PostDevelopSettings, [Float])] = [
+        (exposure, [34.148, 131.568, 157.265, 201.549, 249.669]),
+        (grade, [23.996, 98.125, 122.385, 169.381, 240.031])
+    ]
+    for (settings, expected) in cases {
+        let rendered = try NativePostDevelop.render(image, settings: settings)
+        for i in values.indices {
+            let green = rendered.pixels[3 * i + 1]
+            #expect(abs(green * 255 - expected[i]) < 0.05)
+        }
+    }
+}
+
+@Test func hueMixerMatchesLightroomOrangeYellowTransition() throws {
+    var settings = PostDevelopSettings()
+    for (band, hue, saturation, luminance) in [
+        ("Red", -29.0, 17.0, 21.0), ("Orange", -9, -17, 36), ("Yellow", 1, -11, 35),
+        ("Aqua", 2, 0, 0), ("Blue", -11, 10, 41)
+    ] {
+        settings.setNumber(hue, for: "HueAdjustment" + band)
+        settings.setNumber(saturation, for: "SaturationAdjustment" + band)
+        settings.setNumber(luminance, for: "LuminanceAdjustment" + band)
+    }
+    let image = RGBImage(width: 1, height: 1, pixels: [185, 202, 75].map { Float($0) / 255 })
+    let result = try NativePostDevelop.render(image, settings: settings)
+    let expected: [Float] = [201.6031, 218.3268, 102.7004]
+    for i in 0..<3 { #expect(abs(result.pixels[i] * 255 - expected[i]) < 0.1) }
+}
+
+@Test func negativeExposureProtectsHighlightsOnCPUAndMetal() throws {
+    let image = RGBImage(width: 3, height: 1, pixels: [120, 192, 240].flatMap {
+        Array(repeating: Float($0) / 255, count: 3)
+    })
+    let measurements: [(Double, [Float])] = [
+        (-0.5, [93.44, 165.0, 225.27]), (-1, [72.28, 137.17, 210.85]),
+        (-2, [42.44, 83.61, 143.62]), (-3, [24.46, 49.49, 88.12])
+    ]
+    let gpu = try #require(NativePostDevelopMetal.shared)
+    for (exposure, expected) in measurements {
+        var settings = PostDevelopSettings()
+        settings.setNumber(exposure, for: "Exposure2012")
+        let cpu = try NativePostDevelop.render(image, settings: settings)
+        let params = NativePostDevelop.Params(settings)
+        let stats = NativePostDevelop.analyzeScene(image, params: params)
+        let tables = NativePostDevelop.FrameLUTs(params: params, stats: stats)
+        let metal = try #require(gpu.renderROMM(image, params: params, stats: stats, frameLUTs: tables))
+        for i in expected.indices {
+            #expect(abs(cpu.pixels[3 * i] * 255 - expected[i]) < 0.05)
+            #expect(abs(metal.pixels[3 * i] * 255 - expected[i]) < 0.05)
+        }
+    }
+}
+
+@Test func rgbWhiteBalancePreservesCrossChannelAdaptation() throws {
+    let image = RGBImage(width: 256, height: 1, pixels: (0...255).flatMap {
+        [Float(85) / 255, Float($0) / 255, Float(170) / 255]
+    })
+    let cases: [(Double, Double, [Float])] = [
+        (10, 0, [94.2335, 152.0078, 169.9339]),
+        (-10, 0, [88.1284, 140.7743, 184.3774]),
+        (0, 10, [87.856, 139.3813, 173.8482])
+    ]
+    for (temperature, tint, expected) in cases {
+        var settings = PostDevelopSettings()
+        settings.setNumber(temperature, for: "IncrementalTemperature")
+        settings.setNumber(tint, for: "IncrementalTint")
+        let result = try NativePostDevelop.render(image, settings: settings)
+        for i in 0..<3 {
+            #expect(abs(result.pixels[140 * 3 + i] * 255 - expected[i]) < 0.2)
+        }
+    }
+}
