@@ -203,3 +203,90 @@ import Testing
         print("Metal+MPS 1440x960 full PV2012 live frame: \(elapsed)")
     }
 }
+
+@Test func previewMatchesDisplayP3Export() throws {
+    let metal = try #require(NativePostDevelopMetal.shared)
+    let image = RGBImage(width: 4, height: 1, pixels: [
+        0.5, 0.5, 0.5, 0.35, 0.41, 0.72, 0.82, 0.48, 0.36, 0.41, 0.55, 0.49
+    ])
+    let expected = try LightroomPostRenderer.convertProPhoto(image, output: .displayP3,
+        linear: false, pipeline: FilmPipeline())
+    let cg = try #require(metal.renderDisplayP3CGImage(image, settings: PostDevelopSettings(),
+        bits: 8, cacheKey: 0))
+    let bgra = try #require(cg.dataProvider?.data) as Data
+    for i in expected.pixels.indices {
+        let channel = bgra[(i / 3) * 4 + 2 - i % 3]
+        #expect(abs(Float(channel) - expected.pixels[i] * 255) <= 1)
+    }
+}
+
+// Optional 341x512 ROMM float32 input and interleaved Adobe RGB 8-bit reference frames.
+@Test func compareLightroomFrames() throws {
+    guard let path = ProcessInfo.processInfo.environment["SFM_PARITY_DIR"] else {
+        try Test.cancel("No Lightroom reference frames supplied")
+    }
+    let folder = URL(filePath: path)
+    let raw = try Data(contentsOf: folder.appending(path: "input.f32"))
+    let w = 341, h = 512
+    try #require(raw.count == w * h * 3 * MemoryLayout<Float>.size)
+    let floats: [Float] = raw.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    let img = RGBImage(width: w, height: h, pixels: floats)
+
+    var s = PostDevelopSettings()
+    s.values = [
+        "WhiteBalance": .text("Custom"),
+        "IncrementalTemperature": .number(10),
+        "IncrementalTint": .number(0),
+        "Exposure2012": .number(0.0),
+        "Highlights2012": .number(7),
+        "Shadows2012": .number(31),
+        "Whites2012": .number(39),
+        "Blacks2012": .number(-20),
+        "Vibrance": .number(15),
+        "Saturation": .number(-15),
+        "HueAdjustmentRed": .number(-29),
+        "HueAdjustmentOrange": .number(-9),
+        "HueAdjustmentYellow": .number(1),
+        "HueAdjustmentAqua": .number(2),
+        "HueAdjustmentBlue": .number(-11),
+        "SaturationAdjustmentRed": .number(17),
+        "SaturationAdjustmentOrange": .number(-17),
+        "SaturationAdjustmentYellow": .number(-11),
+        "SaturationAdjustmentBlue": .number(10),
+        "LuminanceAdjustmentRed": .number(21),
+        "LuminanceAdjustmentOrange": .number(36),
+        "LuminanceAdjustmentYellow": .number(35),
+        "LuminanceAdjustmentBlue": .number(41),
+        "ColorGradeMidtoneHue": .number(52),
+        "ColorGradeMidtoneSat": .number(12),
+        "ColorGradeBlending": .number(50),
+        "SplitToningBalance": .number(0),
+        "ToneCurvePV2012": .integers([0, 20, 77, 67, 170, 174, 255, 255]),
+        "CurveRefineSaturation": .number(100),
+    ]
+
+    let pipeline = try FilmPipeline()
+    for (label, exposure) in [("0", 0.0), ("65", 0.65)] {
+        s.setNumber(exposure, for: "Exposure2012")
+        let reference = try Data(contentsOf: folder.appending(path: "reference\(label).rgb"))
+        try #require(reference.count == w * h * 3)
+        let native = try NativePostDevelop.render(img, settings: s)
+        let output = try LightroomPostRenderer.convertProPhoto(native, output: .adobeRGB,
+            linear: false, pipeline: pipeline)
+        var total = 0, mismatches = 0, peak = 0
+        for pixel in 0..<(w * h) {
+            var error = 0
+            for channel in 0..<3 {
+                let i = 3 * pixel + channel
+                let value = Int((min(1, max(0, output.pixels[i])) * 255).rounded())
+                let delta = abs(value - Int(reference[i]))
+                total += delta
+                error = max(error, delta)
+            }
+            peak = max(peak, error)
+            if error != 0 { mismatches += 1 }
+        }
+        print("EV \(exposure) MAE \(Double(total) / Double(reference.count)) peak \(peak) mismatches \(mismatches)/\(w*h)")
+        #expect(mismatches == 0)
+    }
+}

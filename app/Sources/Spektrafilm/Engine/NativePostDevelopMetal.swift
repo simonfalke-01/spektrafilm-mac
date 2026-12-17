@@ -116,7 +116,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         var flags4: SIMD4<UInt32>
         // flags5: (hasVignette, needPostStage5Guide, width, height)
         var flags5: SIMD4<UInt32>
-        // tone0: (exposureGain, exposureEV, shadowTint, highlights)
+        // tone0: (linearExposureGain, exposureShoulderEV, shadowTint, highlights)
         var tone0: SIMD4<Float>
         // tone1: (shadows, whites, whitesW2, whitesNegG)
         var tone1: SIMD4<Float>
@@ -415,7 +415,11 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         hasher.combine(params.wbMatrix.columns.2)
         hasher.combine(params.calibrationActive)
         hasher.combine(params.calibrationMatrix.columns.0)
+        hasher.combine(params.calibrationMatrix.columns.1)
+        hasher.combine(params.calibrationMatrix.columns.2)
+        hasher.combine(params.shadowTint)
         hasher.combine(params.exposureEV)
+        hasher.combine(params.whites)
         return hasher.finalize()
     }
 
@@ -704,7 +708,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
                           params.grayMixerActive ? 1 : 0, hasTexFine ? 1 : 0),
             flags5: SIMD4(params.vignetteActive ? 1 : 0, needPostStage5Guide ? 1 : 0,
                           UInt32(width), UInt32(height)),
-            tone0: SIMD4(params.exposureGain, params.exposureEV, params.shadowTint, params.highlights),
+            tone0: SIMD4(stats.exposureGain, stats.exposureShoulderEV, params.shadowTint, params.highlights),
             tone1: SIMD4(params.shadows, params.whites, whitesW2, whitesNegG),
             tone2: SIMD4(params.texture, params.clarity, params.sharpness, params.sharpenMasking),
             tone3: SIMD4(1.0 - params.curveRefineSat, params.vibrance, params.saturation, 0),
@@ -871,7 +875,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         uint4 flags3; // (hasTexture, hasClarity, hasSharpness, vignetteStyle)
         uint4 flags4; // (hslStageActive, hslActive, grayMixerActive, hasTexFine)
         uint4 flags5; // (hasVignette, needPostStage5Guide, width, height)
-        float4 tone0; // (exposureGain, exposureEV, shadowTint, highlights)
+        float4 tone0; // (linearExposureGain, exposureShoulderEV, shadowTint, highlights)
         float4 tone1; // (shadows, whites, whitesW2, whitesNegG)
         float4 tone2; // (texture, clarity, sharpness, sharpenMasking)
         float4 tone3; // (curveS0, vibrance, saturation, 0)
@@ -894,10 +898,12 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float4 params;   // (tFloor, strength, width, height)
     };
 
+    // Same column-major transform as SpektraEngine's passthrough export:
+    // Display P3 XYZ-to-RGB * CAT02(D50 -> D65) * ProPhoto RGB-to-XYZ.
     static constant float3x3 kProPhotoToDisplayP3 = float3x3(
-        float3( 1.34579897f, -0.07822410f,  0.00000000f),
-        float3(-0.25558010f,  1.07822410f,  0.00000000f),
-        float3(-0.05110628f,  0.00000000f,  1.00000000f)
+        float3( 1.63501493f, -0.15082569f,  0.00879148f),
+        float3(-0.38953906f,  1.15816617f, -0.04684372f),
+        float3(-0.24562707f, -0.00726535f,  1.03779155f)
     );
 
     inline float clamp01(float x) { return clamp(x, 0.0f, 1.0f); }
@@ -1107,26 +1113,14 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     inline float3 applyExposureWhitesBlacks(float3 inputLin, constant PostUniforms& u, device const float* blacksLUT) {
         float3 lin = max(inputLin, float3(0.0f));
 
-        // 5a. Exposure2012 + highlight shoulder rolloff (0xf41b10)
-        if (u.flags0.z != 0) {
-            lin *= u.tone0.x;
-            float ev = u.tone0.y;
-            if (ev > 0.02f) {
-                const float knee = 0.78f;
-                float softness = min(0.65f, 0.20f + 0.16f * ev);
-                float hi = max(lin.x, max(lin.y, lin.z));
-                float lo = min(lin.x, min(lin.y, lin.z));
-                float hiN = hi > knee ? (knee + (hi - knee) / (1.0f + (hi - knee) * softness)) : hi;
-                float loN = lo > knee ? (knee + (lo - knee) / (1.0f + (lo - knee) * softness)) : lo;
-                lin = reconstructOrdered(lin, loN, hiN);
-            }
-        }
+        // 5a. Linear portion of Exposure2012. The shoulder follows Whites.
+        lin *= u.tone0.x;
 
         // 5b. Exact CameraRaw Whites2012 (0xf41b04..0xf41c94 + 0x955cd8 for >0, 0x435e50 + 0x955c30 for <0)
         float whites = u.tone1.y;
         if (whites > 1e-5f) {
             float invW2 = u.tone1.z;
-            float s3 = max(1.0f, u.tone0.x);
+            float s3 = max(1.0f, exp2(u.tone0.y));
             float invS3 = 1.0f / s3;
             float hi = max(lin.x, max(lin.y, lin.z));
             float lo = min(lin.x, min(lin.y, lin.z));
@@ -1146,6 +1140,37 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             float hiN = hi > 0.0f ? max(0.0f, hi + hi * (pow(hi, g) - hi)) : 0.0f;
             float loN = lo > 0.0f ? max(0.0f, lo + lo * (pow(lo, g) - lo)) : 0.0f;
             lin = reconstructOrdered(lin, loN, hiN);
+        }
+
+        // Exact segmented exposure shoulder (0x955d24..0x956300), evaluated on
+        // ordered endpoints to preserve hue.
+        if (u.tone0.y > 1e-7f) {
+            float hi = max(lin.x, max(lin.y, lin.z));
+            float lo = min(lin.x, min(lin.y, lin.z));
+            float mapped[2] = { lo, hi };
+            for (uint endpoint = 0; endpoint < 2; ++endpoint) {
+                float y = pow(clamp(mapped[endpoint], 0.0f, 1.0f), 1.0f / 2.2f);
+                float base = pow(2.0f, 1.0f / 2.2f);
+                float remaining = u.tone0.y;
+                for (uint segmentIndex = 0; segmentIndex < 4; ++segmentIndex) {
+                    float segment = min(remaining, 2.0f);
+                    if (segment <= 1e-7f) break;
+                    float gain = pow(base, segment);
+                    float endSlope = max(0.1f, 1.0f / (1.0f + 12.0f * (gain - 1.0f)));
+                    float knee = 0.5f / gain;
+                    if (y < knee) y *= gain;
+                    else {
+                        float span = 1.0f - knee;
+                        float t = clamp((y - knee) / span, 0.0f, 1.0f);
+                        float omt = 1.0f - t;
+                        y = (0.5f * (1.0f + 2.0f * t) + t * span * gain) * omt * omt
+                          + ((3.0f - 2.0f * t) - omt * span * endSlope) * t * t;
+                    }
+                    remaining -= segment;
+                }
+                mapped[endpoint] = pow(clamp(y, 0.0f, 1.0f), 2.2f);
+            }
+            lin = reconstructOrdered(lin, mapped[0], mapped[1]);
         }
 
         // 5c. Blacks2012 (0x431a80 / 0x4323d0 / 0x436240 / 0x436280 / 0x431584)
@@ -1682,7 +1707,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
                     float uW = clamp01((logL + 2.0f * delta) / max(2.0f * delta, 1e-7f));
                     delta *= (1.0f - uW * uW);
                 } else if (delta < 0.0f && logL < logEps - 2.0f * delta) {
-                    float uB = clamp01((logL - 2.0f * delta) / min(logEps - 2.0f * delta, -1e-7f));
+                    float uB = clamp01((logL - (logEps - 2.0f * delta)) / (2.0f * delta));
                     delta *= (1.0f - uB * uB);
                 }
 

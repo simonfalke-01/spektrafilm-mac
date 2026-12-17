@@ -76,15 +76,37 @@ enum NativePostDevelop {
     struct SceneStats: Sendable {
         let eps: Float           // min(1/4096, (1/4096)*exp2(-exposureEV)) (0x4ea4ec)
         let midtone: Float       // clamped to [0.09, 0.36] for Contrast2012 (0x9548bc)
-        let blackMaxCut: Float   // exp2(p1%) / sqrt(2) linear black clip ceiling (0x4323d0)
-        let maxBlack: Float      // clamp(exp2(min(p1%+2, 0.5*(p1%+p99%))), 0.0625, 0.90) (0x431d90)
+        let blackMaxCut: Float   // Exposure-mapped p0.01% / sqrt(2) black clip ceiling (0x4323d0)
+        let maxBlack: Float      // Exposure-mapped black threshold from p0.01% and p99.99% (0x431d90)
         let whiteRef: Float      // min(0.50, exp2(whiteRefLog)) for Whites2012 (0x431730)
+        let exposureGain: Float  // exp2(d0), the linear portion of Exposure2012
+        let exposureShoulderEV: Float // d1, the highlight-shoulder portion of Exposure2012
         let logP0001: Float      // stats + 0x68 (p0.01% of log2(L + eps))
         let logP9999: Float      // stats + 0xa0 (p99.99% of log2(L + eps))
         let logMax: Float        // stats + 0xa8 (max of log2(L + eps))
         let logMean: Float       // stats + 0xb0 (mean of log2(L + eps))
         let midLog: Float        // stats + 0x10 (ProPhoto 1.8 trimmed perceptual mean in log2(L + eps), 0x4e3180..0x4e3344)
         let logSkew: Float       // stats + 0xd0 (skewness of log2(L + eps))
+
+        init(
+            eps: Float, midtone: Float, blackMaxCut: Float, maxBlack: Float, whiteRef: Float,
+            exposureGain: Float = 1.0, exposureShoulderEV: Float = 0.0,
+            logP0001: Float, logP9999: Float, logMax: Float, logMean: Float, midLog: Float, logSkew: Float
+        ) {
+            self.eps = eps
+            self.midtone = midtone
+            self.blackMaxCut = blackMaxCut
+            self.maxBlack = maxBlack
+            self.whiteRef = whiteRef
+            self.exposureGain = exposureGain
+            self.exposureShoulderEV = exposureShoulderEV
+            self.logP0001 = logP0001
+            self.logP9999 = logP9999
+            self.logMax = logMax
+            self.logMean = logMean
+            self.midLog = midLog
+            self.logSkew = logSkew
+        }
 
         static let neutral = SceneStats(
             eps: 1.0 / 4096.0,
@@ -108,40 +130,18 @@ enum NativePostDevelop {
         let width = image.width
         let height = image.height
         let pixelCount = width * height
-        guard pixelCount >= 16 else { return .neutral }
+        guard pixelCount > 0 else { return .neutral }
 
         let luts = TransferLUTs.shared
         let baseEps = 1.0 / 4096.0
         let epsD = params.exposureEV > 0 ? min(baseEps, baseEps * exp2(Double(-params.exposureEV))) : baseEps
         let eps = Float(epsD)
 
-        let step = max(1, Int(sqrt(Double(pixelCount) / 65_536.0).rounded(.up)))
-        let estCount = ((height + step - 1) / step) * ((width + step - 1) / step)
-        var lumSamples = [Float]()
-        lumSamples.reserveCapacity(estCount)
-
-        image.pixels.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return }
-            var y = 0
-            while y < height {
-                let row = y * width
-                var x = 0
-                while x < width {
-                    let p = (row + x) * 3
-                    var lin = luts.decodeROMM(SIMD3(base[p], base[p + 1], base[p + 2]))
-                    if params.wbActive { lin = simd_max(params.wbMatrix * lin, .zero) }
-                    if params.calibrationActive { lin = simd_max(params.calibrationMatrix * lin, .zero) }
-                    let l = max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
-                    lumSamples.append(l)
-                    x += step
-                }
-                y += step
-            }
-        }
+        // Measure the same log-luminance pyramid level as the local tone map.
+        var (samples, w, h) = logLuminanceProxy(image: image, params: params, eps: eps)
+        while max(w, h) > 127 { (samples, w, h) = reducePyramid(samples, w: w, h: h) }
+        let lumSamples = filteredLogSamples(samples, eps: eps).map { max(0, exp2f($0) - eps) }
         let n = lumSamples.count
-        guard n >= 16 else { return .neutral }
-
-        lumSamples.sort()
 
         @inline(__always) func idx(_ p: Double) -> Int {
             min(n - 1, max(0, Int(floor(Double(n) * p))))
@@ -193,18 +193,38 @@ enum NativePostDevelop {
         }
         let midLog = log2(max(0.0, midLin) + epsD)
 
+        // Exact 0x432770 exposure split. Positive Whites transfers up to 2*Whites
+        // stops from the shoulder into the linear exposure component.
+        var d0 = Double(params.exposureEV)
+        var d1 = 0.0
+        if d0 > 0 {
+            d0 = min(d0, max(0.0, -logP9999 - 1.0))
+            d1 = max(0.0, Double(params.exposureEV) - d0)
+        }
+        let whitesStops = 2.0 * Double(params.whites)
+        if whitesStops > 0 {
+            let transfer = min(d1, whitesStops)
+            d1 -= transfer
+            d0 += transfer
+        }
+        let exposureGain = exp2(d0)
+
         // Exact 0x431730..0x4318d8 whiteRef:
         // whiteRefLog = max(p99% - clamp((p99% - p1%)/5, 0, 1), p1% + 0.75*(p99% - p1%))
         // whiteRef = min(0.5, exposureMapped(exp2(whiteRefLog)))
         let deltaW = logP99 - logP01
         let whiteRefLog = max(logP99 - min(1.0, max(0.0, deltaW / 5.0)), logP01 + 0.75 * deltaW)
-        let whiteRefLin = exp2(whiteRefLog) * (params.exposureActive ? Double(params.exposureGain) : 1.0)
-        let whiteRef = Float(min(0.50, max(0.01, whiteRefLin)))
+        let whiteRefLin = min(1.0, max(0.0, exp2(whiteRefLog) * exposureGain))
+        let whiteRef = Float(min(0.50, max(0.000001, exposureShoulderScalar(Float(whiteRefLin), ev: Float(d1)))))
 
-        // Exact 0x4323d0 (`maxCut = exp2(p1%) / sqrt(2)`) & 0x431cf8..0x431d9c (`maxBlack`)
-        let blackMaxCut = Float(min(0.5, max(0.0, (exp2(logP01) * (params.exposureActive ? Double(params.exposureGain) : 1.0)) / 1.4142135623730951)))
-        let maxBlackLog = min(logP01 + 2.0, 0.5 * (logP01 + logP99))
-        let maxBlack = Float(min(0.90, max(0.0625, exp2(maxBlackLog))))
+        // Exact 0x4323d0 uses the p0.01% statistic and the same exposure map.
+        func exposureMapped(_ x: Double) -> Double {
+            let v = min(1.0, max(0.0, x * exposureGain))
+            return Double(exposureShoulderScalar(Float(v), ev: Float(d1)))
+        }
+        let blackMaxCut = Float(min(0.5, max(0.0, exposureMapped(exp2(logP0001) / 1.4142135623730951))))
+        let maxBlackLog = min(logP0001 + 2.0, logP0001 + 0.5 * (logP9999 - logP0001))
+        let maxBlack = Float(min(0.90, max(0.0625, exposureMapped(exp2(maxBlackLog)))))
 
         return SceneStats(
             eps: eps,
@@ -212,6 +232,8 @@ enum NativePostDevelop {
             blackMaxCut: blackMaxCut,
             maxBlack: maxBlack,
             whiteRef: whiteRef,
+            exposureGain: Float(exposureGain),
+            exposureShoulderEV: Float(d1),
             logP0001: Float(logP0001),
             logP9999: Float(logP9999),
             logMax: Float(logMax),
@@ -295,7 +317,6 @@ enum NativePostDevelop {
         let calibrationMatrix: simd_float3x3
         let shadowTint: Float
         let exposureEV: Float
-        let exposureGain: Float
         let exposureActive: Bool
 
         let dehaze: Float
@@ -427,7 +448,6 @@ enum NativePostDevelop {
 
             let ev = min(10, max(-10, n("Exposure2012")))
             self.exposureEV = ev
-            self.exposureGain = exp2f(ev)
             self.exposureActive = abs(ev) > 1e-6
 
             self.dehaze = clampUnit(n("Dehaze") / 100)
@@ -511,7 +531,7 @@ enum NativePostDevelop {
 
             let spatial = dehaze != 0 || highlights != 0 || shadows != 0 || texture != 0 || clarity != 0 || sharpness > 1e-4
             self.needsSpatial = spatial
-            self.needsSceneStats = highlights != 0 || shadows != 0 || contrast != 0 || whites > 0 || blacks < 0
+            self.needsSceneStats = exposureActive || highlights != 0 || shadows != 0 || contrast != 0 || whites > 0 || blacks < 0
             self.hasAnyEffect = wbOn || calOn || exposureActive || spatial
                 || whites != 0 || blacks != 0 || contrast != 0
                 || saturation != 0 || hslStageActive || bw
@@ -779,6 +799,33 @@ enum NativePostDevelop {
         return Float(1.0 / max(1e-6, whiteClip * whiteClip))
     }
 
+    /// CameraRaw's segmented exposure shoulder (`0x955d24..0x956300`).
+    @inline(__always)
+    private static func exposureShoulderScalar(_ x: Float, ev: Float) -> Float {
+        guard ev > 1e-7 else { return x }
+        var y = powf(clamp01(x), 1.0 / 2.2)
+        let base = powf(2.0, 1.0 / 2.2)
+        var remaining = ev
+        for _ in 0..<4 {
+            let segment = min(remaining, 2.0)
+            if segment <= 1e-7 { break }
+            let gain = powf(base, segment)
+            let endSlope = max(0.1, 1.0 / (1.0 + 12.0 * (gain - 1.0)))
+            let knee = 0.5 / gain
+            if y < knee {
+                y *= gain
+            } else {
+                let span = 1.0 - knee
+                let t = clamp01((y - knee) / span)
+                let omt = 1.0 - t
+                y = (0.5 * (1.0 + 2.0 * t) + t * span * gain) * omt * omt
+                    + ((3.0 - 2.0 * t) - omt * span * endSlope) * t * t
+            }
+            remaining -= segment
+        }
+        return powf(clamp01(y), 2.2)
+    }
+
     /// Exact CameraRaw `0x955cd8` hue-preserving clip to `1.0` on sorted `(lo, mid, hi)`.
     @inline(__always)
     private static func applyOrderedEndpointMapClipped(_ rgb: SIMD3<Float>, _ mapScalar: (Float) -> Float) -> SIMD3<Float> {
@@ -818,24 +865,13 @@ enum NativePostDevelop {
     ) -> SIMD3<Float> {
         var lin = simd_max(input, .zero)
 
-        // 5a. Exposure2012 + highlight shoulder rolloff (`0xf41b10`)
-        if params.exposureActive {
-            lin *= params.exposureGain
-            if params.exposureEV > 0.02 {
-                let knee: Float = 0.78
-                let softness: Float = min(0.65, 0.20 + 0.16 * params.exposureEV)
-                lin = applyOrderedEndpointMap(lin) { x in
-                    if x <= knee { return x }
-                    let excess = x - knee
-                    return knee + excess / (1.0 + excess * softness)
-                }
-            }
-        }
+        // 5a. Linear portion of Exposure2012. The exact shoulder follows Whites.
+        lin *= stats.exposureGain
 
         // 5b. Exact CameraRaw `Whites2012` (`0xf41b04..0xf41c94` + `0x955cd8` for > 0, `0x435e50` + `0x955c30` for < 0)
         if params.whites > 1e-5 {
             let invW2 = whitesClipW2(whites: params.whites, whiteRef: stats.whiteRef)
-            let s3: Float = max(1.0, params.exposureGain)
+            let s3: Float = max(1.0, exp2f(stats.exposureShoulderEV))
             let invS3: Float = 1.0 / s3
             lin = applyOrderedEndpointMapClipped(lin) { x in
                 if x <= 0 { return 0 }
@@ -846,6 +882,12 @@ enum NativePostDevelop {
             // Exact 0x435e50: g = pow(sqrt(3), -2*whites) = pow(3, -whites), saturation-preserving 0x955c30
             let g = powf(3.0, -params.whites)
             lin = applyOrderedEndpointMap(lin) { whitesReduceScalar($0, g: g) }
+        }
+
+        if stats.exposureShoulderEV > 1e-7 {
+            lin = applyOrderedEndpointMapClipped(lin) {
+                exposureShoulderScalar($0, ev: stats.exposureShoulderEV)
+            }
         }
 
         // 5c. Blacks2012 (`0x431a80` / `0x4323d0` / `0x436240` / `0x436280` / `0x431584`)
@@ -890,7 +932,7 @@ enum NativePostDevelop {
             }
 
             // Exact 0x4323d0..0x43256c split:
-            // d10 = min(cut, exp2(p1%)/sqrt(2)) -> pure linear subtraction 0x436240
+            // d10 = min(cut, blackMaxCut) -> pure linear subtraction 0x436240
             // d11 = max(0, cut - d10)           -> quadratic Bezier toe 0x436280 with p0x = d11 * clamp(2*d8, 0, 0.5)
             let d10 = min(cut, Double(stats.blackMaxCut))
             let d11 = max(0.0, cut - d10)
@@ -1993,83 +2035,50 @@ enum NativePostDevelop {
         }
     }
 
-    private static func laplacianBinomialDown(_ src: [Float], w: Int, h: Int) -> (data: [Float], w: Int, h: Int) {
-        let dw = max(1, (w + 1) >> 1)
-        let dh = max(1, (h + 1) >> 1)
-        var tmp = [Float](repeating: 0, count: dw * h)
-        // Horizontal 5-tap [1, 4, 6, 4, 1]/16 decimated by 2
-        for y in 0..<h {
-            let rowOff = y * w
-            let outOff = y * dw
-            for dx in 0..<dw {
-                let cx = dx << 1
-                let v0 = src[rowOff + max(0, cx - 2)]
-                let v1 = src[rowOff + max(0, cx - 1)]
-                let v2 = src[rowOff + min(w - 1, cx)]
-                let v3 = src[rowOff + min(w - 1, cx + 1)]
-                let v4 = src[rowOff + min(w - 1, cx + 2)]
-                tmp[outOff + dx] = (v0 + 4.0 * v1 + 6.0 * v2 + 4.0 * v3 + v4) * 0.0625
+    // GP-Reduce/Expand (0x1014a8): sample at pixel centers, renormalizing the
+    // truncated Gaussian at each boundary. Odd dimensions use the actual scale.
+    private static func resamplePyramid(_ source: [Float], sw: Int, sh: Int, tw: Int, th: Int) -> [Float] {
+        func taps(from count: Int, to target: Int) -> [[(Int, Float)]] {
+            let scale = Double(count) / Double(target)
+            let radius = max(1.0, scale)
+            return (0..<target).map { i in
+                let center = (Double(i) + 0.5) * scale - 0.5
+                let start = max(0, Int(floor(center - 2 * radius)) + 1)
+                let end = min(count, Int(ceil(center + 2 * radius)))
+                let weights = (start..<end).map { j in
+                    let x = (Double(j) - center) / radius
+                    return exp(-2 * x * x)
+                }
+                let sum = weights.reduce(0, +)
+                return weights.enumerated().map { (start + $0.offset, Float($0.element / sum)) }
             }
         }
-        var dst = [Float](repeating: 0, count: dw * dh)
-        // Vertical 5-tap [1, 4, 6, 4, 1]/16 decimated by 2
-        for dy in 0..<dh {
-            let cy = dy << 1
-            let r0 = max(0, cy - 2) * dw
-            let r1 = max(0, cy - 1) * dw
-            let r2 = min(h - 1, cy) * dw
-            let r3 = min(h - 1, cy + 1) * dw
-            let r4 = min(h - 1, cy + 2) * dw
-            let o = dy * dw
-            for dx in 0..<dw {
-                dst[o + dx] = (tmp[r0 + dx] + 4.0 * tmp[r1 + dx] + 6.0 * tmp[r2 + dx] + 4.0 * tmp[r3 + dx] + tmp[r4 + dx]) * 0.0625
+        var rows = source
+        if sw != tw {
+            let horizontal = taps(from: sw, to: tw)
+            rows = [Float](repeating: 0, count: tw * sh)
+            for y in 0..<sh {
+                for x in 0..<tw {
+                    var sum: Float = 0
+                    for (i, weight) in horizontal[x] { sum += weight * source[y * sw + i] }
+                    rows[y * tw + x] = sum
+                }
             }
         }
-        return (dst, dw, dh)
+        guard sh != th else { return rows }
+        let vertical = taps(from: sh, to: th)
+        var result = [Float](repeating: 0, count: tw * th)
+        for y in 0..<th {
+            for (i, weight) in vertical[y] {
+                for x in 0..<tw { result[y * tw + x] += weight * rows[i * tw + x] }
+            }
+        }
+        return result
     }
 
-    private static func laplacianBinomialUp(_ src: [Float], sw: Int, sh: Int, tw: Int, th: Int) -> [Float] {
-        // Exact 5-tap [1, 4, 6, 4, 1] upsample separated into even (1,6,1)/8 and odd (4,4)/8 phases
-        var tmp = [Float](repeating: 0, count: tw * sh)
-        for y in 0..<sh {
-            let sOff = y * sw
-            let tOff = y * tw
-            for x in 0..<tw {
-                if (x & 1) == 0 {
-                    let i = x >> 1
-                    let a = src[sOff + max(0, i - 1)]
-                    let b = src[sOff + min(sw - 1, i)]
-                    let c = src[sOff + min(sw - 1, i + 1)]
-                    tmp[tOff + x] = (a + 6.0 * b + c) * 0.125
-                } else {
-                    let i = x >> 1
-                    let a = src[sOff + min(sw - 1, i)]
-                    let b = src[sOff + min(sw - 1, i + 1)]
-                    tmp[tOff + x] = (a + b) * 0.5
-                }
-            }
-        }
-        var dst = [Float](repeating: 0, count: tw * th)
-        for y in 0..<th {
-            let dOff = y * tw
-            if (y & 1) == 0 {
-                let i = y >> 1
-                let r0 = max(0, i - 1) * tw
-                let r1 = min(sh - 1, i) * tw
-                let r2 = min(sh - 1, i + 1) * tw
-                for x in 0..<tw {
-                    dst[dOff + x] = (tmp[r0 + x] + 6.0 * tmp[r1 + x] + tmp[r2 + x]) * 0.125
-                }
-            } else {
-                let i = y >> 1
-                let r0 = min(sh - 1, i) * tw
-                let r1 = min(sh - 1, i + 1) * tw
-                for x in 0..<tw {
-                    dst[dOff + x] = (tmp[r0 + x] + tmp[r1 + x]) * 0.5
-                }
-            }
-        }
-        return dst
+    private static func reducePyramid(_ src: [Float], w: Int, h: Int) -> ([Float], Int, Int) {
+        let dw = (w + 1) / 2, dh = (h + 1) / 2
+        return (resamplePyramid(src, sw: w, sh: h, tw: dw, th: dh), dw, dh)
     }
 
     /// Exact CameraRaw 18.5.1 `0x93eb60` piecewise-linear `sigma_lin(range)` + `log2(eps + sigma_lin)`.
@@ -2095,6 +2104,22 @@ enum NativePostDevelop {
         return log2f(eps + sigmaLin)
     }
 
+    private static func filteredLogSamples(_ samples: [Float], eps: Float) -> [Float] {
+        let sortedBase = samples.sorted()
+        let rawCount = sortedBase.count
+        let rawP01 = sortedBase[min(rawCount - 1, Int(floor(Double(rawCount) * 0.01)))]
+        let rawP99 = sortedBase[min(rawCount - 1, Int(floor(Double(rawCount) * 0.99)))]
+        let floorValue = log2f(eps) + 1.0
+        let duplicateThreshold = max(rawP99 - 0.5, 0.5 * (rawP01 + rawP99))
+        var filteredBase = [Float]()
+        filteredBase.reserveCapacity(rawCount)
+        for value in sortedBase where value >= floorValue {
+            if let previous = filteredBase.last, value == previous, value >= duplicateThreshold { continue }
+            filteredBase.append(value)
+        }
+        return filteredBase.isEmpty ? sortedBase : filteredBase
+    }
+
     /// Computes CameraRaw 18.5.1's exact Fast Local Laplacian base tone map (`0x517ed8` + `0x5194c4`)
     /// and PV15.4 `0x945ea8` statistics from a downsampled `log2(L + eps)` proxy (`maxDim <= 384`).
     private static func buildToneMapField(logLProxy: [Float], pw: Int, ph: Int, stats: SceneStats) -> ToneMapField {
@@ -2105,31 +2130,30 @@ enum NativePostDevelop {
 
         // Build Gaussian pyramid of logLProxy
         var gPyr: [([Float], Int, Int)] = [(logLProxy, pw, ph)]
-        while min(gPyr.last!.1, gPyr.last!.2) > 8 && gPyr.count < 7 {
+        while (gPyr.last!.1 > 1 || gPyr.last!.2 > 1) && gPyr.count < 16 {
             let last = gPyr.last!
-            gPyr.append(laplacianBinomialDown(last.0, w: last.1, h: last.2))
+            gPyr.append(reducePyramid(last.0, w: last.1, h: last.2))
         }
         let nLevels = gPyr.count
+        let statsLevel = gPyr.firstIndex { max($0.1, $0.2) <= 127 } ?? 0
 
-        var gMin = logLProxy[0]
-        var gMax = logLProxy[0]
-        for v in logLProxy {
-            if v < gMin { gMin = v }
-            if v > gMax { gMax = v }
-        }
+        // `0x518e58` samples the trimmed statistics interval at one-stop spacing.
+        // The endpoints are constrained to twenty stops around the perceptual midpoint.
+        let gMin = max(stats.logP0001, stats.midLog - 20.0)
+        let gMax = min(stats.logP9999, stats.midLog + 20.0)
 
         // Exact CameraRaw 0x5194c4 Fast Local Laplacian (`alpha = 1.0, beta = 0.0`):
         // R_k(x) = clamp(logL(x), g_k - sigma, g_k + sigma)
-        let numSamples = 16
+        let numIntervals = max(1, Int(ceilf(gMax - gMin)))
+        let step = (gMax - gMin) / Float(numIntervals)
+        let invStep = 1.0 / max(step, 1e-6)
         var outLap = gPyr.map { [Float](repeating: 0, count: $0.0.count) }
         outLap[nLevels - 1] = gPyr[nLevels - 1].0
 
         if gMax - gMin > 1e-4 && nLevels > 1 {
-            let step = (gMax - gMin) / Float(numSamples - 1)
-            let invStep = 1.0 / max(step, 1e-6)
             var remapped = [Float](repeating: 0, count: n)
 
-            for k in 0..<numSamples {
+            for k in 0...numIntervals {
                 let gk = gMin + Float(k) * step
                 let lo = gk - sigma
                 let hi = gk + sigma
@@ -2139,16 +2163,19 @@ enum NativePostDevelop {
                 var rPyr: [([Float], Int, Int)] = [(remapped, pw, ph)]
                 for _ in 1..<nLevels {
                     let last = rPyr.last!
-                    rPyr.append(laplacianBinomialDown(last.0, w: last.1, h: last.2))
+                    rPyr.append(reducePyramid(last.0, w: last.1, h: last.2))
                 }
                 for l in 0..<(nLevels - 1) {
                     let cur = rPyr[l]
                     let nxt = rPyr[l + 1]
-                    let up = laplacianBinomialUp(nxt.0, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
+                    let up = resamplePyramid(nxt.0, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
                     let gLvl = gPyr[l].0
                     let countL = cur.0.count
                     for i in 0..<countL {
-                        let w = max(0, 1.0 - abs(gLvl[i] - gk) * invStep)
+                        // `0x51b4b0` assigns samples outside the trimmed range to
+                        // the first/last endpoint instead of allowing their weights to vanish.
+                        let guide = min(gMax, max(gMin, gLvl[i]))
+                        let w = max(0, 1.0 - abs(guide - gk) * invStep)
                         if w > 0 {
                             outLap[l][i] += w * (cur.0[i] - up[i])
                         }
@@ -2159,30 +2186,59 @@ enum NativePostDevelop {
 
         // Collapse output Laplacian pyramid -> baseMap (`logL + s11`)
         var baseMap = outLap[nLevels - 1]
+        var baseAtStatsLevel: [Float]? = statsLevel == nLevels - 1 ? baseMap : nil
         for l in stride(from: nLevels - 2, through: 0, by: -1) {
             let nxt = gPyr[l + 1]
             let cur = gPyr[l]
-            let up = laplacianBinomialUp(baseMap, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
+            let up = resamplePyramid(baseMap, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
             var merged = [Float](repeating: 0, count: cur.0.count)
             for i in 0..<cur.0.count {
                 merged[i] = outLap[l][i] + up[i]
             }
             baseMap = merged
+            if l == statsLevel { baseAtStatsLevel = merged }
         }
+
+        // Exact `stats2` (`p0.01%`, `p99.99%`) of baseMap and exact `0x945ea8..0x946008` PV15.4 scalars.
+        // CameraRaw recenters the collapsed pyramid so its perceptual midpoint matches stats1,
+        // then caps positive delta at four stops before the per-pixel kernel consumes it.
+        let filteredBase = filteredLogSamples(baseAtStatsLevel ?? baseMap, eps: eps)
+        let statsCount = filteredBase.count
+        let lowIndex = min(statsCount - 1, max(0, Int(floor(Double(statsCount) * 0.0001))))
+        let highIndex = min(statsCount - 1, max(0, Int(floor(Double(statsCount) * 0.9999))))
+        let baseLo = filteredBase[lowIndex]
+        let baseHi = filteredBase[highIndex]
+        let luts = TransferLUTs.shared
+        var sumEnc = 0.0
+        if baseHi > baseLo {
+            let loLinear = max(0, exp2(Double(baseLo)) - Double(eps))
+            let hiLinear = max(loLinear, exp2(Double(baseHi)) - Double(eps))
+            let invLinearSpan = 1.0 / max(1e-12, hiLinear - loLinear)
+            for value in filteredBase[lowIndex...highIndex] {
+                let linear = max(0, exp2(Double(value)) - Double(eps))
+                let u = Float(min(1.0, max(0.0, (linear - loLinear) * invLinearSpan)))
+                sumEnc += Double(luts.encodePro18(u))
+            }
+        }
+        let trimmedCount = max(1, highIndex - lowIndex + 1)
+        let avgEnc = Float(sumEnc / Double(trimmedCount))
+        let loLinear = max(0, exp2f(baseLo) - eps)
+        let hiLinear = max(loLinear, exp2f(baseHi) - eps)
+        let baseMid = log2f(loLinear + (hiLinear - loLinear) * luts.decodePro18(avgEnc) + eps)
+        let baseShift = stats.midLog - baseMid
 
         var packed = [SIMD2<Float>](repeating: .zero, count: n)
         for i in 0..<n {
-            packed[i] = SIMD2(baseMap[i] - logLProxy[i], logLProxy[i])
+            packed[i] = SIMD2(min(4.0, baseMap[i] + baseShift - logLProxy[i]), logLProxy[i])
         }
 
-        // Exact `stats2` (`p0.01%`, `p99.99%`) of baseMap and exact `0x945ea8..0x946008` PV15.4 scalars
-        var sortedBase = baseMap
-        sortedBase.sort()
-        let s17 = stats.logP0001
-        let s18 = sortedBase[min(n - 1, max(0, Int(floor(Double(n) * 0.0001))))]
-        let s19 = stats.logP9999
-        let s20 = sortedBase[min(n - 1, max(0, Int(floor(Double(n) * 0.9999))))]
-        let s27 = stats.midLog
+        // eps = 2^(-12 - max(EV, 0)). Translate both ramps by the same EV.
+        let offset = logEps + 12
+        let s17 = stats.logP0001 + offset
+        let s18 = baseLo + baseShift + offset
+        let s19 = stats.logP9999 + offset
+        let s20 = baseHi + baseShift + offset
+        let s27 = stats.midLog + offset
         let minL: Float = 1.9073486328125e-6 // 2^-19
 
         let rampLoSlope: Float = (s17 + minL < s27) ? (-0.5 / (s17 - s27)) : 0
@@ -2192,7 +2248,7 @@ enum NativePostDevelop {
 
         let skewW = min(0.5, max(0.125, 0.125 + 0.375 * (abs(stats.logSkew) - 0.5)))
         let midShift = 0.5 * ((s19 - s20) - (s17 - s18)) * skewW
-        let rangeW = min(1.0, max(0.0, 1.0 - ((stats.logMax - stats.logMean) - 4.0)))
+        let rangeW = min(1.0, max(0.0, 1.0 - ((stats.logMax + offset - stats.logMean) - 4.0)))
         let rangeSig = max(0.25, 0.5 * sigma)
         let invRangeSigma2 = 0.5 / (rangeSig * rangeSig)
 
@@ -2208,6 +2264,11 @@ enum NativePostDevelop {
 
     /// Computes `ToneMapField` directly from a source `RGBImage` (post WB/Calibration) — used by Metal GPU path with caching.
     static func computeToneMapField(image: RGBImage, params: Params, stats: SceneStats) -> ToneMapField {
+        let (proxy, pw, ph) = logLuminanceProxy(image: image, params: params, eps: stats.eps)
+        return buildToneMapField(logLProxy: proxy, pw: pw, ph: ph, stats: stats)
+    }
+
+    private static func logLuminanceProxy(image: RGBImage, params: Params, eps: Float) -> ([Float], Int, Int) {
         let width = image.width
         let height = image.height
         let maxDim = max(width, height)
@@ -2216,7 +2277,6 @@ enum NativePostDevelop {
         let pw = max(1, Int((Double(width) * scale).rounded()))
         let ph = max(1, Int((Double(height) * scale).rounded()))
         let luts = TransferLUTs.shared
-        let eps = stats.eps
 
         var logLProxy = [Float](repeating: log2f(eps), count: pw * ph)
         image.pixels.withUnsafeBufferPointer { buf in
@@ -2251,7 +2311,7 @@ enum NativePostDevelop {
                 }
             }
         }
-        return buildToneMapField(logLProxy: logLProxy, pw: pw, ph: ph, stats: stats)
+        return (logLProxy, pw, ph)
     }
 
     /// Computes `ToneMapField` from linear `workLin` buffer (post WB/Calibration/Dehaze) for CPU path.
@@ -2340,7 +2400,7 @@ enum NativePostDevelop {
             let uW = clamp01((logL + 2.0 * delta) / max(2.0 * delta, 1e-7))
             delta *= (1.0 - uW * uW)
         } else if delta < 0 && logL < field.logEps - 2.0 * delta {
-            let uB = clamp01((logL - 2.0 * delta) / min(field.logEps - 2.0 * delta, -1e-7))
+            let uB = clamp01((logL - (field.logEps - 2.0 * delta)) / (2.0 * delta))
             delta *= (1.0 - uB * uB)
         }
 
