@@ -15,7 +15,12 @@ struct OpenedSource: Sendable {
 /// One serialized Metal context per photo. No image or request crosses a process boundary.
 actor NativeRenderer {
     private let allowLightroom: Bool
-    init(allowLightroom: Bool = true) { self.allowLightroom = allowLightroom }
+    private let catalogOrientation: String
+    private var openedOrientation = ""
+    init(allowLightroom: Bool = true, orientation: String = "") {
+        self.allowLightroom = allowLightroom
+        catalogOrientation = orientation
+    }
     nonisolated var usesLightroom: Bool { allowLightroom && PostRenderMode.current.usesLightroom }
 
     private var engine: FilmPipeline?
@@ -82,11 +87,14 @@ actor NativeRenderer {
         return pipe
     }
 
-    func open(_ url: URL, source: SourceSettings) throws -> OpenedSource {
+    func open(_ url: URL, source: SourceSettings, orientation: String? = nil) throws -> OpenedSource {
         try Task.checkCancellation()
         let pipe = try selected(Look())
         let lens = url.isRawImage ? NativeLens.info(url) : nil
-        let decoded = try source.decode(url, lens: lens, gpu: pipe.gpu)
+        let code = orientation ?? catalogOrientation
+        let target = CatalogMetadata.orientation(code)
+        let embedded = target == nil ? .up : CGImageSourceCreateWithURL(url as CFURL, nil).map(CatalogMetadata.embedded) ?? .up
+        let decoded = CatalogMetadata.oriented(try source.decode(url, lens: lens, gpu: pipe.gpu), from: embedded, to: target)
         let image = source.framed(decoded)
         try Task.checkCancellation()
         // Keep full 40MP float buffer lazy until Export so RAW open / WB / lens changes never stall for 1s+.
@@ -99,7 +107,7 @@ actor NativeRenderer {
         pipe.gpu.heap = pipe.gpu.reservedMemory(width: settledImg.width, height: settledImg.height, keeping: pipe.gpu.heap)
         // the original as the RAW is normally seen, not the engine's flat linear input
         let shownUncropped = url.isRawImage
-            ? try source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: true) : decoded
+            ? CatalogMetadata.oriented(try source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: true), from: embedded, to: target) : decoded
         let shown = RGBImage.scaledDown(source.framed(shownUncropped), maxPixels: 2560)
         try Task.checkCancellation()
         guard let original = ciContext.createCGImage(shown, from: shown.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space)
@@ -127,6 +135,7 @@ actor NativeRenderer {
         small = thumb
         settings = source
         openedURL = url
+        openedOrientation = code
         frameFraction = max(image.extent.width, image.extent.height) / max(decoded.extent.width, decoded.extent.height)
         return OpenedSource(original: original, uncropped: uncropped, fullSize: image.extent.size,
                             uncroppedSize: decoded.extent.size, highlights: thumb.brightSpots, lens: lens)
@@ -137,7 +146,7 @@ actor NativeRenderer {
         try Task.checkCancellation()
         guard let decoded = decodedLinear, let shownUncropped = decodedDisplay, let uncropped = cachedUncropped else {
             guard let openedURL else { throw PipelineError.invalid("Open a photo first.") }
-            return try open(openedURL, source: source)
+            return try open(openedURL, source: source, orientation: openedOrientation)
         }
         let old = settings
         let pureQuarterTurn = old != nil && old?.transform == source.transform && old?.quarterTurns != source.quarterTurns
@@ -480,9 +489,9 @@ actor NativeRenderer {
 
     func export(_ url: URL, input: URL, edits: Adjustments, exact: Bool, format: ExportFormat,
                 compression: TIFFCompression = .current,
-                space: ColorSpaceOption, linear: Bool, metadata: URL?) throws {
-        if openedURL != input || settings != edits.source {
-            _ = try open(input, source: edits.source)
+                space: ColorSpaceOption, linear: Bool, metadata: URL?, orientation: String? = nil) throws {
+        if openedURL != input || settings != edits.source || openedOrientation != (orientation ?? catalogOrientation) {
+            _ = try open(input, source: edits.source, orientation: orientation)
         }
         if full == nil, let decodedLinear {
             full = RGBImage(rendering: edits.source.framed(decodedLinear))

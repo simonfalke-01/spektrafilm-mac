@@ -248,7 +248,7 @@ final class PhotoLibrary {
         }
         guard let edits = pending[photo.id] ?? data.recipes[photo.recipe] else { return }
         session?.leaveCatalogPhoto()
-        let next = PhotoSession(catalog: .bundled, fileURL: photo.url, isLightroomSession: false, isRaw: photo.url.isRawImage, catalogOnly: true)
+        let next = PhotoSession(catalog: .bundled, fileURL: photo.url, isLightroomSession: false, isRaw: photo.url.isRawImage, catalogOnly: true, orientation: photo.orientation)
         next.startCatalog(edits) { [weak self, store] value in
             try store.save(value, id: photo.id)
             self?.pending[photo.id] = value
@@ -293,7 +293,7 @@ final class PhotoLibrary {
                 if Task.isCancelled { break }
                 do {
                     guard let edits = recipes[photo.recipe] else { throw LibraryError(message: "Missing settings") }
-                    try await CatalogExport.write(photo.url, edits: edits, folder: folder, settings: settings, renderer: renderer)
+                    try await CatalogExport.write(photo.url, edits: edits, folder: folder, settings: settings, renderer: renderer, orientation: photo.orientation)
                 } catch is CancellationError { break }
                 catch { failures.append(photo.name + " — " + error.localizedDescription) }
                 progress += 1
@@ -306,13 +306,13 @@ final class PhotoLibrary {
 }
 
 enum CatalogExport {
-    static func write(_ input: URL, edits: Adjustments, folder: URL, settings: ExportSettings, renderer: NativeRenderer) async throws {
+    static func write(_ input: URL, edits: Adjustments, folder: URL, settings: ExportSettings, renderer: NativeRenderer, orientation: String = "") async throws {
         let ext = settings.format.fileExtension
         let temporary = folder.appendingPathComponent(".\(UUID().uuidString).\(ext)")
         defer { try? FileManager.default.removeItem(at: temporary) }
         try await renderer.export(temporary, input: input, edits: edits, exact: UserDefaults.standard.bool(forKey: "exactRendering"),
             format: settings.format, compression: settings.compression, space: settings.colorSpace, linear: settings.isLinear,
-            metadata: settings.includesMetadata ? input : nil)
+            metadata: settings.includesMetadata ? input : nil, orientation: orientation)
         try Task.checkCancellation()
         let stem = input.deletingPathExtension().lastPathComponent + "-film"
         var version = 1

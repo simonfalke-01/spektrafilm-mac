@@ -334,13 +334,13 @@ final class PhotoSession {
     @ObservationIgnored private var histogramTask: Task<Void, Never>?
     @ObservationIgnored private var isRestoring = false
 
-    init(catalog: Catalog, fileURL: URL, isLightroomSession: Bool, isRaw: Bool, catalogOnly: Bool = false) {
+    init(catalog: Catalog, fileURL: URL, isLightroomSession: Bool, isRaw: Bool, catalogOnly: Bool = false, orientation: String = "") {
         self.catalog = catalog
         self.fileURL = fileURL
         self.isLightroomSession = isLightroomSession
         self.isRaw = isRaw
         self.info = ImageInfo.read(from: fileURL)
-        self.pipeline = RenderPipeline(session: self, allowLightroom: !catalogOnly)
+        self.pipeline = RenderPipeline(session: self, allowLightroom: !catalogOnly, orientation: orientation)
     }
 
     func startRendering() { pipeline?.open() }

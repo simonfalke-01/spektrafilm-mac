@@ -25,9 +25,9 @@ final class RenderPipeline {
         UserDefaults.standard.object(forKey: "fullResPreview") as? Bool ?? true
     }
 
-    init(session: PhotoSession, allowLightroom: Bool = true) {
+    init(session: PhotoSession, allowLightroom: Bool = true, orientation: String = "") {
         owner = session
-        renderer = NativeRenderer(allowLightroom: allowLightroom)
+        renderer = NativeRenderer(allowLightroom: allowLightroom, orientation: orientation)
     }
 
     func close() {

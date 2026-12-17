@@ -9,6 +9,7 @@ struct LibraryPhoto: Identifiable, Sendable {
     var position = 0.0
     var copy = ""
     var captured = ""
+    var orientation = ""
     var rating = 0
     var recipe = 0
     var edited = false
@@ -132,6 +133,11 @@ actor PhotoCatalogStore {
                 copy TEXT, captured TEXT, rating INTEGER, recipe INTEGER NOT NULL, edited INTEGER DEFAULT 0,
                 visible INTEGER DEFAULT 1)
             """)
+        var hasOrientation = false
+        try db.statement("PRAGMA table_info(photos)").run { if $0[1] == "orientation" { hasOrientation = true } }
+        if !hasOrientation {
+            try db.run("ALTER TABLE photos ADD COLUMN orientation TEXT NOT NULL DEFAULT ''")
+        }
         try db.run("CREATE INDEX IF NOT EXISTS photo_source ON photos(source,visible)")
         try db.run("CREATE INDEX IF NOT EXISTS photo_recipe ON photos(recipe)")
         return db
@@ -156,6 +162,16 @@ actor PhotoCatalogStore {
     func snapshot() throws -> LibrarySnapshot {
         guard FileManager.default.fileExists(atPath: location.path) else { return LibrarySnapshot() }
         let db = try open()
+        // Backfill standalone entries imported before capture dates were recorded.
+        var undated = [String]()
+        try db.statement("SELECT path FROM photos WHERE source='' AND visible=1 AND captured IS NULL").run { undated.append($0[0]) }
+        if !undated.isEmpty {
+            let dates = undated.map { CatalogMetadata.captureTime(URL(fileURLWithPath: $0)) }
+            try db.transaction {
+                let update = try db.statement("UPDATE photos SET captured=? WHERE id=?")
+                for (path, date) in zip(undated, dates) { try update.run([date, "file:" + path]) }
+            }
+        }
         var result = LibrarySnapshot()
         try db.statement("SELECT name FROM local_catalog WHERE id=1").run { result.localName = $0[0] }
         // Existing installations already have a local catalog if any local photos were added.
@@ -164,12 +180,12 @@ actor PhotoCatalogStore {
         }
         try db.statement("SELECT path FROM sources WHERE connected=1 ORDER BY path").run { result.sources.append($0[0]) }
         try db.statement("""
-            SELECT id,source,path,stack,position,copy,captured,rating,recipe,edited FROM photos
+            SELECT id,source,path,stack,position,copy,captured,rating,recipe,edited,orientation FROM photos
             WHERE visible=1 AND (source='' OR source IN (SELECT path FROM sources WHERE connected=1))
             ORDER BY captured DESC, path COLLATE NOCASE, copy, id
             """).run { row in
             result.photos.append(LibraryPhoto(id: row[0], source: row[1], path: row[2], stack: row[3],
-                position: Double(row[4]) ?? 0, copy: row[5], captured: row[6], rating: row.int(7),
+                position: Double(row[4]) ?? 0, copy: row[5], captured: row[6], orientation: row[10], rating: row.int(7),
                 recipe: row.int(8), edited: row.int(9) != 0))
         }
         try db.statement("SELECT id,json FROM recipes WHERE id IN (SELECT DISTINCT recipe FROM photos)").run { row in
@@ -222,14 +238,15 @@ actor PhotoCatalogStore {
             } else { collect(url) }
         }
         guard !files.isEmpty else { throw LibraryError(message: "No supported photos were found.") }
+        let dated = files.map { ($0, CatalogMetadata.captureTime(URL(fileURLWithPath: $0))) }
         let db = try open()
         try db.transaction {
             let recipe = String(try Self.recipe(initial, db: db))
             let insert = try db.statement("""
-                INSERT INTO photos(id,source,path,recipe) VALUES(?,'',?,?)
-                ON CONFLICT(id) DO UPDATE SET visible=1
+                INSERT INTO photos(id,source,path,recipe,captured) VALUES(?,'',?,?,?)
+                ON CONFLICT(id) DO UPDATE SET visible=1,captured=excluded.captured
                 """)
-            for path in files { try insert.run(["file:" + path, path, recipe]) }
+            for (path,date) in dated { try insert.run(["file:" + path, path, recipe, date]) }
         }
     }
 
@@ -263,7 +280,7 @@ actor PhotoCatalogStore {
         var jpegStems = Set<String>()
         try lr.statement("""
             SELECT i.id_global,r.absolutePath,d.pathFromRoot,f.baseName,f.extension,
-                   st.id_global,si.position,i.copyName,i.captureTime,i.rating,f.sidecarExtensions,i.masterImage
+                   st.id_global,si.position,i.copyName,i.captureTime,i.rating,f.sidecarExtensions,i.masterImage,i.orientation
             FROM Adobe_images i
             JOIN AgLibraryFile f ON f.id_local=i.rootFile
             JOIN AgLibraryFolder d ON d.id_local=f.folder
@@ -279,7 +296,7 @@ actor PhotoCatalogStore {
             let id = source + "|" + row[0]
             let photo = LibraryPhoto(id: id, source: source, path: stem + "." + row[4], stack: row[5],
                 position: Double(row[6]) ?? 0, copy: row[11].isEmpty ? "" : (row[7].isEmpty ? "Virtual Copy" : row[7]),
-                captured: row[8], rating: row.int(9))
+                captured: row[8], orientation: row[12], rating: row.int(9))
             rows.append(photo)
             if photo.jpeg { jpegStems.insert(stem) }
             guard photo.copy.isEmpty, photo.url.isRawImage,
@@ -295,16 +312,16 @@ actor PhotoCatalogStore {
             try db.run("CREATE TEMP TABLE seen(id TEXT PRIMARY KEY)")
             let seen = try db.statement("INSERT INTO seen VALUES(?)")
             let upsert = try db.statement("""
-                INSERT INTO photos(id,source,path,stack,position,copy,captured,rating,recipe)
-                VALUES(?,?,?,?,?,?,?,?,?)
+                INSERT INTO photos(id,source,path,stack,position,copy,captured,rating,recipe,orientation)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(id) DO UPDATE SET path=excluded.path,stack=excluded.stack,position=excluded.position,
-                    copy=excluded.copy,captured=excluded.captured,rating=excluded.rating,visible=1
-                WHERE visible=0 OR (path,stack,position,copy,captured,rating) IS NOT
+                    copy=excluded.copy,captured=excluded.captured,rating=excluded.rating,orientation=excluded.orientation,visible=1
+                WHERE visible=0 OR orientation IS NOT excluded.orientation OR (path,stack,position,copy,captured,rating) IS NOT
                     (excluded.path,excluded.stack,excluded.position,excluded.copy,excluded.captured,excluded.rating)
                 """)
             for photo in rows {
                 try seen.run([photo.id])
-                try upsert.run([photo.id,source,photo.path,photo.stack,String(photo.position),photo.copy,photo.captured,String(photo.rating),recipe])
+                try upsert.run([photo.id,source,photo.path,photo.stack,String(photo.position),photo.copy,photo.captured,String(photo.rating),recipe,photo.orientation])
             }
             try db.run("UPDATE photos SET visible=0 WHERE source=? AND visible=1 AND id NOT IN (SELECT id FROM seen)", [source])
         }
