@@ -80,27 +80,81 @@ extension Array where Element == LibraryTile {
     }
 }
 
-extension PhotoLibrary {
-    func neighbor(offset: Int, columns: Int) -> String? {
-        guard let cursor = selectionCursor ?? anchor,
-              let index = tiles.firstIndex(where: { $0.id == cursor }) else { return tiles.first?.id }
-        if abs(offset) == 1 { return tiles[safe: index + offset]?.id }
-        var rows = 0
-        for (i, day) in days.enumerated() {
-            let count = day.tiles.count
-            defer { rows += count }
-            guard index < rows + count else { continue }
-            let local = index - rows
-            if offset < 0 && local < columns {
-                guard let previous = days[safe: i-1]?.tiles else { return nil }
-                return previous[min(previous.count - 1, ((previous.count - 1) / columns) * columns + local)].id
+/// Fit each row to the available width without trimming an image or stretching a short final row.
+struct CatalogLayout {
+    struct Item: Identifiable {
+        var id: String { tile.id }
+        let tile: LibraryTile
+        let width: CGFloat
+        let center: CGFloat
+    }
+    struct Row: Identifiable {
+        let id: String
+        let items: [Item]
+        let height: CGFloat
+    }
+    struct Section: Identifiable {
+        var id: String { day.id }
+        let day: CatalogDay
+        let rows: ArraySlice<Row>
+    }
+
+    private(set) var sections = [Section]()
+    private(set) var rows = [Row]()
+    private var locations = [String: (row: Int, column: Int)]()
+
+    init(days: [CatalogDay] = [], width: CGFloat = 0, target: CGFloat = 0) {
+        guard width > 0, target > 0 else { return }
+        let gap = Space.xs
+        var sectionsToBuild = [(CatalogDay, Range<Int>)]()
+        for day in days {
+            let first = rows.count
+            var start = 0
+            while start < day.tiles.count {
+                var end = start
+                var ratio: CGFloat = 0
+                while end < day.tiles.count {
+                    let candidate = ratio + day.tiles[end].aspect
+                    let nextHeight = (width - CGFloat(end-start) * gap) / candidate
+                    if ratio > 0 && nextHeight < target {
+                        let previous = (width - CGFloat(end-start-1) * gap) / ratio
+                        if previous - target < target - nextHeight { break }
+                    }
+                    end += 1
+                    ratio = candidate
+                    if nextHeight <= target { break }
+                }
+                let fit = (width - CGFloat(end-start-1) * gap) / ratio
+                let height = end == day.tiles.count ? min(fit, target * 1.12) : fit
+                var x: CGFloat = 0
+                var items = [Item]()
+                for tile in day.tiles[start..<end] {
+                    let w = height * tile.aspect
+                    locations[tile.id] = (rows.count, items.count)
+                    items.append(Item(tile: tile, width: w, center: x + w / 2))
+                    x += w + gap
+                }
+                rows.append(Row(id: items[0].id, items: items, height: height))
+                start = end
             }
-            if offset > 0 && local / columns == (count - 1) / columns {
-                guard let next = days[safe: i+1]?.tiles else { return nil }
-                return next[min(next.count-1, local % columns)].id
-            }
-            return day.tiles[min(count-1, local + offset)].id
+            sectionsToBuild.append((day, first..<rows.count))
         }
-        return nil
+        sections = sectionsToBuild.map { Section(day: $0.0, rows: rows[$0.1]) }
+    }
+
+    func rowID(for id: String) -> String? {
+        locations[id].map { rows[$0.row].id }
+    }
+
+    func neighbor(of id: String, horizontal: Int, vertical: Int) -> String? {
+        guard let point = locations[id] else { return nil }
+        let row = rows[point.row]
+        if vertical != 0 {
+            guard let adjacent = rows[safe: point.row + vertical] else { return nil }
+            let x = row.items[point.column].center
+            return adjacent.items.min { abs($0.center - x) < abs($1.center - x) }?.id
+        }
+        if let item = row.items[safe: point.column + horizontal] { return item.id }
+        return horizontal < 0 ? rows[safe: point.row-1]?.items.last?.id : rows[safe: point.row+1]?.items.first?.id
     }
 }

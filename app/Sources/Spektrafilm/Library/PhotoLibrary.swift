@@ -9,6 +9,7 @@ struct LibraryTile: Identifiable, Sendable {
     var count = 1
     var paired = false
     var member = false
+    var aspect = 1.0
 }
 
 extension LibrarySnapshot {
@@ -38,7 +39,15 @@ extension LibrarySnapshot {
             let group = members.flatMap { item in [item] + (paired[item.id].map { [$0] } ?? []) }
             let open = expandAll != expanded.contains(key)
             for (i,item) in group.prefix(open ? group.count : 1).enumerated() {
-                tiles.append(LibraryTile(photo: item, capture: p.captured, group: key, count: group.count, paired: paired[item.id] != nil, member: i > 0))
+                var aspect = item.aspect
+                if item.edited, let frame = recipes[item.recipe]?.source {
+                    if frame.transform.crop {
+                        aspect *= frame.transform.cropSize.first / max(0.001, frame.transform.cropSize.second)
+                    }
+                    if !frame.quarterTurns.isMultiple(of: 2) { aspect = 1 / aspect }
+                }
+                tiles.append(LibraryTile(photo: item, capture: p.captured, group: key, count: group.count,
+                    paired: paired[item.id] != nil, member: i > 0, aspect: min(4, max(0.25, aspect))))
             }
         }
         return tiles
@@ -47,13 +56,25 @@ extension LibrarySnapshot {
 
 @MainActor @Observable
 final class PhotoLibrary {
-    let store = PhotoCatalogStore()
+    let store: PhotoCatalogStore
+    init(store: PhotoCatalogStore = PhotoCatalogStore()) { self.store = store }
+
     var loaded = false
     var hasSourcePhotos = false
     var data = LibrarySnapshot()
     var tiles = [LibraryTile]()
     var allDays = [CatalogDay]()
     var days = [CatalogDay]()
+    var layout = CatalogLayout()
+    private var gridWidth = CGFloat.zero
+    private var targetHeight = CGFloat.zero
+
+    func resizeGrid(width: CGFloat, target: CGFloat) {
+        guard width > 0, target > 0, width != gridWidth || targetHeight != target else { return }
+        gridWidth = width
+        targetHeight = target
+        layout = CatalogLayout(days: days, width: width, target: target)
+    }
     var years = [CatalogPeriod]()
     var dayFilter = "" { didSet { if dayFilter != oldValue { filterDates() } } }
     var newestFirst = true { didSet { rebuild() } }
@@ -75,6 +96,9 @@ final class PhotoLibrary {
     var anchor: String?
     var session: PhotoSession?
     var current: String?
+    var preview: LibraryPhoto?
+    var typing = false
+    @ObservationIgnored weak var undoManager: UndoManager?
     var copied: Adjustments?
     var busy = false
     var error: String?
@@ -114,10 +138,15 @@ final class PhotoLibrary {
     private func filterDates() {
         days = dayFilter.isEmpty ? allDays : allDays.filter { $0.id.hasPrefix(dayFilter) }
         tiles = days.flatMap(\.tiles)
+        if gridWidth > 0 { layout = CatalogLayout(days: days, width: gridWidth, target: targetHeight) }
         let visible = Set(tiles.map(\.id))
         selection.formIntersection(visible)
+        if let selectionCursor, !visible.contains(selectionCursor) { self.selectionCursor = nil }
         if let anchor, !visible.contains(anchor) { self.anchor = nil }
         if let current, !visible.contains(current) { self.current = nil }
+        if let preview {
+            self.preview = tiles.first { $0.id == preview.id && selection.contains($0.id) }?.photo
+        }
     }
 
     func clearFilters() {
@@ -125,6 +154,13 @@ final class PhotoLibrary {
         if !search.isEmpty { search = "" }
         if editedOnly { editedOnly = false }
         if minimumRating != 0 { minimumRating = 0 }
+    }
+
+    func deselect() {
+        preview = nil
+        anchor = nil
+        selectionCursor = nil
+        selection.removeAll()
     }
 
     func selectDay(_ day: CatalogDay) {
@@ -179,12 +215,11 @@ final class PhotoLibrary {
     }
 
     func watch() async {
-        if !busy {
+        if !loaded && !busy {
             busy = true
             do { try await reload() } catch { self.error = error.localizedDescription }
             busy = false
         }
-        signatures.removeAll()
         while !Task.isCancelled {
             await refresh()
             do { try await Task.sleep(for: .seconds(5)) } catch { return }
@@ -192,23 +227,27 @@ final class PhotoLibrary {
     }
 
     func refresh(force: Bool = false) async {
-        guard !busy, session == nil else { return }
+        guard !busy, session == nil, importRequest == nil, removal == nil else { return }
         let changed = data.sources.filter { force || signatures[$0] != signature($0) }
         guard !changed.isEmpty else { return }
         busy = true
         defer { busy = false }
+        var didSync = false
         for path in changed {
             let stamp = signature(path)
             do {
                 try await store.sync(URL(fileURLWithPath: path), initial: initial)
                 signatures[path] = stamp
+                didSync = true
                 offline[path] = nil
             } catch {
                 offline[path] = error.localizedDescription
                 if force { self.error = error.localizedDescription }
             }
         }
-        do { try await reload() } catch { self.error = error.localizedDescription }
+        if didSync {
+            do { try await reload() } catch { self.error = error.localizedDescription }
+        }
     }
 
     func add(_ files: [URL], destination: URL? = nil) {
@@ -282,9 +321,23 @@ final class PhotoLibrary {
         let photos = targets ?? selected
         guard !photos.isEmpty else { return }
         perform {
-            try await self.store.apply(change, to: photos, recipes: self.data.recipes)
-            self.status = "Updated \(photos.count.formatted())"
+            let batch = try await self.store.apply(change, to: photos, recipes: self.data.recipes)
+            if !batch.groups.isEmpty {
+                self.register(batch, undo: true)
+                self.status = "Updated \(photos.count.formatted())"
+            }
         }
+    }
+
+    private func register(_ batch: CatalogBatch, undo: Bool) {
+        undoManager?.registerUndo(withTarget: self) { library in
+            MainActor.assumeIsolated {
+                // Register the inverse while UndoManager is still undoing or redoing.
+                library.register(batch, undo: !undo)
+                library.perform { try await library.store.write(batch, undo: undo) }
+            }
+        }
+        undoManager?.setActionName("Catalog Adjustments")
     }
 
     func edit(_ photo: LibraryPhoto) {
@@ -294,6 +347,7 @@ final class PhotoLibrary {
             return
         }
         guard let edits = pending[photo.id] ?? data.recipes[photo.recipe] else { return }
+        undoManager?.removeAllActions(withTarget: self)
         session?.leaveCatalogPhoto()
         let next = PhotoSession(catalog: .bundled, fileURL: photo.url, isLightroomSession: false, isRaw: photo.url.isRawImage, catalogOnly: true, orientation: photo.orientation)
         next.startCatalog(edits) { [weak self, store] value in
@@ -302,8 +356,10 @@ final class PhotoLibrary {
         }
         next.surround = Surround(rawValue: UserDefaults.standard.string(forKey:"defaultSurround") ?? "") ?? .dark
         current = photo.id
+        preview = nil
         if !selection.contains(photo.id) { selection = [photo.id] }
         anchor = photo.id
+        selectionCursor = photo.id
         session = next
     }
 

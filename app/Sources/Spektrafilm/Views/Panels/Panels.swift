@@ -643,21 +643,46 @@ struct CardResetButton: View {
 
 // MARK: - Looks
 
+private struct SavedLookPreview: View {
+    let session: PhotoSession
+    let saved: SavedLook
+    let isDefault: Bool
+    let renderer: NativeRenderer
+    @State private var preview: NSImage?
+
+    var body: some View {
+        let edits = saved.applied(to: session.adjustments)
+        PresetTile(title: saved.name, image: preview, isSelected: session.shows(saved),
+                   badge: isDefault ? "Default" : nil) {
+            session.apply(saved)
+        }
+        .task(id: edits, priority: .utility) {
+            let photo = LibraryPhoto(id: saved.id.uuidString, source: "", path: session.fileURL.path,
+                                     orientation: session.catalogOrientation)
+            do {
+                let image = try await renderer.catalogPreview(photo, edits: edits, edge: 256)
+                guard !Task.isCancelled else { return }
+                preview = NSImage(frameImage: image)
+            } catch {
+                if !Task.isCancelled { preview = session.original }
+            }
+        }
+    }
+}
+
 struct LooksPanel: View {
     @Bindable var session: PhotoSession
     @State private var store = LooksStore.shared
     @State private var name = ""
     @State private var renaming: SavedLook?
+    @State private var renderer = NativeRenderer(allowLightroom: false)
 
     var body: some View {
         Group {
             LazyVGrid(columns: presetColumns, spacing: Space.xs) {
                 ForEach(store.looks) { saved in
-                    PresetTile(title: saved.name, image: saved.look.hasFilm ? session.filmThumbnails[saved.look.film.stock] : session.original,
-                               isSelected: session.shows(saved),
-                               badge: store.defaultLookID == saved.id ? "Default" : nil) {
-                        session.apply(saved)
-                    }
+                    SavedLookPreview(session: session, saved: saved, isDefault: store.defaultLookID == saved.id,
+                                     renderer: renderer)
                     .draggable(saved)
                     .contextMenu {
                         Button("Apply") { session.apply(saved) }
@@ -669,7 +694,7 @@ struct LooksPanel: View {
                             Button("Rename…") { name = saved.name; renaming = saved }
                         }
                         Divider()
-                        Toggle("Default Look", isOn: Binding { store.defaultLookID == saved.id }
+                        Toggle("Default for Open Photo", isOn: Binding { store.defaultLookID == saved.id }
                                set: { store.defaultLookID = $0 ? saved.id : nil })
                         if saved.id != BuiltInLooks.look.id {
                             Divider()
@@ -691,20 +716,17 @@ struct LooksPanel: View {
                 .buttonStyle(PressFeedbackStyle())
                 .help("Save current look (⌘⇧L)")
             }
-            if store.looks.isEmpty {
-                Text("Saved looks store film, print, and scan settings for reuse across photos.")
-                    .font(TypeStyle.caption)
-                    .foregroundStyle(Color.textMuted)
-            }
         }
         .alert("Save Look", isPresented: $session.isNamingLook) {
             TextField("Name", text: $name)
             Button("Save") { store.save(session.adjustments.look, lens: session.sourceSettings.lens.correction, named: name); name = "" }
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { name = "" }
         }
         .alert("Rename Look", isPresented: Binding { renaming != nil } set: { if !$0 { renaming = nil } }) {
             TextField("Name", text: $name)
             Button("Rename") { if let renaming { store.rename(renaming.id, to: name) }; renaming = nil }
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { renaming = nil }
         }
     }

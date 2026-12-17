@@ -129,25 +129,31 @@ struct CatalogCommands: Commands {
         CommandMenu("Catalog") {
             if let browser {
                 Button("Import Photos…") { browser.choose(lightroom: false) }.keyboardShortcut("i", modifiers: [.command, .shift])
-                Button("Connect Lightroom Catalog…") { browser.choose(lightroom: true) }
+                    .disabled(browser.busy)
+                Button("Connect Lightroom Catalog…") { browser.choose(lightroom: true) }.disabled(browser.busy)
                 Button("Refresh Catalogs") { Task { await browser.refresh(force: true) } }.keyboardShortcut("r")
+                    .disabled(browser.data.sources.isEmpty || browser.busy)
                 Divider()
                 Button("Select All Photos") { browser.selection = Set(browser.tiles.map(\.id)) }
-                    .keyboardShortcut("a")
-                Button("Deselect All") { browser.selection.removeAll() }.keyboardShortcut("d")
+                    .keyboardShortcut("a").disabled(browser.typing || browser.tiles.isEmpty || browser.preview != nil)
+                Button("Deselect All") { browser.deselect() }.keyboardShortcut("d").disabled(browser.selection.isEmpty || browser.typing)
+                Button(browser.preview == nil ? "Preview Photo" : "Back to Grid") {
+                    browser.preview = browser.preview == nil ? browser.focusedPhoto : nil
+                }
+                .keyboardShortcut(.space, modifiers: []).disabled(browser.typing || browser.selection.count != 1)
                 Button("Edit Photo") { if let photo = browser.focusedPhoto { browser.edit(photo) } }
-                    .keyboardShortcut(.return, modifiers: [.command]).disabled(browser.selection.count != 1)
+                    .keyboardShortcut(.return, modifiers: [.command]).disabled(browser.selection.count != 1 || browser.busy || browser.typing)
                 Button("Group into Stack") { browser.group(browser.selected, stack: true) }
-                    .keyboardShortcut("g").disabled(browser.selection.count < 2 || browser.selected.contains { !$0.source.isEmpty })
+                    .keyboardShortcut("g").disabled(browser.busy || browser.selection.count < 2 || browser.selected.contains { !$0.source.isEmpty })
                 Button("Unstack") { browser.group(browser.selected, stack: false) }
                     .keyboardShortcut("g", modifiers: [.command, .shift])
-                    .disabled(!browser.selected.contains { $0.source.isEmpty && !$0.stack.isEmpty })
+                    .disabled(browser.busy || !browser.selected.contains { $0.source.isEmpty && !$0.stack.isEmpty })
                 Divider()
                 Button("Remove from Catalog…") { browser.requestRemoval(browser.selected, trash: false) }
-                    .keyboardShortcut(.delete, modifiers: []).disabled(browser.selection.isEmpty || browser.exportTask != nil)
+                    .keyboardShortcut(.delete, modifiers: []).disabled(browser.busy || browser.typing || browser.selection.isEmpty || browser.exportTask != nil)
                 Button("Move Originals to Trash…") { browser.requestRemoval(browser.selected, trash: true) }
-                    .keyboardShortcut(.delete, modifiers: [.command]).disabled(browser.selection.isEmpty || browser.exportTask != nil || browser.selected.contains { !$0.copy.isEmpty })
-                Button("Restore Last Removal") { browser.restoreRemoved() }.disabled(browser.lastRemoved.isEmpty)
+                    .keyboardShortcut(.delete, modifiers: [.command]).disabled(browser.busy || browser.typing || browser.selection.isEmpty || browser.exportTask != nil || browser.selected.contains { !$0.copy.isEmpty })
+                Button("Restore Last Removal") { browser.restoreRemoved() }.disabled(browser.lastRemoved.isEmpty || browser.busy)
             } else {
                 Text("No Catalog Open")
             }

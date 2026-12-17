@@ -230,6 +230,8 @@ struct ToolPanel: View {
                 }
             }
         }
+        .onChange(of: session.tool) { _, _ in scrollPosition.scrollTo(edge: .top) }
+        .onChange(of: session.isCropping) { _, _ in scrollPosition.scrollTo(edge: .top) }
         .frame(width: width)
         .background(Color.panel, in: RoundedRectangle(cornerRadius: Radius.panel))
         .overlay(RoundedRectangle(cornerRadius: Radius.panel).strokeBorder(Color.panelBorder, lineWidth: 0.5))

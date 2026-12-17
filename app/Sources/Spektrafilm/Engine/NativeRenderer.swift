@@ -89,17 +89,17 @@ actor NativeRenderer {
     }
 
     /// Visible catalog cells share this renderer. No full-size film buffers or files are produced.
-    func catalogPreview(_ photo: LibraryPhoto, edits: Adjustments) throws -> CGImage {
+    func catalogPreview(_ photo: LibraryPhoto, edits: Adjustments, edge: Int = 640) throws -> CGImage {
         try Task.checkCancellation()
         let url = photo.url
         let look = edits.look
         let pipe = try selected(look)
         let lens = url.isRawImage && edits.source.lens.enabled ? NativeLens.info(url) : nil
-        let decoded = try edits.source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: !look.hasFilm, previewEdge: 640)
+        let decoded = try edits.source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: !look.hasFilm, previewEdge: Float(edge))
         let embedded = CGImageSourceCreateWithURL(url as CFURL, nil).map(CatalogMetadata.embedded) ?? .up
         let original = CatalogMetadata.oriented(decoded, from: embedded, to: CatalogMetadata.orientation(photo.orientation))
         let framed = edits.source.framed(original)
-        let image = RGBImage.scaledDown(framed, maxPixels: 640)
+        let image = RGBImage.scaledDown(framed, maxPixels: edge)
         try Task.checkCancellation()
         let input = RGBImage(rendering: image)
         var parameters = try look.parameters(for: pipe, exact: false, preview: true,

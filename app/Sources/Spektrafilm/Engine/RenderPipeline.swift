@@ -41,6 +41,7 @@ final class RenderPipeline {
         actualPixelsTask?.cancel()
         cancelDraft()
         thumbs?.cancel()
+        thumbs = nil
         let url = session.fileURL, look = session.adjustments.look
         balanceTask = Task(priority: .userInitiated) { [weak self, weak session, renderer] in
             while let self, let value = self.pendingBalance, !Task.isCancelled {
@@ -126,6 +127,7 @@ final class RenderPipeline {
         cropPreviewTask?.cancel()
         thumbs?.cancel()
         thumbs = nil
+        nextThumbnail = 0
         currentFrame = nil
         currentFrameIsActualPixels = false
         currentGeneration += 1
@@ -440,7 +442,7 @@ final class RenderPipeline {
     // offscreen stock work while the user is in Develop.
     func toolChanged() {
         guard let session = owner else { return }
-        if session.tool == .develop {
+        if session.tool != .film && session.tool != .print {
             thumbs?.cancel()
             thumbs = nil
         } else if ready, currentFrame != nil {
@@ -449,7 +451,7 @@ final class RenderPipeline {
     }
 
     private func scheduleThumbnails(_ base: Look) {
-        guard let session = owner, session.tool != .develop, thumbs == nil else { return }
+        guard let session = owner, session.tool == .film || session.tool == .print, thumbs == nil else { return }
         let catalog = session.catalog, source = session.sourceSettings
         let stocks = catalog.films + catalog.papers
         guard nextThumbnail < stocks.count else { return }

@@ -13,6 +13,7 @@ final class PhotoSession {
     let isLightroomSession: Bool
     var lightroomTarget: URL?
     let isRaw: Bool
+    let catalogOrientation: String
     @ObservationIgnored private var catalogSave: ((Adjustments) throws -> Void)?
     var isCatalogPhoto: Bool { catalogSave != nil }
     private var hasUnsavedCatalogEdits = false
@@ -340,6 +341,7 @@ final class PhotoSession {
         self.fileURL = fileURL
         self.isLightroomSession = isLightroomSession
         self.isRaw = isRaw
+        self.catalogOrientation = orientation
         self.info = ImageInfo.read(from: fileURL)
         self.pipeline = RenderPipeline(session: self, allowLightroom: !catalogOnly, orientation: orientation)
     }
@@ -443,6 +445,11 @@ final class PhotoSession {
     }
 
     var subtitle: String {
+        if let activity { return activity.title }
+        if renderStatus == .developing && original == nil { return isRaw ? "Developing RAW…" : "Opening photo…" }
+        if isCropping { return "Crop & Straighten" }
+        if isPeekingOriginal { return "Original" }
+        if isSplitComparing { return "Original  |  " + (film?.shortName ?? "Edited") }
         guard let film else { return postDevelop.presetName ?? "No Film" }
         if film.isSlide { return film.displayName }
         return "\(film.displayName) on \(paper?.shortName ?? "paper")"

@@ -8,7 +8,8 @@ struct LibraryWindow: View {
     @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
-        Group {
+        // Keep scene tasks and close handling on one view across browse/edit transitions.
+        ZStack {
             if let session = library.session {
                 PhotoWindow(session: session).id(ObjectIdentifier(session))
                     .toolbar {
@@ -55,7 +56,11 @@ struct LibraryWindow: View {
             }
         }
         .task { library.presets = await Task.detached(priority: .utility) { LightroomPreset.library() }.value }
-        .onDisappear { library.back() }
+        .onDisappear {
+            library.preview = nil
+            library.undoManager?.removeAllActions(withTarget: library)
+            library.back()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in library.session?.flushCatalog() }
         .alert("Catalog", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button("OK") { library.error = nil }
@@ -113,8 +118,9 @@ private struct LibraryBrowser: View {
     @Bindable var library: PhotoLibrary
     @AppStorage("catalog.thumbnailSize") private var size = 190.0
     @FocusState private var focused: Bool
+    @FocusState private var searching: Bool
+    @Environment(\.undoManager) private var undoManager
     @AppStorage("catalog.showFilenames") private var filenames = false
-    @State private var columns = 1
 
     var body: some View {
         NavigationSplitView {
@@ -122,7 +128,19 @@ private struct LibraryBrowser: View {
                 .navigationTitle("Catalog")
         } detail: {
             VStack(spacing: 0) {
-                if library.tiles.isEmpty { empty } else { grid }
+                if library.tiles.isEmpty {
+                    empty
+                } else {
+                    grid
+                        .opacity(library.preview == nil ? 1 : 0)
+                        .allowsHitTesting(library.preview == nil)
+                        .accessibilityHidden(library.preview != nil)
+                        .overlay {
+                            if let photo = library.preview {
+                                CatalogPreview(library: library, photo: photo)
+                            }
+                        }
+                }
                 if !library.tiles.isEmpty || library.exportTask != nil {
                     Divider()
                     footer
@@ -133,6 +151,10 @@ private struct LibraryBrowser: View {
                 "\(library.selection.count.formatted()) of \(library.tiles.count.formatted()) selected")
         }
         .searchable(text: $library.search, prompt: "Filename or folder")
+        .searchFocused($searching)
+        .onChange(of: searching) { _, value in library.typing = value }
+        .onChange(of: undoManager, initial: true) { _, manager in library.undoManager = manager }
+        .onDisappear { library.typing = false }
         .toolbar {
             ToolbarItem(placement: .navigation) {
                 Button("Import", systemImage: "square.and.arrow.down") { library.choose(lightroom: false) }
@@ -153,7 +175,7 @@ private struct LibraryBrowser: View {
                     Toggle("Expand All Stacks and Pairs", isOn: $library.expandAll)
                     Divider()
                     Button("Select All Visible") { selectAll() }
-                    Button("Deselect All") { library.selection.removeAll() }
+                    Button("Deselect All") { library.deselect() }
                 } label: { Label("View", systemImage: "line.3.horizontal.decrease.circle") }
                 .help("Filter and select photos")
                 Menu { batchMenu(library.selected, includeFiles: false) } label: { Label("Apply", systemImage: "slider.horizontal.3") }
@@ -186,85 +208,106 @@ private struct LibraryBrowser: View {
     private var grid: some View {
         ScrollViewReader { reader in
             GeometryReader { geometry in
-                let width = geometry.size.width - 2 * Space.m
-                let count = max(1, Int((width + Space.xs) / (size + Space.xs)))
-                let edge = max(1, (width - CGFloat(count - 1) * Space.xs) / CGFloat(count))
+                let width = max(1, geometry.size.width - 2 * Space.m)
                 ScrollView {
-                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Space.xs), count: count),
-                              spacing: Space.xs, pinnedViews: [.sectionHeaders]) {
-                        ForEach(library.days) { day in
+                    LazyVStack(alignment: .leading, spacing: Space.xs, pinnedViews: .sectionHeaders) {
+                        ForEach(library.layout.sections) { section in
                             Section {
-                                ForEach(day.tiles) { tile in
-                                    cell(tile, width: edge)
+                                ForEach(section.rows) { row in
+                                    HStack(alignment: .top, spacing: Space.xs) {
+                                        ForEach(row.items) { item in
+                                            cell(item.tile, width: item.width, height: row.height)
+                                        }
+                                    }
+                                    .id(row.id)
                                 }
                             } header: {
-                                HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
-                                    Text(day.title).font(.title3.weight(.semibold))
-                                    Text(day.tiles.count.formatted()).foregroundStyle(.secondary).monospacedDigit()
-                                    Spacer()
-                                    Button(day.tiles.allSatisfy { library.selection.contains($0.id) } ? "Deselect" : "Select") {
-                                        library.selectDay(day)
-                                    }.buttonStyle(.borderless).help("Toggle selection for this day")
-                                }
-                                .padding(.vertical, Space.s)
-                                .background(Color.canvas)
-                                .id("day-" + day.id)
+                                dayHeader(section.day).id("day-" + section.day.id)
                             }
                         }
                     }
                     .padding(.horizontal, Space.m)
                     .padding(.bottom, Space.m)
                 }
-                .onChange(of: count, initial: true) { _, value in columns = value }
+                .onChange(of: CGSize(width: width, height: size), initial: true) { _, value in
+                    library.resizeGrid(width: value.width, target: value.height)
+                }
             }
             .background(Color.canvas)
             .focusable().focused($focused).focusEffectDisabled()
             .onAppear {
-                focused = true
-                if let id = library.current { reader.scrollTo(id, anchor: .center) }
+                if !searching { focused = true }
+                if let id = library.current, let row = library.layout.rowID(for: id) {
+                    reader.scrollTo(row, anchor: .center)
+                }
+            }
+            .onChange(of: library.preview?.id) { old, new in
+                if old != nil, new == nil {
+                    focused = !searching
+                    if let id = library.selectionCursor, let row = library.layout.rowID(for: id) { reader.scrollTo(row) }
+                }
             }
             .onChange(of: library.dayFilter) { _, _ in
                 if let id = library.days.first?.id { reader.scrollTo("day-" + id, anchor: .top) }
             }
             .onKeyPress(.return) { editSelected(); return .handled }
-            .onKeyPress(.escape) { library.selection.removeAll(); return .handled }
+            .onKeyPress(.escape) { library.deselect(); return .handled }
             .onKeyPress(keys: ["a"]) { key in
                 guard key.modifiers.contains(.command) else { return .ignored }
                 selectAll()
                 return .handled
             }
             .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { key in
-                let offset = key.key == .leftArrow ? -1 : key.key == .rightArrow ? 1 : key.key == .upArrow ? -columns : columns
-                let next = library.neighbor(offset: offset, columns: columns)
-                guard let next else { return .ignored }
+                let dx = key.key == .leftArrow ? -1 : key.key == .rightArrow ? 1 : 0
+                let dy = key.key == .upArrow ? -1 : key.key == .downArrow ? 1 : 0
+                let cursor = library.selectionCursor ?? library.anchor
+                let next = cursor.map { library.layout.neighbor(of: $0, horizontal: dx, vertical: dy) } ?? library.tiles.first?.id
+                guard let next else { return .handled }
                 library.select(next, flags: key.modifiers.contains(.shift) ? [.shift] : [])
-                reader.scrollTo(next, anchor: .center)
+                if let row = library.layout.rowID(for: next) { reader.scrollTo(row) }
                 return .handled
             }
         }
     }
 
-    private func cell(_ tile: LibraryTile, width: CGFloat) -> some View {
+    private func dayHeader(_ day: CatalogDay) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
+            Text(day.title).font(.title3.weight(.semibold))
+            Text(day.tiles.count == 1 ? "1 photo" : "\(day.tiles.count.formatted()) photos").font(.callout).foregroundStyle(.secondary).monospacedDigit()
+            Spacer()
+            Button(day.tiles.allSatisfy { library.selection.contains($0.id) } ? "Deselect" : "Select") {
+                library.selectDay(day)
+                focused = true
+            }.buttonStyle(.borderless).help("Toggle selection for this day")
+        }
+        .padding(.top, Space.m)
+        .padding(.bottom, Space.xs)
+        .background(Color.canvas)
+    }
+
+    private func cell(_ tile: LibraryTile, width: CGFloat, height: CGFloat) -> some View {
         let selected = library.selection.contains(tile.id)
-        return LibraryCell(tile: tile, size: width, selected: selected, filenames: filenames,
+        return LibraryCell(tile: tile, width: width, height: height, selected: selected, filenames: filenames,
                            edits: library.data.recipes[tile.photo.recipe] ?? .original) {
             library.toggle(tile.group)
         }
-        .id(tile.id)
         .onTapGesture {
             focused = true
             library.select(tile.id, flags: NSEvent.modifierFlags)
         }
-        .simultaneousGesture(TapGesture(count: 2).onEnded { library.edit(tile.photo) })
+        .simultaneousGesture(TapGesture(count: 2).onEnded {
+            if NSEvent.modifierFlags.intersection([.shift, .command]).isEmpty { library.edit(tile.photo) }
+        })
         .contextMenu {
             let targets = selected ? library.selected : [tile.photo]
-            Button("Edit", systemImage: "pencil") { library.edit(tile.photo) }
+            Button("Preview", systemImage: "eye") { library.select(tile.id, flags: []); library.preview = tile.photo }
+            Button("Edit", systemImage: "pencil") { library.edit(tile.photo) }.disabled(library.busy)
             Button("Export…", systemImage: "square.and.arrow.up") { library.export(targets) }
-                .disabled(library.exportTask != nil)
+                .disabled(library.busy || library.exportTask != nil)
             Button("Show in Finder", systemImage: "folder") { library.reveal(targets) }
             if tile.count > 1 { Button("Expand or Collapse Group") { library.toggle(tile.group) } }
             Divider()
-            batchMenu(targets)
+            batchMenu(targets).disabled(library.busy)
         }
         .accessibilityAction { library.edit(tile.photo) }
     }
@@ -337,13 +380,23 @@ private struct LibraryBrowser: View {
                 Text("Exporting \(library.progress) of \(library.total)").monospacedDigit()
                 Button("Cancel") { task.cancel() }
             } else {
-                if let photo = library.focusedPhoto {
+                if let photo = library.preview ?? library.focusedPhoto {
                     Text(photo.name).lineLimit(1).truncationMode(.middle)
                     Text(photo.folder).lineLimit(1).truncationMode(.head).foregroundStyle(.secondary)
-                } else { Text(library.status).foregroundStyle(.secondary) }
+                } else if !library.status.isEmpty {
+                    Text(library.status).foregroundStyle(.secondary)
+                } else {
+                    if library.editedOnly || library.minimumRating > 0 {
+                        Button("Clear Filters") { library.clearFilters() }.buttonStyle(.borderless)
+                    }
+                }
             }
             Spacer()
-            if !library.tiles.isEmpty {
+            if library.preview != nil {
+                Button("Back to Grid", systemImage: "square.grid.2x2") { library.preview = nil }
+                    .help("Back to grid (Space)")
+
+            } else if !library.tiles.isEmpty {
                 Image(systemName: "square.grid.3x3")
                 Slider(value: $size, in: 145...340).frame(width: 130).accessibilityLabel("Thumbnail size")
                 Image(systemName: "square.grid.2x2")
@@ -394,13 +447,14 @@ actor LibraryThumbnails {
     }
 }
 
-private extension LibraryPhoto {
-    var previewKey: String { "\(path)|\(orientation)|\(recipe)" }
+extension LibraryPhoto {
+    var previewKey: String { "\(path)|\(orientation)|\(previewRevision)|\(edited)" }
 }
 
 private struct LibraryCell: View {
     let tile: LibraryTile
-    let size: CGFloat
+    let width: CGFloat
+    let height: CGFloat
     let selected: Bool
     let filenames: Bool
     let edits: Adjustments
@@ -411,49 +465,54 @@ private struct LibraryCell: View {
 
     var body: some View {
         let photo = tile.photo
-        let shape = RoundedRectangle(cornerRadius: Radius.medium, style: .continuous)
-        VStack(spacing: Space.xs) {
+        let shape = RoundedRectangle(cornerRadius: Radius.tile, style: .continuous)
+        VStack(spacing: Space.xxs) {
             ZStack {
                 if let preview {
                     Image(decorative: preview, scale: 1).resizable().interpolation(.high).scaledToFit()
-                        .clipShape(RoundedRectangle(cornerRadius: Radius.tile, style: .continuous))
                 } else if unavailable {
-                    Label("Unavailable", systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
-                } else {
-                    Color.thumbnailPlaceholder.clipShape(RoundedRectangle(cornerRadius: Radius.tile))
+                    Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
+                        .help("Original unavailable")
+                } else { Color.thumbnailPlaceholder }
+            }
+            .frame(width: width, height: height)
+            .clipShape(shape)
+            .overlay {
+                if selected || hovered {
+                    RoundedRectangle(cornerRadius: Radius.tile + Size.selectionGap, style: .continuous)
+                        .strokeBorder(selected ? Color.selection : Color.secondary, lineWidth: selected ? Size.selectionRing : 1)
+                        .padding(-Size.selectionGap - 1)
                 }
             }
-            .frame(maxWidth: .infinity).frame(height: (size - Space.m) * 0.76)
-            HStack(spacing: Space.xs) {
-                if tile.count > 1 {
-                    Button(action: toggle) {
-                        HStack(spacing: Space.xxs) {
-                            Image(systemName: tile.member ? "arrow.turn.down.right" : "square.stack")
-                            if !tile.member { Text(tile.paired && tile.count == 2 ? "RAW + JPG" : String(tile.count)) }
-                        }
-                    }.buttonStyle(.borderless).help("Expand or collapse related photos")
+            if filenames || tile.count > 1 || photo.edited || !photo.copy.isEmpty || unavailable {
+                HStack(spacing: Space.xxs) {
+                    if tile.count > 1 {
+                        Button(action: toggle) {
+                            HStack(spacing: Space.xxs) {
+                                Image(systemName: tile.member ? "arrow.turn.down.right" : "square.stack")
+                                if !tile.member {
+                                    Text(tile.paired && tile.count == 2 && width > 88 ? "RAW + JPG" : String(tile.count))
+                                }
+                            }
+                        }.buttonStyle(.borderless).help("Expand or collapse related photos")
+                    }
+                    if filenames || !photo.copy.isEmpty || unavailable {
+                        Text(photo.copy.isEmpty ? photo.name : photo.copy).lineLimit(1).truncationMode(.middle)
+                    }
+                    Spacer(minLength: 0)
+                    if photo.edited { Image(systemName: "slider.horizontal.3").accessibilityLabel("Edited") }
                 }
-                if filenames || !photo.copy.isEmpty {
-                    Text(photo.copy.isEmpty ? photo.name : photo.copy).lineLimit(1).truncationMode(.middle)
-                } else if !tile.paired || tile.count > 2 {
-                    Text(photo.ext.uppercased())
-                }
-                Spacer(minLength: 0)
-                if photo.edited { Image(systemName: "slider.horizontal.3").accessibilityLabel("Edited") }
-                if !filenames && tile.capture.count >= 16 {
-                    Text(String(tile.capture.dropFirst(11).prefix(5))).monospacedDigit()
-                }
+                .font(.caption)
+                .foregroundStyle(selected ? .primary : .secondary)
+                .frame(height: Space.m)
             }
-            .font(.caption).foregroundStyle(selected ? .primary : .secondary).frame(height: 14)
         }
-        .padding(Space.xs)
-        .background(selected ? Color.selection.opacity(0.15) : hovered ? Color.controlHover : Color.support, in: shape)
-        .overlay(shape.strokeBorder(selected ? Color.selection : .clear, lineWidth: Size.selectionRing))
-        .contentShape(shape)
+        .frame(width: width)
+        .contentShape(Rectangle())
         .onHover { hovered = $0 }
         .accessibilityLabel(photo.name)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(photo.path)
+        .help(unavailable ? "Original unavailable — " + photo.path : photo.path)
         .task(id: photo.previewKey) {
             let image = await LibraryThumbnails.shared.image(photo, edits: edits)
             guard !Task.isCancelled else { return }

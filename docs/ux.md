@@ -116,7 +116,10 @@ The date sidebar follows the capture day recorded at the camera. A Lightroom sta
 | Shift-click or Shift-arrow | Extend selection |
 | ⌘-click | Toggle a photo in the selection |
 | ⌘A / ⌘D | Select all visible photos / deselect |
-| Return | Open the selected photo |
+| Space | Preview the selected photo or return to the grid |
+| Left / Right in preview | Preview the previous or next photo |
+| Return | Open the selected photo for editing |
+| ⌘Z / ⇧⌘Z | Undo or redo a batch adjustment while browsing |
 | ⇧⌘G in the editor | Return to the catalog |
 | ⇧⌘C / ⇧⌘V | Copy / paste adjustments |
 | ⌘G / ⇧⌘G | Group / unstack local photos |

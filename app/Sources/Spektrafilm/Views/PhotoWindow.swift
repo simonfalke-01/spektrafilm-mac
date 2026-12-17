@@ -9,6 +9,7 @@ struct PhotoWindow: View {
     @AppStorage("panelWidth") private var savedPanelWidth: Double = Double(Size.panelWidth)
     @State private var livePanelWidth: CGFloat?
     @State private var looksStore = LooksStore.shared
+    @State private var showRenderDetails = false
 
     private var activePanelWidth: CGFloat {
         min(max(livePanelWidth ?? CGFloat(savedPanelWidth), Size.panelMinWidth), Size.panelMaxWidth)
@@ -50,6 +51,23 @@ struct PhotoWindow: View {
             }
         }
         .toolbar {
+            if let issue = session.engineError ?? session.lightroomNotice {
+                ToolbarItem(placement: .status) {
+                    Button(session.engineError == nil ? "Lightroom connection" : "Render error",
+                           systemImage: session.engineError == nil ? "info.circle" : "exclamationmark.triangle") {
+                        showRenderDetails = true
+                    }
+                    .help(issue)
+                    .popover(isPresented: $showRenderDetails) {
+                        VStack(alignment: .leading, spacing: Space.m) {
+                            Text(issue).textSelection(.enabled)
+                            if session.engineError != nil {
+                                Button("Retry") { showRenderDetails = false; session.startRendering() }
+                            }
+                        }.padding(Space.m).frame(width: 304, alignment: .leading)
+                    }
+                }
+            }
             ToolbarItem {
                 Menu {
                     Button("Zoom In") { session.zoom(.zoomIn) }
@@ -115,7 +133,10 @@ struct PhotoWindow: View {
             // Quick looks & photo actions
             ToolbarItemGroup {
                 Menu {
-                    Button("No Film") { session.removeFilm() }.disabled(!session.hasFilm)
+                    Button { session.removeFilm() } label: {
+                        if session.hasFilm { Text("No Film") }
+                        else { Label("No Film", systemImage: "checkmark") }
+                    }.disabled(!session.hasFilm)
                     Divider()
                     if looksStore.looks.isEmpty {
                         Text("No Saved Looks")
@@ -134,6 +155,7 @@ struct PhotoWindow: View {
                     }
                     Divider()
                     Button("Save Look…") {
+                        if session.isCropping { session.commitCrop() }
                         session.tool = .looks
                         session.showsPanel = true
                         session.isNamingLook = true

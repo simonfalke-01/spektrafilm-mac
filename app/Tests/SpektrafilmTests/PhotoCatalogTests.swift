@@ -173,7 +173,8 @@ import ImageIO
     #expect(library.years.first?.count == 2)
     #expect(library.tiles.map(\.id) == ["new", "tif"])
     library.select("new", flags: [])
-    #expect(library.neighbor(offset: 4, columns: 4) == "tif")
+    library.resizeGrid(width: 800, target: 160)
+    #expect(library.layout.neighbor(of: "new", horizontal: 0, vertical: 1) == "tif")
     library.dayFilter = "2026-11"
     #expect(library.selection.isEmpty)
     #expect(library.tiles.first?.count == 3)
@@ -230,4 +231,71 @@ import ImageIO
     let first = try #require(cool.dataProvider?.data) as Data
     let second = try #require(warm.dataProvider?.data) as Data
     #expect(first != second)
+}
+
+@Test func contactSheetPreservesAspectAndNavigation() throws {
+    let ratios = [1.5, 0.67, 1.5, 0.8, 1.5, 0.66, 0.66, 2.6, 0.5, 1.0, 0.7, 1.7]
+    let tiles = ratios.enumerated().map { i, aspect in
+        LibraryTile(photo: LibraryPhoto(id: String(i), source: "", path: "image-\(i).jpg"), aspect: aspect)
+    }
+    let days = [CatalogDay(id: "2026-11-18", tiles: tiles)]
+    for width in [480.0, 872, 1400] {
+        let layout = CatalogLayout(days: days, width: width, target: 180)
+        let items = layout.rows.flatMap(\.items)
+        #expect(items.map(\.id) == tiles.map(\.id))
+        for row in layout.rows {
+            let total = row.items.reduce(0.0) { $0 + $1.width } + Space.xs * CGFloat(row.items.count-1)
+            #expect(total <= width + 0.01)
+            for item in row.items {
+                #expect(abs(item.width / row.height - item.tile.aspect) < 0.0001)
+                #expect(layout.rowID(for: item.id) == row.id)
+            }
+        }
+        for (a,b) in zip(items, items.dropFirst()) {
+            #expect(layout.neighbor(of: a.id, horizontal: 1, vertical: 0) == b.id)
+            #expect(layout.neighbor(of: b.id, horizontal: -1, vertical: 0) == a.id)
+        }
+    }
+}
+
+@Test func batchHistoryRestoresDifferentOriginalSettings() async throws {
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let store = PhotoCatalogStore(location: dir.appending(path: "catalog.sqlite"))
+    let inputs = ["one.tif", "two.tif"].map { dir.appending(path: $0) }
+    for file in inputs { try Data("fixture".utf8).write(to: file) }
+    try await store.add(inputs, initial: .original)
+    let id = try #require(try await store.snapshot().photos.first?.id)
+    var cropped = Adjustments.original
+    cropped.source.quarterTurns = 1
+    try store.save(cropped, id: id)
+    let first = try await store.snapshot()
+    let batch = try await store.apply(.look(BuiltInLooks.look), to: first.photos, recipes: first.recipes)
+    let changed = try await store.snapshot()
+    #expect(changed.photos.allSatisfy { changed.recipes[$0.recipe]?.look == BuiltInLooks.look.look })
+    try await store.write(batch, undo: true)
+    let restored = try await store.snapshot()
+    for photo in restored.photos {
+        #expect(restored.recipes[photo.recipe] == (photo.id == id ? cropped : .original))
+        #expect(photo.edited == (photo.id == id))
+    }
+    try await store.write(batch, undo: false)
+    let redone = try await store.snapshot()
+    for photo in redone.photos {
+        #expect(redone.recipes[photo.recipe]?.look == BuiltInLooks.look.look)
+        #expect(redone.recipes[photo.recipe]?.source.quarterTurns == (photo.id == id ? 1 : 0))
+    }
+}
+
+@MainActor @Test func lightroomEditInTargetsTheSuppliedTIFF() throws {
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let tiff = dir.appending(path: "DSC_0034-Edit-2.tif")
+    let ordinary = dir.appending(path: "DSC_0034.tif")
+    let roundTrip = PhotoDocument.makeSession(file: tiff)
+    #expect(roundTrip.isLightroomSession && roundTrip.lightroomTarget == tiff)
+    #expect(!roundTrip.isCatalogPhoto)
+    #expect(PhotoDocument.makeSession(file: ordinary).lightroomTarget == nil)
 }

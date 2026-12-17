@@ -14,7 +14,10 @@ struct SpektrafilmApp: App {
         .windowBackgroundDragBehavior(.enabled)
         .defaultLaunchBehavior(.presented)
         .restorationBehavior(.disabled)
-        .commands { AppCommands(library: library); CatalogCommands() }
+        .commands {
+            AppCommands(library: library)
+            CatalogCommands()
+        }
 
 
         // One window per photo, identified by the file it was opened with. Each window owns its
@@ -178,8 +181,10 @@ struct AppCommands: Commands {
             Divider()
             Button("Rotate Left") { session?.rotate(clockwise: false) }
                 .keyboardShortcut("[")
+                .disabled(session == nil)
             Button("Rotate Right") { session?.rotate(clockwise: true) }
                 .keyboardShortcut("]")
+                .disabled(session == nil)
             Button("Flip Horizontally") {
                 session?.flipHorizontal()
             }
@@ -210,8 +215,10 @@ struct AppCommands: Commands {
                 .disabled(session?.hasFilm != true)
             Button("Next Film") { step(film: 1) }
                 .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
+                .disabled(session == nil)
             Button("Previous Film") { step(film: -1) }
                 .keyboardShortcut(.leftArrow, modifiers: [.command, .option])
+                .disabled(session == nil)
             Button("Next Paper") { step(paper: 1) }
                 .keyboardShortcut(.downArrow, modifiers: [.command, .option])
                 .disabled(session?.printApplies != true)
@@ -220,17 +227,20 @@ struct AppCommands: Commands {
                 .disabled(session?.printApplies != true)
             Divider()
             Button("Save Look…") {
+                if let session, session.isCropping { session.commitCrop() }
                 session?.tool = .looks
                 session?.showsPanel = true
                 session?.isNamingLook = true
             }
             .keyboardShortcut("l", modifiers: [.command, .shift])
+                .disabled(session == nil)
             if !LooksStore.shared.looks.isEmpty {
                 Menu("Apply Look") {
                     ForEach(LooksStore.shared.looks) { saved in
                         Button(saved.name) { session?.apply(saved) }
                     }
                 }
+                .disabled(session == nil)
             }
         }
 
@@ -250,9 +260,13 @@ struct AppCommands: Commands {
 
         CommandGroup(after: .toolbar) {
             Button("Zoom In") { session?.zoom(.zoomIn) }.keyboardShortcut("=")
+                .disabled(session == nil)
             Button("Zoom Out") { session?.zoom(.zoomOut) }.keyboardShortcut("-")
+                .disabled(session == nil)
             Button("Zoom to Fit") { session?.zoom(.fit) }.keyboardShortcut("0")
+                .disabled(session == nil)
             Button("Actual Pixels") { session?.zoom(.actualPixels) }.keyboardShortcut("0", modifiers: [.command, .option])
+                .disabled(session == nil)
             Button("Switch Between Fit and Actual Pixels") {
                 if let session { session.zoom(session.isFitting ? .actualPixels : .fit) }
             }
@@ -261,19 +275,24 @@ struct AppCommands: Commands {
             Divider()
             Toggle("Split Comparison", isOn: binding(\.isSplitComparing, default: false))
                 .keyboardShortcut("c", modifiers: [.command, .option])
+                .disabled(session == nil || session?.isCropping == true)
             Divider()
             Toggle("Show Panel", isOn: binding(\.showsPanel, default: true))
                 .keyboardShortcut("i", modifiers: [.command, .option])
+                .disabled(session == nil)
             Toggle("Show Histogram", isOn: $showsHistogram)
                 .keyboardShortcut("h", modifiers: [.command, .shift])
+                .disabled(session == nil)
             Toggle("Show Clipping", isOn: binding(\.showsClipping, default: false))
                 .keyboardShortcut("j", modifiers: [.command, .option])
+                .disabled(session == nil || session?.isCropping == true)
             Toggle("Show Print Border", isOn: binding(\.showsPrintBorder, default: false))
                 .keyboardShortcut("b", modifiers: [.command, .shift])
                 .disabled(session?.printApplies != true)
             Picker("Surround", selection: binding(\.surround, default: .dark)) {
                 ForEach(Surround.allCases) { Text($0.label).tag($0) }
             }
+            .disabled(session == nil)
             Divider()
         }
     }
