@@ -27,7 +27,9 @@ import Testing
         try? FileManager.default.removeItem(at: file)
     }
     let store = LooksStore(fileURL: file, defaults: defaults)
-    let builtIn = try #require(store.defaultLook)
+    #expect(store.defaultLook == nil)
+    let builtIn = try #require(store.looks.first)
+    store.defaultLookID = builtIn.id
     #expect(builtIn.name == "Nice look 1")
     #expect(builtIn.look.film.stock == "kodak_portra_800")
     #expect(builtIn.look.post == BuiltInLooks.preset)

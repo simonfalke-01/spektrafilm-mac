@@ -1,3 +1,4 @@
+import CoreImage
 import Foundation
 import Testing
 import ImageIO
@@ -63,12 +64,13 @@ import ImageIO
     let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: dir) }
     let store = PhotoCatalogStore(location: dir.appending(path: "photos.sqlite"))
-    try await store.add([input], initial: Adjustments())
+    try await store.add([input], initial: .original)
     let data = try await store.snapshot()
     try await store.apply(.preset(BuiltInLooks.preset), to: data.photos, recipes: data.recipes)
     let edited = try await store.snapshot()
     let edits = try #require(edited.recipes.values.first)
     #expect(edits.look.post == BuiltInLooks.preset)
+    #expect(!edits.look.hasFilm)
     let existing = dir.appending(path: "source-film.tif")
     try Data("keep".utf8).write(to: existing)
     let renderer = NativeRenderer(allowLightroom: false)
@@ -110,4 +112,37 @@ import ImageIO
     #expect(folder() == pictures.path)
     try fm.createDirectory(at: lr, withIntermediateDirectories: true)
     #expect(folder() == lr.path)
+}
+
+@MainActor @Test func noFilmPreservesPostAndSource() throws {
+    let resources = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: resources.appending(path: "Resources/catalog.json")))
+    let photo = PhotoSession(catalog: catalog, fileURL: URL(fileURLWithPath: "/nonexistent.tif"),
+                             isLightroomSession: false, isRaw: false, catalogOnly: true)
+    var changes = [Adjustments]()
+    photo.startCatalog(.original) { changes.append($0) }
+    #expect(!photo.hasFilm && !photo.postDevelop.isActive)
+    #expect(!photo.allows(.print) && !photo.allows(.scan) && !photo.allows(.science))
+    #expect(photo.allows(.develop) && photo.allows(.film) && photo.allows(.looks))
+    photo.flushCatalog()
+    #expect(changes.isEmpty)
+    photo.postDevelop = BuiltInLooks.preset
+    photo.sourceSettings.quarterTurns = 1
+    photo.selectFilm("kodak_portra_800")
+    #expect(photo.hasFilm && photo.allows(.print))
+    photo.removeFilm()
+    #expect(photo.postDevelop == BuiltInLooks.preset && photo.sourceSettings.quarterTurns == 1)
+    #expect(!photo.hasFilm)
+    #expect(changes.last == photo.adjustments)
+    let first = try #require(changes.first)
+    #expect(LibraryChange.noFilm.applying(to: first) == photo.adjustments)
+}
+
+@Test func catalogOrientationReplacesEmbeddedTurn() {
+    #expect(CatalogMetadata.orientation("DA") == .left)
+    let horizontal = CIImage(color: .white).cropped(to: CGRect(x: 0, y: 0, width: 8, height: 4))
+    let vertical = CatalogMetadata.oriented(horizontal, from: .up, to: .left)
+    #expect(vertical.extent.size == CGSize(width: 4, height: 8))
+    #expect(CatalogMetadata.oriented(vertical, from: .left, to: .left).extent.size == vertical.extent.size)
+    #expect(CatalogMetadata.oriented(vertical, from: .left, to: .up).extent.size == horizontal.extent.size)
 }

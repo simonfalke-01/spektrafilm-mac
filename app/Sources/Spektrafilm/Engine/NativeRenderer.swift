@@ -69,6 +69,7 @@ actor NativeRenderer {
     private func selected(_ look: Look) throws -> FilmPipeline {
         if engine == nil { engine = try FilmPipeline() }
         let pipe = engine!
+        guard look.hasFilm else { return pipe }
         let key = [look.film.stock,look.print.paper,look.film.channelOrder.rawValue,look.print.channelOrder.rawValue]
         if key != selection {
             let names = try Profile.stocks()
@@ -87,9 +88,42 @@ actor NativeRenderer {
         return pipe
     }
 
+    private var balanceFilter: CIRAWFilter?
+    func whiteBalancePreview(_ url: URL, source: SourceSettings, look: Look) throws -> CGImage {
+        try Task.checkCancellation()
+        guard let raw = balanceFilter ?? CIRAWFilter(imageURL: url) else { throw PipelineError.invalid("Unsupported RAW image") }
+        if balanceFilter == nil {
+            raw.isDraftModeEnabled = true
+            raw.scaleFactor = min(1, 1280 / Float(max(raw.nativeSize.width, raw.nativeSize.height)))
+            if raw.isLensCorrectionSupported { raw.isLensCorrectionEnabled = false }
+            if look.hasFilm {
+                raw.boostAmount = 0
+                raw.shadowBias = 0
+                raw.baselineExposure = 0
+                raw.isGamutMappingEnabled = false
+                if raw.isLocalToneMapSupported { raw.localToneMapAmount = 0 }
+            }
+            balanceFilter = raw
+        }
+        raw.neutralTemperature = Float(source.temperature)
+        raw.neutralTint = Float((source.tint - 1) * 100)
+        guard var image = raw.outputImage else { throw PipelineError.invalid("RAW preview unavailable") }
+        let pipe = try selected(look)
+        if source.lens.enabled, let cachedLens {
+            image = try NativeLens.correct(image, info: cachedLens, settings: source.lens, gpu: pipe.gpu)
+        }
+        image = source.framed(CatalogMetadata.oriented(image, from: raw.orientation, to: CatalogMetadata.orientation(catalogOrientation)))
+        if !look.hasFilm, !look.post.isActive,
+           let frame = ciContext.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: ColorSpaceOption.displayP3.space) { return frame }
+        let p = try parameters(look, pipe, source: source, exact: false, preview: true, output: look.post.isActive ? .proPhoto : .displayP3)
+        let scanned = try pipe.process(RGBImage(rendering: image), parameters: p, fast: true, digested: true)
+        return try pipe.picture(finishPost(scanned, settings: look.post, output: .displayP3, linear: false, pipeline: pipe, draft: true))
+    }
+
     func open(_ url: URL, source: SourceSettings, orientation: String? = nil) throws -> OpenedSource {
         try Task.checkCancellation()
         let pipe = try selected(Look())
+        balanceFilter = nil
         let lens = url.isRawImage ? NativeLens.info(url) : nil
         let code = orientation ?? catalogOrientation
         let target = CatalogMetadata.orientation(code)
@@ -244,6 +278,14 @@ actor NativeRenderer {
         return .unavailable
     }
 
+    // Film needs a scene-linear RAW. No Film starts from the same camera development as Original.
+    private func originalInput(_ source: SourceSettings, pass: Pass) throws -> RGBImage {
+        guard let decodedDisplay else { throw PipelineError.invalid("Open a photo first.") }
+        let image = source.framed(decodedDisplay)
+        let edge = pass == .live ? 1280 : 2560
+        return RGBImage(rendering: pass == .actualPixels ? image : RGBImage.scaledDown(image, maxPixels: edge))
+    }
+
     func render(_ look: Look, source: SourceSettings? = nil, pass: Pass, exact: Bool) throws -> CGImage {
         try Task.checkCancellation()
         let activeSource = source ?? settings ?? SourceSettings()
@@ -257,11 +299,31 @@ actor NativeRenderer {
             return frame
         }
         let pipe = try selected(look)
-        let input: RGBImage? = switch pass {
-        case .live: preview
-        case .full: settled ?? full
-        case .actualPixels: try ensureFull(pipe: pipe, source: activeSource)
-        case .thumbnail: small
+        let input: RGBImage?
+        if !look.hasFilm {
+            if !look.post.isActive, let decodedDisplay {
+                let image = activeSource.framed(decodedDisplay)
+                let display = pass == .actualPixels ? image : RGBImage.scaledDown(image, maxPixels: 2560)
+                guard let cg = ciContext.createCGImage(display, from: display.extent, format: pass == .live ? .RGBA8 : .RGBA16,
+                                                       colorSpace: ColorSpaceOption.displayP3.space) else {
+                    throw PipelineError.invalid("Could not display the original photo.")
+                }
+                return cg
+            }
+            // Cached post scans already contain the display-referred source.
+            let cache = pass == .actualPixels ? postActualCache : (pass == .live ? postPreview : postFullCache)
+            if let cache, cache.key == PostPreviewKey(look: look, source: activeSource, exact: exact) {
+                input = cache.image
+            } else {
+                input = try originalInput(activeSource, pass: pass)
+            }
+        } else {
+            input = switch pass {
+            case .live: preview
+            case .full: settled ?? full
+            case .actualPixels: try ensureFull(pipe: pipe, source: activeSource)
+            case .thumbnail: small
+            }
         }
         guard let input else { throw PipelineError.invalid("Open a photo first.") }
         let quick = pass == .live || pass == .thumbnail
@@ -348,7 +410,8 @@ actor NativeRenderer {
     func submitLightroomFull(_ look: Look, source: SourceSettings? = nil, exact: Bool) throws -> LightroomPostRenderer.PendingJob {
         try Task.checkCancellation()
         let pipe = try selected(look)
-        guard let target = settled ?? full else { throw PipelineError.invalid("Open a photo first.") }
+        let input = look.hasFilm ? (settled ?? full) : try originalInput(source ?? settings ?? SourceSettings(), pass: .full)
+        guard let target = input else { throw PipelineError.invalid("Open a photo first.") }
         let p = try parameters(look, pipe, source: source, exact: exact, preview: false, output: .proPhoto)
         let key = PostPreviewKey(look: look, source: source ?? settings ?? SourceSettings(), exact: exact)
         let scanned: RGBImage
@@ -393,10 +456,12 @@ actor NativeRenderer {
     func renderUncroppedPreview(_ look: Look, source: SourceSettings, exact: Bool) throws -> CGImage {
         try Task.checkCancellation()
         let pipe = try selected(look)
-        guard let uncroppedProxy else { throw PipelineError.invalid("Open a photo first.") }
+
         var uncroppedSource = source
         uncroppedSource.transform = SourceSettings.Transform()
         uncroppedSource.quarterTurns = 0
+        let input = look.hasFilm ? self.uncroppedProxy : try originalInput(uncroppedSource, pass: .full)
+        guard let uncroppedProxy = input else { throw PipelineError.invalid("Open a photo first.") }
         var p = try look.parameters(for: pipe, exact: exact, preview: false,
                                     output: look.post.isActive ? .proPhoto : .displayP3,
                                     linear: false, source: uncroppedSource)
@@ -493,17 +558,24 @@ actor NativeRenderer {
         if openedURL != input || settings != edits.source || openedOrientation != (orientation ?? catalogOrientation) {
             _ = try open(input, source: edits.source, orientation: orientation)
         }
-        if full == nil, let decodedLinear {
-            full = RGBImage(rendering: edits.source.framed(decodedLinear))
-        }
-        guard let full else { throw PipelineError.invalid("Missing full-resolution source") }
         let look = edits.look, pipe = try selected(look)
+        let full: RGBImage
+        if !look.hasFilm {
+            full = try originalInput(edits.source, pass: .actualPixels)
+        } else if let cached = self.full {
+            full = cached
+        } else if let decodedLinear {
+            full = RGBImage(rendering: edits.source.framed(decodedLinear))
+            self.full = full
+        } else {
+            throw PipelineError.invalid("Missing full-resolution source")
+        }
         pipe.gpu.heap = pipe.gpu.reservedMemory(width: full.width, height: full.height, keeping: pipe.gpu.heap)
         let isLinear = format == .exr || (format.supportsLinear && linear)
         let post = look.post
         var p = try parameters(look, pipe, source: edits.source, exact: exact,
                                output: post.isActive ? .proPhoto : space, linear: !post.isActive && isLinear)
-        p.io.upscaleFactor = look.scan.resolution.rawValue
+        p.io.upscaleFactor = look.hasFilm ? look.scan.resolution.rawValue : 1
         let scanned = try pipe.process(full, parameters: p, digested: true)
         let pixels = try finishPost(scanned, settings: post, output: space, linear: isLinear, pipeline: pipe)
         try Task.checkCancellation()

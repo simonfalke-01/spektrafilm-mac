@@ -22,6 +22,7 @@ struct SpektrafilmApp: App {
         WindowGroup(for: URL.self) { $file in
             PhotoWindowRoot(file: $file)
         }
+        .handlesExternalEvents(matching: ["*"])
         .defaultSize(width: 1180, height: 760)
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
@@ -47,6 +48,7 @@ struct SpektrafilmApp: App {
 struct PhotoWindowRoot: View {
     @Binding var file: URL?
     @State private var session: PhotoSession?
+    @Environment(\.dismissWindow) private var dismissWindow
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -68,7 +70,10 @@ struct PhotoWindowRoot: View {
             open([url])
         }
         .onChange(of: file, initial: true) { _, url in
-            if session == nil, let url { session = PhotoDocument.makeSession(file: url) }
+            if session == nil, let url {
+                dismissWindow(id: "welcome")
+                session = PhotoDocument.makeSession(file: url)
+            }
         }
         .task {
             if file == nil, let launch = PhotoDocument.takeLaunchPhoto() { file = launch }
@@ -185,18 +190,20 @@ struct AppCommands: Commands {
             Picker("Source Input", selection: binding(\.sourceSettings.kind, default: .scene)) {
                 ForEach(SourceKind.allCases) { Text($0.label).tag($0) }
             }
-            .disabled(session == nil)
+            .disabled(session?.hasFilm != true)
             Divider()
             Button("Increase Film Exposure") { stepExposure(by: 1.0 / 6) }
                 .keyboardShortcut("=", modifiers: [.command, .option])
-                .disabled(session == nil)
+                .disabled(session?.hasFilm != true)
             Button("Decrease Film Exposure") { stepExposure(by: -1.0 / 6) }
                 .keyboardShortcut("-", modifiers: [.command, .option])
-                .disabled(session == nil)
+                .disabled(session?.hasFilm != true)
             Toggle("Auto Film Exposure", isOn: binding(\.cameraSettings.autoExposure, default: false))
                 .keyboardShortcut("a", modifiers: [.command, .option])
-                .disabled(session == nil)
+                .disabled(session?.hasFilm != true)
             Divider()
+            Button("No Film") { session?.removeFilm() }
+                .disabled(session?.hasFilm != true)
             Button("Next Film") { step(film: 1) }
                 .keyboardShortcut(.rightArrow, modifiers: [.command, .option])
             Button("Previous Film") { step(film: -1) }
@@ -233,6 +240,7 @@ struct AppCommands: Commands {
                     Label(tool.title, systemImage: tool.symbol)
                 }
                 .keyboardShortcut(tool.shortcut)
+                .disabled(session?.allows(tool) != true)
             }
         }
 
@@ -258,7 +266,7 @@ struct AppCommands: Commands {
                 .keyboardShortcut("j", modifiers: [.command, .option])
             Toggle("Show Print Border", isOn: binding(\.showsPrintBorder, default: false))
                 .keyboardShortcut("b", modifiers: [.command, .shift])
-                .disabled(session == nil)
+                .disabled(session?.printApplies != true)
             Picker("Surround", selection: binding(\.surround, default: .dark)) {
                 ForEach(Surround.allCases) { Text($0.label).tag($0) }
             }
@@ -286,9 +294,10 @@ struct AppCommands: Commands {
 
     private func step(film offset: Int) {
         guard let session else { return }
-        let order = StockFamily.allCases.flatMap { session.catalog.films(in: $0).map(\.id) }
+        let order = [FilmSettings.none] + StockFamily.allCases.flatMap { session.catalog.films(in: $0).map(\.id) }
         guard let index = order.firstIndex(of: session.adjustments.look.film.stock) else { return }
-        session.selectFilm(order[(index + offset + order.count) % order.count])
+        let id = order[(index + offset + order.count) % order.count]
+        if id == FilmSettings.none { session.removeFilm() } else { session.selectFilm(id) }
     }
 }
 
@@ -327,7 +336,7 @@ private struct GeneralSettings: View {
     var body: some View {
         Form {
             Section("Workspace") {
-                Picker("Default Look", selection: $looks.defaultLookID) {
+                Picker("Default Look for Open Photo", selection: $looks.defaultLookID) {
                     Text("None").tag(UUID?.none)
                     if !looks.looks.isEmpty { Divider() }
                     ForEach(looks.looks) { Text($0.name).tag(Optional($0.id)) }
@@ -549,7 +558,7 @@ enum PhotoDocument {
         }
         let session = PhotoSession(catalog:catalog, fileURL:url, isLightroomSession:lightroom, isRaw:url.isRawImage)
         session.lightroomTarget = lightroom ? file : nil
-        if let saved = LooksStore.shared.defaultLook { session.start(with: saved) }
+        session.start(with: LooksStore.shared.defaultLook)
         session.surround = Surround(rawValue: UserDefaults.standard.string(forKey:"defaultSurround") ?? "") ?? .dark
         return session
     }

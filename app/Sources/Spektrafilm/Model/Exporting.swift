@@ -209,7 +209,7 @@ extension PhotoSession {
     /// The exported image's size after framing and scan resolution.
     var exportPixelSize: String? {
         guard let size = original?.size else { return nil }
-        let factor = scanSettings.resolution.rawValue
+        let factor = hasFilm ? scanSettings.resolution.rawValue : 1
         let width = Int((size.width * factor).rounded())
         let height = Int((size.height * factor).rounded())
         return "\(width.formatted()) × \(height.formatted()) pixels"

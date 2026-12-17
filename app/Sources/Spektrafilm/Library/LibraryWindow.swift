@@ -252,6 +252,8 @@ private struct LibraryBrowser: View {
             ForEach(LooksStore.shared.looks) { look in Button(look.name) { library.apply(.look(look)) } }
         }
         Menu("Choose Film") {
+            Button("No Film") { library.apply(.noFilm) }
+            Divider()
             ForEach(StockFamily.allCases) { family in
                 Menu(family.label) {
                     ForEach(Catalog.bundled.films(in: family)) { film in
@@ -280,7 +282,7 @@ private struct LibraryBrowser: View {
         Button("Paste All Adjustments") {
             if let copy = library.copied { library.apply(.settings(copy)) }
         }.disabled(library.copied == nil)
-        Button("Reset to Default Look") { library.apply(.reset(library.initial)) }
+        Button("Reset All Adjustments") { library.apply(.reset(library.initial)) }
         Divider()
         if library.selected.allSatisfy({ $0.source.isEmpty }) {
             Button("Group into Stack") {

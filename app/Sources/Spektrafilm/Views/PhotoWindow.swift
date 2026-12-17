@@ -97,7 +97,7 @@ struct PhotoWindow: View {
                 .disabled(session.isCropping)
                 Menu {
                     Toggle("Show Histogram", isOn: $showsHistogram)
-                    Toggle("Show Print Border", isOn: $session.showsPrintBorder)
+                    Toggle("Show Print Border", isOn: $session.showsPrintBorder).disabled(!session.printApplies)
                     Divider()
                     Picker("Surround", selection: $session.surround) {
                         ForEach(Surround.allCases) { Text($0.label).tag($0) }
@@ -115,6 +115,8 @@ struct PhotoWindow: View {
             // Quick looks & photo actions
             ToolbarItemGroup {
                 Menu {
+                    Button("No Film") { session.removeFilm() }.disabled(!session.hasFilm)
+                    Divider()
                     if looksStore.looks.isEmpty {
                         Text("No Saved Looks")
                     } else {
@@ -153,11 +155,13 @@ struct PhotoWindow: View {
                     Picker("Source Input", selection: $session.sourceSettings.kind) {
                         ForEach(SourceKind.allCases) { Text($0.label).tag($0) }
                     }
+                    .disabled(!session.hasFilm)
                     Button("Color Science") {
                         if session.isCropping { session.commitCrop() }
                         withAnimation(Motion.detent) { session.tool = .science }
                         session.showsPanel = true
                     }
+                    .disabled(!session.hasFilm)
                     Divider()
                     Button("Reset \(session.tool.title)") { session.reset(tool: session.tool) }
                         .disabled(!session.canReset(tool: session.tool))

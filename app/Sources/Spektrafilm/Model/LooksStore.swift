@@ -76,7 +76,7 @@ final class LooksStore {
         if let stored = defaults.string(forKey: "defaultLookID") {
             defaultLookID = UUID(uuidString: stored)
         } else {
-            defaultLookID = BuiltInLooks.look.id
+            defaultLookID = nil
         }
     }
 

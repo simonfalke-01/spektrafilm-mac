@@ -228,6 +228,7 @@ struct LensInfo: Decodable, Sendable, Equatable {
 // MARK: - The look: everything portable between photos
 
 struct Look: Codable, Equatable, Sendable {
+    var hasFilm: Bool { film.stock != FilmSettings.none }
     var camera = CameraSettings()
     var film = FilmSettings()
     var print = PrintSettings()
@@ -291,6 +292,7 @@ struct BaseTuning: Codable, Equatable, Sendable {
 }
 
 struct FilmSettings: Codable, Equatable, Sendable {
+    static let none = "none"
     var stock = "kodak_portra_400"
     /// Always developed through the chemistry, as experimental does (identity at its defaults).
     var chemistry = Chemistry(on: true)
@@ -436,6 +438,12 @@ struct ScanSettings: Codable, Equatable, Sendable {
 struct Adjustments: Codable, Equatable, Sendable {
     var source = SourceSettings()
     var look = Look()
+
+    static let original: Adjustments = {
+        var edits = Adjustments()
+        edits.look.film.stock = FilmSettings.none
+        return edits
+    }()
 }
 
 extension SourceSettings.Transform {

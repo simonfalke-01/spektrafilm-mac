@@ -22,7 +22,7 @@ struct CanvasView: View {
                     }
                     Spacer()
                     if !session.isCropping && session.isSplitComparing && !session.isPeekingOriginal {
-                        Chip(text: session.film?.shortName ?? "")
+                        Chip(text: session.film?.shortName ?? "Edited")
                     }
                 }
                 .padding(Space.s)
@@ -56,7 +56,7 @@ private struct RenderStatusLabel: View {
             if session.postDevelop.isActive {
                 return !session.isCatalogPhoto && PostRenderMode.current.usesLightroom ? "Rendering with Lightroom Classic…" : nil
             }
-            return "Rendering grain and halation…"
+            return session.hasFilm ? "Rendering grain and halation…" : nil
         }
         return nil
     }

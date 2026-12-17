@@ -37,6 +37,9 @@ struct FilmPanel: View {
         } content: {
             SegmentRow(title: nil, selection: $session.filmCategory, options: StockFamily.allCases, label: \.shortLabel)
             LazyVGrid(columns: presetColumns, spacing: Space.xs) {
+                PresetTile(title: "No Film", image: session.original, isSelected: !session.hasFilm) {
+                    session.removeFilm()
+                }
                 ForEach(session.catalog.films(in: session.filmCategory)) { stock in
                     PresetTile(title: stock.shortName, image: session.filmThumbnails[stock.id],
                                isSelected: stock.id == session.filmStock) {
@@ -53,6 +56,13 @@ struct FilmPanel: View {
             }
         }
 
+        filmControls
+            .disabled(!session.hasFilm)
+            .allowsHitTesting(session.hasFilm)
+            .opacity(session.hasFilm ? 1 : 0.45)
+    }
+
+    @ViewBuilder private var filmControls: some View {
         AdjustmentCard(title: "Exposure", isExpanded: session.cardExpanded("film.basic")) {
             ExposureInstrument(session: session)
         }
@@ -389,7 +399,9 @@ struct PrintPanel: View {
                     MenuRow("Lamp", selection: print.lamp)
                     if session.printSettings.lamp == .blackBody {
                         SliderRow(title: "Temperature", value: print.lampKelvin, range: 2000...10000, defaultValue: 3200,
-                                  format: .with(0, "K"), step: 50, style: .temperature)
+                                  format: .with(0, "K"), step: 50, style: .temperature,
+                          onScrub: { session.previewWhiteBalance($0, at: \.temperature) },
+                          onScrubEnd: { session.finishWhiteBalance($0, at: \.temperature) })
                     }
                     Text("Neutral filtration is calibrated for tungsten-halogen illumination; other lamps default to C0 M50 Y50.")
                         .font(TypeStyle.caption).foregroundStyle(Color.textMuted)
@@ -477,8 +489,12 @@ struct DevelopPanel: View {
             AdjustmentCard(title: "White Balance", isExpanded: session.cardExpanded("develop.wb")) {
                 MenuRow("Mode", selection: source.whiteBalance)
                 SliderRow(title: "Temperature", value: custom(\.temperature), range: 2000...12000, defaultValue: 5500,
-                          format: .with(0, "K"), step: 50, style: .temperature)
-                SliderRow(title: "Tint", value: custom(\.tint), range: 0.8...1.2, defaultValue: 1, format: .with(3), step: 0.005, style: .tint)
+                          format: .with(0, "K"), step: 50, style: .temperature,
+                          onScrub: { session.previewWhiteBalance($0, at: \.temperature) },
+                          onScrubEnd: { session.finishWhiteBalance($0, at: \.temperature) })
+                SliderRow(title: "Tint", value: custom(\.tint), range: 0.8...1.2, defaultValue: 1, format: .with(3), step: 0.005, style: .tint,
+                          onScrub: { session.previewWhiteBalance($0, at: \.tint) },
+                          onScrubEnd: { session.finishWhiteBalance($0, at: \.tint) })
             }
             LensCorrectionCard(session: session)
         } else {
@@ -490,7 +506,7 @@ struct DevelopPanel: View {
                          detail: "For files without a transfer curve, such as scene-linear TIFF or EXR.")
             }
         }
-        if session.sourceSettings.kind != .scene {
+        if session.hasFilm && session.sourceSettings.kind != .scene {
             AdjustmentCard(title: "Film Scan", isExpanded: session.cardExpanded("develop.source")) {
                 MenuRow("Input", selection: source.kind)
                 Text("Scan of developed \(session.film?.displayName ?? "film"). Inverts the selected film profile back to scene exposure.")
@@ -515,8 +531,7 @@ struct DevelopPanel: View {
     /// Dragging temperature or tint switches white balance to Custom, as in any RAW developer.
     private func custom(_ path: WritableKeyPath<SourceSettings, Double>) -> Binding<Double> {
         Binding { session.sourceSettings[keyPath: path] } set: { value in
-            if session.sourceSettings.whiteBalance != .custom { session.sourceSettings.whiteBalance = .custom }
-            session.sourceSettings[keyPath: path] = value
+            session.finishWhiteBalance(value, at: path)
         }
     }
 }
@@ -638,7 +653,7 @@ struct LooksPanel: View {
         Group {
             LazyVGrid(columns: presetColumns, spacing: Space.xs) {
                 ForEach(store.looks) { saved in
-                    PresetTile(title: saved.name, image: session.filmThumbnails[saved.look.film.stock],
+                    PresetTile(title: saved.name, image: saved.look.hasFilm ? session.filmThumbnails[saved.look.film.stock] : session.original,
                                isSelected: session.shows(saved),
                                badge: store.defaultLookID == saved.id ? "Default" : nil) {
                         session.apply(saved)

@@ -40,6 +40,9 @@ struct WelcomeWindow: View {
                 window?.standardWindowButton(button)?.isHidden = true
             }
         })
+        .onOpenURL { url in
+            if url.isFileURL { openPhotos([url]) }
+        }
         .task {
             if let url = PhotoDocument.takeLaunchPhoto() {
                 openPhotos([url])

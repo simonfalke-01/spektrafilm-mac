@@ -71,7 +71,7 @@ final class PhotoLibrary {
     var status = ""
     private var signatures = [String:String]()
     private var pending = [String:Adjustments]()
-    var initial: Adjustments { LooksStore.shared.defaultLook?.applied(to: Adjustments()) ?? Adjustments() }
+    var initial: Adjustments { .original }
     var selected: [LibraryPhoto] { tiles.compactMap { selection.contains($0.id) ? $0.photo : nil } }
     var index: Int? { tiles.firstIndex { $0.id == current } }
     var title: String {

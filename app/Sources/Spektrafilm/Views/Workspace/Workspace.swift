@@ -69,6 +69,8 @@ struct ToolStrip: View {
                             .contentShape(Circle())
                     }
                     .buttonStyle(PressFeedbackStyle())
+                    .disabled(!session.allows(tool))
+                    .opacity(session.allows(tool) ? 1 : 0.38)
                     .onHover { inside in hovered = inside ? tool : (hovered == tool ? nil : hovered) }
                     .help("\(tool.title) (⌘\(String(tool.shortcut.character)))")
                     .accessibilityLabel(tool.title)
@@ -94,6 +96,7 @@ struct ToolPanel: View {
     private var optionalModules: [(id: String, title: String, active: Bool)] {
         switch session.tool {
         case .film:
+            guard session.hasFilm else { return [] }
             let def = Look()
             return [
                 ("film.format", "Format", abs(session.cameraSettings.formatMM - def.camera.formatMM) > 0.01 || session.cameraSettings.lensBlurUM > 0.001),

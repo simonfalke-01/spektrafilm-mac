@@ -71,6 +71,10 @@ extension Look {
         p.io.inputCctfDecoding = false
         p.io.outputColorSpace = output.rawValue
         p.io.outputCctfEncoding = !linear
+        if !hasFilm {
+            p.workflow.route = "input"
+            return p
+        }
         let scansFilm = pipeline.film.info.type == .positive || scan.scansNegative
         if source.kind == .scene {
             p.workflow.route = scansFilm ? "input > film > scan" : "input > film > print > scan"

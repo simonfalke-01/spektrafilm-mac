@@ -95,9 +95,13 @@ private final class Database {
 }
 
 enum LibraryChange: Sendable {
-    case film(Stock), look(SavedLook), preset(PostDevelopSettings), settings(Adjustments), reset(Adjustments)
+    case noFilm, film(Stock), look(SavedLook), preset(PostDevelopSettings), settings(Adjustments), reset(Adjustments)
     func applying(to old: Adjustments) -> Adjustments {
         switch self {
+        case .noFilm:
+            var next = old
+            next.look.film.stock = FilmSettings.none
+            return next
         case .film(let stock):
             var next = old
             next.look.film.stock = stock.id
@@ -140,6 +144,16 @@ actor PhotoCatalogStore {
         }
         try db.run("CREATE INDEX IF NOT EXISTS photo_source ON photos(source,visible)")
         try db.run("CREATE INDEX IF NOT EXISTS photo_recipe ON photos(recipe)")
+        // Early catalogs seeded every import with a look. Only explicit changes set edited.
+        var version = 0
+        try db.statement("PRAGMA user_version").run { version = $0.int(0) }
+        if version == 0 {
+            try db.transaction {
+                let original = try Self.recipe(.original, db: db)
+                try db.run("UPDATE photos SET recipe=? WHERE edited=0", [String(original)])
+                try db.run("PRAGMA user_version=1")
+            }
+        }
         return db
     }
 

@@ -118,6 +118,7 @@ final class PhotoSession {
     }
 
     private func settingsChanged(from old: Adjustments) {
+        if !allows(tool) { tool = .film }
         let rawDecode = sourceSettings.needsRawDecode(from: old.source)
         let reframe = !rawDecode && sourceSettings.needsReframe(from: old.source)
         pipeline?.adjustmentsChanged(sourceChanged: rawDecode || reframe, reframeOnly: reframe)
@@ -347,6 +348,21 @@ final class PhotoSession {
 
     // An in-progress slider is local to its row. Publishing the whole
     // PostDevelopSettings dictionary here would invalidate every control.
+    func previewWhiteBalance(_ value: Double, at path: WritableKeyPath<SourceSettings, Double>) {
+        var next = sourceSettings
+        next.whiteBalance = .custom
+        next[keyPath: path] = value
+        pipeline?.previewWhiteBalance(next)
+    }
+
+    func finishWhiteBalance(_ value: Double, at path: WritableKeyPath<SourceSettings, Double>) {
+        var next = sourceSettings
+        next.whiteBalance = .custom
+        next[keyPath: path] = value
+        if next == sourceSettings { pipeline?.adjustmentsChanged() }
+        else { sourceSettings = next }
+    }
+
     func previewPostValue(_ value: Double, for key: String) {
         var post = postDevelop
         post.setNumber(value, for: key)
@@ -409,10 +425,25 @@ final class PhotoSession {
     var fileName: String { fileURL.lastPathComponent }
     var film: Stock? { catalog.film(filmStock) }
     var paper: Stock? { catalog.paper(printSettings.paper) }
-    var printApplies: Bool { film?.isSlide != true }
+    var hasFilm: Bool { filmStock != FilmSettings.none }
+    var printApplies: Bool { hasFilm && film?.isSlide != true }
+
+    func allows(_ tool: Tool) -> Bool {
+        switch tool {
+        case .print: printApplies
+        case .scan, .science: hasFilm
+        case .develop, .film, .looks: true
+        }
+    }
+
+    func removeFilm() {
+        guard hasFilm else { return }
+        adjustments.look.film.stock = FilmSettings.none
+        commitNow(named: "No Film")
+    }
 
     var subtitle: String {
-        guard let film else { return "" }
+        guard let film else { return postDevelop.presetName ?? "No Film" }
         if film.isSlide { return film.displayName }
         return "\(film.displayName) on \(paper?.shortName ?? "paper")"
     }
@@ -434,6 +465,7 @@ final class PhotoSession {
     }
 
     func selectPaper(_ id: String) {
+        guard printApplies else { return }
         adjustments.look.print.paper = id
         paperIsCine = catalog.paper(id)?.isCine ?? false
         commitNow(named: "Choose Paper")
@@ -456,10 +488,10 @@ final class PhotoSession {
     }
 
     /// The settings a new photo opens with: not an edit, so not undoable, and set before rendering starts.
-    func start(with saved: SavedLook) {
+    func start(with saved: SavedLook?) {
         let renderer = pipeline
         pipeline = nil
-        restore(saved.applied(to: adjustments))
+        restore(saved?.applied(to: adjustments) ?? .original)
         pipeline = renderer
     }
 

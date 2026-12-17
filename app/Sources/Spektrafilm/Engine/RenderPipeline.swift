@@ -30,7 +30,37 @@ final class RenderPipeline {
         renderer = NativeRenderer(allowLightroom: allowLightroom, orientation: orientation)
     }
 
+    private var balanceTask: Task<Void, Never>?
+    private var pendingBalance: SourceSettings?
+
+    func previewWhiteBalance(_ source: SourceSettings) {
+        guard let session = owner else { return }
+        pendingBalance = source
+        guard balanceTask == nil else { return }
+        rendering?.cancel()
+        actualPixelsTask?.cancel()
+        cancelDraft()
+        thumbs?.cancel()
+        let url = session.fileURL, look = session.adjustments.look
+        balanceTask = Task(priority: .userInitiated) { [weak self, weak session, renderer] in
+            while let self, let value = self.pendingBalance, !Task.isCancelled {
+                self.pendingBalance = nil
+                if let frame = try? await renderer.whiteBalancePreview(url, source: value, look: look), !Task.isCancelled {
+                    session?.show(frame, refined: false)
+                }
+            }
+            if !Task.isCancelled { self?.balanceTask = nil }
+        }
+    }
+
+    private func stopBalance() {
+        balanceTask?.cancel()
+        balanceTask = nil
+        pendingBalance = nil
+    }
+
     func close() {
+        stopBalance()
         endScrub()
         cancelDraft()
         opening?.cancel()
@@ -168,6 +198,7 @@ final class RenderPipeline {
     }
 
     func adjustmentsChanged(sourceChanged: Bool = false, reframeOnly: Bool = false) {
+        stopBalance()
         scrubTask?.cancel()
         scrubTask = nil
         pendingPost = nil
@@ -252,7 +283,9 @@ final class RenderPipeline {
                 session.renderStatus = .idle
                 session.engineError = nil
                 refreshLoupesNow()
-                if session.tool == .film || session.filmCurves == nil {
+                if !look.hasFilm {
+                    session.filmCurves = nil
+                } else if session.tool == .film || session.filmCurves == nil {
                     session.filmCurves = try await renderer.curves(look, source: source)
                 }
                 try Task.checkCancellation()
@@ -428,6 +461,7 @@ final class RenderPipeline {
                 let stock = stocks[index]
                 let film = catalog.film(stock.id) != nil
                 var look = base
+                if !look.hasFilm { look.film.stock = FilmSettings().stock }
                 if film {
                     look.film.stock = stock.id
                     if let target = stock.targetPrint, catalog.paper(target) != nil { look.print.paper = target }
