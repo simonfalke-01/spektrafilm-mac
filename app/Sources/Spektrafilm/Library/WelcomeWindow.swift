@@ -14,12 +14,14 @@ struct WelcomeWindow: View {
     private enum Step { case start, create, connect(URL) }
 
     var body: some View {
-        VStack(spacing: Space.xl) {
+        VStack(spacing: Space.l) {
             brand
             actions
-                .frame(width: 332, height: 112)
+                .frame(minHeight: 80)
         }
-        .frame(width: 436, height: 428)
+        .frame(width: 276)
+        // The hidden title bar supplies the top margin. Only the close control enters it.
+        .padding([.horizontal, .bottom], Space.xl)
         .overlay(alignment: .topLeading) {
             Button { dismissWindow(id: "welcome") } label: {
                 Image(systemName: "xmark.circle.fill")
@@ -28,9 +30,10 @@ struct WelcomeWindow: View {
             }
             .buttonStyle(.plain).accessibilityLabel("Close")
             .disabled(working != nil)
-            .padding(Space.m)
+            .padding(Space.s)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .ignoresSafeArea(edges: .top)
         }
-        .ignoresSafeArea()
         .containerBackground(.thinMaterial, for: .window)
         .background(WindowReader { window in
             for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
@@ -55,11 +58,11 @@ struct WelcomeWindow: View {
             let image = Bundle.main.url(forResource: resource, withExtension: "png").flatMap(NSImage.init(contentsOf:))
             Image(nsImage: image ?? NSApplication.shared.applicationIconImage)
                 .resizable().interpolation(.high)
-                .frame(width: 104, height: 104)
+                .frame(width: 92, height: 92)
                 .accessibilityHidden(true)
             Text("Spektrafilm")
-                .font(.system(size: 36, weight: .heavy))
-                .padding(.top, Space.l)
+                .font(.system(size: 32, weight: .heavy))
+                .padding(.top, Space.s)
         }
     }
 
@@ -85,7 +88,7 @@ struct WelcomeWindow: View {
                     }
                 }
             case .create:
-                VStack(alignment: .leading, spacing: Space.s) {
+                VStack(alignment: .leading, spacing: Space.xs) {
                     Text("Catalog name").font(.headline)
                     TextField("Catalog name", text: $name).labelsHidden().controlSize(.large)
                         .focused($naming).onAppear { naming = true }
@@ -129,8 +132,8 @@ struct WelcomeWindow: View {
                 Image(systemName: symbol).font(.system(size: 16)).frame(width: 22)
                 Text(title).font(.body.weight(.semibold))
             }
-            .padding(.leading, Space.xs)
-            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+            .padding(.leading, Space.xxs)
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
         }
         .controlSize(.large)
     }
