@@ -80,3 +80,34 @@ import ImageIO
     #expect(image.width > 1000 && image.height > 1000)
     print("Catalog TIFF", image.width, image.height)
 }
+
+@Test func setupDoesNotCreateACatalogUntilChosen() async throws {
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let url = dir.appending(path: "Photos.sqlite")
+    let store = PhotoCatalogStore(location: url)
+    let empty = try await store.snapshot()
+    #expect(!empty.isConfigured)
+    #expect(!FileManager.default.fileExists(atPath: url.path))
+    await #expect(throws: LibraryError.self) { try await store.createLocal(named: "  ") }
+    try await store.createLocal(named: "  Personal Photos ")
+    let reopened = try await PhotoCatalogStore(location: url).snapshot()
+    #expect(reopened.isConfigured)
+    #expect(reopened.localName == "Personal Photos")
+    #expect(reopened.photos.isEmpty)
+}
+
+@Test func catalogFolderFallbacks() throws {
+    let fm = FileManager.default
+    let home = URL.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
+    defer { try? fm.removeItem(at: home) }
+    let pictures = home.appending(path: "Pictures", directoryHint: .isDirectory)
+    let lr = pictures.appending(path: "Lightroom", directoryHint: .isDirectory)
+    func folder() -> String { PhotoLibrary.catalogDirectory(pictures: pictures, home: home).path }
+    try fm.createDirectory(at: home, withIntermediateDirectories: true)
+    #expect(folder() == home.path)
+    try fm.createDirectory(at: pictures, withIntermediateDirectories: true)
+    #expect(folder() == pictures.path)
+    try fm.createDirectory(at: lr, withIntermediateDirectories: true)
+    #expect(folder() == lr.path)
+}

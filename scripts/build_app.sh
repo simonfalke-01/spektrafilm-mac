@@ -31,6 +31,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleIdentifier</key><string>com.simonfalke.spektrafilm</string>
   <key>CFBundleName</key><string>Spektrafilm</string>
+  <key>CFBundleIconFile</key><string>Spektrafilm.icns</string>
   <key>CFBundleDisplayName</key><string>Spektrafilm</string>
   <key>CFBundleExecutable</key><string>Spektrafilm</string>
   <key>CFBundlePackageType</key><string>APPL</string>

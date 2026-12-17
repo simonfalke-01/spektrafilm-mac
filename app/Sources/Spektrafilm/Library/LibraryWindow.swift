@@ -2,7 +2,9 @@ import SwiftUI
 import ImageIO
 
 struct LibraryWindow: View {
-    @State private var library = PhotoLibrary()
+    let library: PhotoLibrary
+    @Environment(\.openWindow) private var openWindow
+    @Environment(\.dismissWindow) private var dismissWindow
 
     var body: some View {
         Group {
@@ -22,18 +24,106 @@ struct LibraryWindow: View {
                                 .disabled(index+1 >= library.tiles.count || session.activity != nil)
                         }
                     }
+            } else if !library.loaded {
+                ProgressView()
+            } else if !library.hasSourcePhotos {
+                EmptyCatalog(library: library)
             } else {
                 LibraryBrowser(library: library)
             }
         }
         .frame(minWidth: 1080, minHeight: 640)
         .task { await library.watch() }
+        .onChange(of: library.data.isConfigured) { _, configured in
+            if !configured {
+                openWindow(id: "welcome")
+                dismissWindow(id: "photo-catalog")
+            }
+        }
         .task { library.presets = await Task.detached(priority: .utility) { LightroomPreset.library() }.value }
         .onDisappear { library.back() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in library.session?.flushCatalog() }
         .alert("Catalog", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button("OK") { library.error = nil }
         } message: { Text(library.error ?? "") }
+    }
+}
+
+private struct CatalogMenu: View {
+    let library: PhotoLibrary
+
+    var body: some View {
+        Menu {
+            Button("All Photos") { library.source = nil }
+            if let name = library.data.localName { Button(name) { library.source = "" } }
+            if !library.data.sources.isEmpty {
+                Section("Lightroom Classic") {
+                    ForEach(library.data.sources, id: \.self) { source in
+                        Button(URL(fileURLWithPath: source).deletingPathExtension().lastPathComponent) { library.source = source }
+                            .help(source)
+                    }
+                }
+                Button("Refresh Catalogs") { Task { await library.refresh(force: true) } }
+                if let source = library.source, !source.isEmpty {
+                    Button("Disconnect Catalog") { library.perform { try await library.store.disconnect(source) } }
+                }
+            }
+        } label: { Label("Catalogs", systemImage: "books.vertical") }
+        .help("Choose catalog")
+        .disabled(library.busy)
+    }
+}
+
+private struct EmptyCatalog: View {
+    let library: PhotoLibrary
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Group {
+            if library.busy {
+                ProgressView("Reading catalog…")
+            } else if let path = library.source ?? library.data.sources.first, !path.isEmpty {
+                ContentUnavailableView {
+                    Label(library.offline[path] == nil ? "No Photos in This Catalog" : "Catalog Unavailable", systemImage: "books.vertical")
+                } description: {
+                    Text(library.offline[path] == nil
+                         ? "Photos you import into Lightroom Classic will appear here automatically."
+                         : "Check that the drive containing your Lightroom catalog is connected.")
+                } actions: {
+                    Button("Refresh Catalog") { Task { await library.refresh(force: true) } }
+                    Button("Choose Another Catalog…") { library.choose(lightroom: true) }
+                }
+            } else {
+                ContentUnavailableView {
+                    Label(library.title, systemImage: "folder")
+                } description: {
+                    Text("Drag photos or folders here to add them to your catalog, or open a single photo without adding it.")
+                } actions: {
+                    Button("Add Photos or Folders…") { library.choose(lightroom: false) }.buttonStyle(.borderedProminent)
+                    Button("Open Photo…") {
+                        for url in PhotoDocument.choose() { openWindow(value: url.standardizedFileURL) }
+                    }
+                }
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard !library.busy else { return false }
+                    library.add(urls)
+                    return true
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .navigationTitle(library.title)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                if !library.data.sources.isEmpty {
+                    CatalogMenu(library: library)
+                } else {
+                    Button("Connect Lightroom Catalog…", systemImage: "link") { library.choose(lightroom: true) }
+                        .help("Connect a Lightroom Classic catalog")
+                        .disabled(library.busy)
+                }
+            }
+        }
     }
 }
 
@@ -49,32 +139,17 @@ private struct LibraryBrowser: View {
             } else {
                 grid
             }
-            Divider()
-            footer
+            if !library.tiles.isEmpty || library.exportTask != nil {
+                Divider()
+                footer
+            }
         }
         .navigationTitle(library.title)
         .navigationSubtitle("\(library.tiles.count.formatted()) visible · \(library.selection.count.formatted()) selected")
         .searchable(text: $library.search, prompt: "Filename or folder")
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
-                Menu {
-                    Button("All Photos") { library.source = nil }
-                    Button("Spektrafilm") { library.source = "" }
-                    if !library.data.sources.isEmpty {
-                        Section("Lightroom Classic") {
-                            ForEach(library.data.sources, id: \.self) { source in
-                                Button(URL(fileURLWithPath: source).deletingPathExtension().lastPathComponent) { library.source = source }
-                                    .help(source)
-                            }
-                        }
-                        Button("Refresh Catalogs") { Task { await library.refresh(force: true) } }
-                        if let source = library.source, !source.isEmpty {
-                            Button("Disconnect Catalog") { library.perform { try await library.store.disconnect(source) } }
-                        }
-                    }
-                } label: { Label("Catalogs", systemImage: "books.vertical") }
-                .help("Choose catalog")
-                .disabled(library.busy)
+                CatalogMenu(library: library)
                 Menu {
                     Button("Add Photos or Folders…") { library.choose(lightroom: false) }
                     Button("Connect Lightroom Catalog…") { library.choose(lightroom: true) }
@@ -109,25 +184,13 @@ private struct LibraryBrowser: View {
         }
     }
 
-    @ViewBuilder var empty: some View {
-        if library.busy {
-            ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if !library.search.isEmpty || library.editedOnly {
-            ContentUnavailableView {
-                Label("No Matching Photos", systemImage: "magnifyingglass")
-            } actions: {
-                Button("Clear Filters") { library.search = ""; library.editedOnly = false }
-            }
-        } else {
-            ContentUnavailableView {
-                Label("Photo Catalog", systemImage: "photo.on.rectangle.angled")
-            } description: {
-                Text("Photos stay in their original folders. Spektrafilm stores your edits separately.")
-            } actions: {
-                Button("Add Photos or Folders…") { library.choose(lightroom: false) }.buttonStyle(.borderedProminent)
-                Button("Connect Lightroom Catalog…") { library.choose(lightroom: true) }
-            }
+    private var empty: some View {
+        ContentUnavailableView {
+            Label("No Matching Photos", systemImage: "magnifyingglass")
+        } actions: {
+            Button("Clear Filters") { library.search = ""; library.editedOnly = false }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     var grid: some View {
@@ -253,9 +316,11 @@ private struct LibraryBrowser: View {
                 Text(library.status).foregroundStyle(.secondary)
             }
             Spacer()
-            Image(systemName: "square.grid.3x3")
-            Slider(value: $size, in: 145...340).frame(width: 130).accessibilityLabel("Thumbnail size")
-            Image(systemName: "square.grid.2x2")
+            if !library.tiles.isEmpty {
+                Image(systemName: "square.grid.3x3")
+                Slider(value: $size, in: 145...340).frame(width: 130).accessibilityLabel("Thumbnail size")
+                Image(systemName: "square.grid.2x2")
+            }
         }
         .controlSize(.small)
         .padding(.horizontal, Space.m)

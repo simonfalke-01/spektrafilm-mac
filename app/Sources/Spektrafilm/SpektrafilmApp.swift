@@ -3,22 +3,37 @@ import UniformTypeIdentifiers
 
 @main
 struct SpektrafilmApp: App {
+    @State private var library = PhotoLibrary()
+
     var body: some Scene {
+        Window("Spektrafilm", id: "welcome") {
+            WelcomeWindow(library: library)
+        }
+        .windowStyle(.hiddenTitleBar)
+        .windowResizability(.contentSize)
+        .windowBackgroundDragBehavior(.enabled)
+        .defaultLaunchBehavior(.presented)
+        .restorationBehavior(.disabled)
+        .commands { AppCommands(library: library) }
+
+
         // One window per photo, identified by the file it was opened with. Each window owns its
         // session, so opening another photo never changes what an existing window shows.
         WindowGroup(for: URL.self) { $file in
             PhotoWindowRoot(file: $file)
         }
-        .defaultSize(width: 1480, height: 940)
-        .defaultLaunchBehavior(.presented)
+        .defaultSize(width: 1180, height: 760)
+        .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
         .windowToolbarStyle(.unified)
-        .commands { AppCommands() }
+
 
         Window("Catalog", id: "photo-catalog") {
-            LibraryWindow()
+            LibraryWindow(library: library)
+                .background(WindowMaximizer())
         }
-        .defaultSize(width: 1440, height: 920)
+        .defaultSize(width: 1120, height: 740)
+        .restorationBehavior(.disabled)
         .defaultLaunchBehavior(.suppressed)
         .windowToolbarStyle(.unified)
 
@@ -39,14 +54,7 @@ struct PhotoWindowRoot: View {
             if let session {
                 PhotoWindow(session: session).id(ObjectIdentifier(session))
             } else {
-                ContentUnavailableView {
-                    Label("Spektrafilm", systemImage: "camera.aperture")
-                } description: {
-                    Text("Open a photo or browse your catalog.")
-                } actions: {
-                    Button("Browse Catalog") { openWindow(id: "photo-catalog") }
-                    Button("Open Photo…") { open(PhotoDocument.choose()) }.buttonStyle(.borderedProminent)
-                }
+                ProgressView()
                 .navigationTitle("Spektrafilm")
             }
         }
@@ -94,6 +102,8 @@ extension FocusedValues {
 
 /// The menu bar. Every command acts on the frontmost photo window.
 struct AppCommands: Commands {
+    let library: PhotoLibrary
+    @Environment(\.dismissWindow) private var dismissWindow
     @FocusedValue(PhotoSession.self) private var session
     @FocusedValue(\.openPhotos) private var openPhotos
     @Environment(\.openWindow) private var openWindow
@@ -103,10 +113,18 @@ struct AppCommands: Commands {
         CommandGroup(replacing: .newItem) {
             Button("Open…") {
                 let urls = PhotoDocument.choose()
+                guard !urls.isEmpty else { return }
+                dismissWindow(id: "welcome")
                 if let openPhotos { openPhotos(urls) } else { urls.forEach { openWindow(value: $0.standardizedFileURL) } }
             }
             .keyboardShortcut("o")
-            Button("Browse Catalog") { openWindow(id: "photo-catalog") }
+            .disabled(!library.data.isConfigured)
+            Button("Browse Catalog") {
+                if library.data.isConfigured {
+                    openWindow(id: "photo-catalog")
+                    dismissWindow(id: "welcome")
+                } else { openWindow(id: "welcome") }
+            }
                 .keyboardShortcut("l")
         }
         // after Close, which stays in this group
@@ -301,7 +319,7 @@ struct SettingsView: View {
 private struct GeneralSettings: View {
     @AppStorage("exactRendering") private var exact = false
     @AppStorage("fullResPreview") private var fullResPreview = true
-    @AppStorage("maximizeNewWindows") private var maximizeNewWindows = true
+    @AppStorage("maximizeNewWindows") private var maximizeNewWindows = false
     @AppStorage("tiffCompression") private var tiffCompression = TIFFCompression.zip
     @State private var looks = LooksStore.shared
     @AppStorage("defaultSurround") private var surround = Surround.dark
@@ -555,7 +573,7 @@ private struct WindowMaximizer: NSViewRepresentable {
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard UserDefaults.standard.object(forKey: "maximizeNewWindows") as? Bool ?? true else { return }
+            guard UserDefaults.standard.bool(forKey: "maximizeNewWindows") else { return }
             guard let window else { return }
             let id = ObjectIdentifier(window)
             guard !Self.maximizedWindows.contains(id) else { return }

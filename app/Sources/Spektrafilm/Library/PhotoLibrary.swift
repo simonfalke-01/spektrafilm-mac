@@ -47,6 +47,8 @@ extension LibrarySnapshot {
 @MainActor @Observable
 final class PhotoLibrary {
     let store = PhotoCatalogStore()
+    var loaded = false
+    var hasSourcePhotos = false
     var data = LibrarySnapshot()
     var tiles = [LibraryTile]()
     var source: String? { didSet { rebuild() } }
@@ -73,11 +75,12 @@ final class PhotoLibrary {
     var selected: [LibraryPhoto] { tiles.compactMap { selection.contains($0.id) ? $0.photo : nil } }
     var index: Int? { tiles.firstIndex { $0.id == current } }
     var title: String {
-        guard let source else { return "All Photos" }
-        return source.isEmpty ? "Spektrafilm" : URL(fileURLWithPath: source).deletingPathExtension().lastPathComponent
+        guard let source else { return data.sources.isEmpty ? (data.localName ?? "All Photos") : "All Photos" }
+        return source.isEmpty ? (data.localName ?? "Spektrafilm") : URL(fileURLWithPath: source).deletingPathExtension().lastPathComponent
     }
 
     func rebuild() {
+        hasSourcePhotos = data.photos.contains { source == nil || $0.source == source }
         tiles = data.tiles(source: source, search: search, editedOnly: editedOnly, expanded: expanded, expandAll: expandAll)
         selection.formIntersection(tiles.map(\.id))
     }
@@ -102,6 +105,7 @@ final class PhotoLibrary {
 
     func reload() async throws {
         data = try await store.snapshot()
+        loaded = true
         if let source, !source.isEmpty, !data.sources.contains(source) { self.source = nil }
         pending.removeAll()
         rebuild()
@@ -167,26 +171,66 @@ final class PhotoLibrary {
         }
     }
 
-    func choose(lightroom: Bool) {
+    static var pictures: URL {
+        FileManager.default.urls(for: .picturesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Pictures")
+    }
+
+    nonisolated static func catalogDirectory(pictures: URL, home: URL) -> URL {
+        for folder in [pictures.appending(path: "Lightroom"), pictures] {
+            var directory: ObjCBool = false
+            if FileManager.default.fileExists(atPath: folder.path, isDirectory: &directory),
+               directory.boolValue, FileManager.default.isReadableFile(atPath: folder.path) { return folder }
+        }
+        return home
+    }
+
+    static func defaultCatalog() -> URL? {
+        let folder = pictures.appending(path: "Lightroom")
+        let candidate = folder.appending(path: "Lightroom Catalog.lrcat")
+        if FileManager.default.isReadableFile(atPath: candidate.path) { return candidate }
+        let catalogs = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]))?.filter { $0.pathExtension.lowercased() == "lrcat" }
+        return catalogs?.count == 1 ? catalogs?.first : nil
+    }
+
+    static func chooseCatalog() -> URL? {
         let panel = NSOpenPanel()
-        panel.canChooseDirectories = !lightroom
-        panel.allowsMultipleSelection = !lightroom
-        panel.prompt = lightroom ? "Connect" : "Add"
-        panel.message = lightroom ? "Read photos and stacks from Lightroom Classic. Edits stay in Spektrafilm." : "Photos stay in their current folders."
-        if lightroom, let type = UTType(filenameExtension: "lrcat") { panel.allowedContentTypes = [type] }
-        else { panel.allowedContentTypes = [.image, .rawImage, .folder] }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        if !lightroom { add(panel.urls); return }
+        panel.title = "Connect Lightroom Classic Catalog"
+        panel.prompt = "Connect"
+        panel.message = "Choose the .lrcat file that Lightroom Classic opens for your photos."
+        panel.directoryURL = catalogDirectory(pictures: pictures, home: FileManager.default.homeDirectoryForCurrentUser)
+        if let type = UTType(filenameExtension: "lrcat") { panel.allowedContentTypes = [type] }
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
+    }
+
+    func connect(_ url: URL) async throws {
+        guard url.pathExtension.lowercased() == "lrcat" else {
+            throw LibraryError(message: "Choose a Lightroom Classic catalog with the .lrcat extension.")
+        }
         let path = url.standardizedFileURL.path
         let stamp = signature(path)
-        perform {
-            try await self.store.sync(url, initial: self.initial)
-            self.signatures[path] = stamp
-            self.offline[path] = nil
-            self.search = ""
-            self.editedOnly = false
-            self.source = path
+        try await store.sync(url, initial: initial)
+        signatures[path] = stamp
+        offline[path] = nil
+        search = ""
+        editedOnly = false
+        source = path
+    }
+
+    func choose(lightroom: Bool) {
+        if lightroom {
+            if let url = Self.chooseCatalog() { perform { try await self.connect(url) } }
+            return
         }
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "Add"
+        panel.message = "Choose photos or folders to add to your catalog without moving the originals."
+        panel.allowedContentTypes = [.image, .rawImage, .folder]
+        if panel.runModal() == .OK { add(panel.urls) }
     }
 
     func apply(_ change: LibraryChange) {

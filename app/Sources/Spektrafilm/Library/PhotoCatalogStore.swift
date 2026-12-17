@@ -24,6 +24,8 @@ struct LibrarySnapshot: Sendable {
     var photos: [LibraryPhoto] = []
     var recipes: [Int: Adjustments] = [:]
     var sources: [String] = []
+    var localName: String?
+    var isConfigured: Bool { localName != nil || !sources.isEmpty }
 }
 
 struct LibraryError: LocalizedError {
@@ -121,6 +123,7 @@ actor PhotoCatalogStore {
         try FileManager.default.createDirectory(at: location.deletingLastPathComponent(), withIntermediateDirectories: true)
         let db = try Database(location)
         try db.run("PRAGMA journal_mode=WAL")
+        try db.run("CREATE TABLE IF NOT EXISTS local_catalog(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL)")
         try db.run("CREATE TABLE IF NOT EXISTS sources(path TEXT PRIMARY KEY, connected INTEGER NOT NULL)")
         try db.run("CREATE TABLE IF NOT EXISTS recipes(id INTEGER PRIMARY KEY, json TEXT UNIQUE NOT NULL)")
         try db.run("""
@@ -144,9 +147,21 @@ actor PhotoCatalogStore {
         return id
     }
 
+    func createLocal(named name: String) throws {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw LibraryError(message: "Enter a name for the catalog.") }
+        try open().run("INSERT INTO local_catalog(id,name) VALUES(1,?)", [trimmed])
+    }
+
     func snapshot() throws -> LibrarySnapshot {
+        guard FileManager.default.fileExists(atPath: location.path) else { return LibrarySnapshot() }
         let db = try open()
         var result = LibrarySnapshot()
+        try db.statement("SELECT name FROM local_catalog WHERE id=1").run { result.localName = $0[0] }
+        // Existing installations already have a local catalog if any local photos were added.
+        if result.localName == nil {
+            try db.statement("SELECT 1 FROM photos WHERE source='' LIMIT 1").run { _ in result.localName = "Spektrafilm" }
+        }
         try db.statement("SELECT path FROM sources WHERE connected=1 ORDER BY path").run { result.sources.append($0[0]) }
         try db.statement("""
             SELECT id,source,path,stack,position,copy,captured,rating,recipe,edited FROM photos
