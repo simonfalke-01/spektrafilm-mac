@@ -338,13 +338,15 @@ final class PhotoSession {
         isShowingRefined = refined
     }
 
-    /// A live preview frame, with a small copy for the histogram.
     /// Preview frames shown so far (for measuring how well the canvas keeps up).
     @ObservationIgnored private(set) var previewFrames = 0
 
     func showPreview(_ frame: PostPreviewFrame) {
         previewFrames += 1
+        histogramTask?.cancel()
+        histogramTask = nil
         postFrame = frame
+        histogram = frame.histogram
         // A changing surface does not change the document layout, scroll
         // position, zoom or viewport. Publish only the layer's contents.
         previewLayer?.contents = frame.surface
@@ -831,7 +833,10 @@ final class PhotoSession {
             guard !Task.isCancelled else { return }
             let result = Histogram.analyse(cgImage)
             guard !Task.isCancelled else { return }
-            await MainActor.run { self?.histogram = result }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self?.histogram = result
+            }
         }
     }
 }

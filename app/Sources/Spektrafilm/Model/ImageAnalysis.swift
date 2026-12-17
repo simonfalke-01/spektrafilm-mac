@@ -23,15 +23,14 @@ struct Histogram: Sendable, Equatable {
     let shadowChannels: ClippedChannels
     let highlightChannels: ClippedChannels
 
-    static func == (lhs: Histogram, rhs: Histogram) -> Bool {
-        lhs.red == rhs.red && lhs.green == rhs.green && lhs.blue == rhs.blue
+    static func sampleSize(width: Int, height: Int) -> (width: Int, height: Int) {
+        let scale = min(1, 512 / Double(max(width, height)))
+        return (max(1, Int(Double(width) * scale)), max(1, Int(Double(height) * scale)))
     }
 
     /// Analyses a downsampled copy of the image in Display P3 (no mask allocations).
     static func analyse(_ image: CGImage) -> Histogram? {
-        let scale = min(1, 512 / Double(max(image.width, image.height)))
-        let width = max(1, Int(Double(image.width) * scale))
-        let height = max(1, Int(Double(image.height) * scale))
+        let (width, height) = sampleSize(width: image.width, height: image.height)
         guard let space = CGColorSpace(name: CGColorSpace.displayP3),
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
                                       space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -42,8 +41,6 @@ struct Histogram: Sendable, Equatable {
 
         var r = [Double](repeating: 0, count: binCount), g = r, b = r, l = r
         var shadows = 0, highlights = 0
-        var sr = 0, sg = 0, sb = 0
-        var hr = 0, hg = 0, hb = 0
         for i in 0..<(width * height) {
             let o = i * 4
             let pr = Int(data[o]), pg = Int(data[o + 1]), pb = Int(data[o + 2])
@@ -52,30 +49,27 @@ struct Histogram: Sendable, Equatable {
             b[pb] += 1
             let luma = (pr * 2126 + pg * 7152 + pb * 722) / 10000
             l[min(luma, 255)] += 1
-            if pr == 0 || pg == 0 || pb == 0 {
-                shadows += 1
-                if pr == 0 { sr += 1 }
-                if pg == 0 { sg += 1 }
-                if pb == 0 { sb += 1 }
-            }
-            if pr == 255 || pg == 255 || pb == 255 {
-                highlights += 1
-                if pr == 255 { hr += 1 }
-                if pg == 255 { hg += 1 }
-                if pb == 255 { hb += 1 }
-            }
+            if pr == 0 || pg == 0 || pb == 0 { shadows += 1 }
+            if pr == 255 || pg == 255 || pb == 255 { highlights += 1 }
         }
+        return normalized(r, g, b, l, shadows: shadows, highlights: highlights, count: width * height)
+    }
+
+    // The live Metal path and the settled Core Graphics path use the same
+    // histogram scaling, luminance weights and clipping thresholds.
+    static func normalized(_ r: [Double], _ g: [Double], _ b: [Double], _ l: [Double],
+                           shadows: Int, highlights: Int, count: Int) -> Histogram {
         let interior = [r, g, b].flatMap { $0.dropFirst(2).dropLast(2) }.sorted(by: >)
         let tallest = interior.first ?? 1
         let reference = max(1, interior.isEmpty ? 1 : interior[min(interior.count - 1, interior.count / 100)], tallest / 9)
         func normalised(_ v: [Double]) -> [Double] { v.map { min(($0 / reference).squareRoot(), 1) } }
-        let total = Double(width * height)
-        let clipThreshold = max(1, Int(total * 0.0002))
+        let total = Double(count)
+        let clipThreshold = Double(max(1, Int(total * 0.0002)))
         return Histogram(
             red: normalised(r), green: normalised(g), blue: normalised(b), luminance: normalised(l),
             shadowsClipped: Double(shadows) / total, highlightsClipped: Double(highlights) / total,
-            shadowChannels: ClippedChannels(red: sr >= clipThreshold, green: sg >= clipThreshold, blue: sb >= clipThreshold),
-            highlightChannels: ClippedChannels(red: hr >= clipThreshold, green: hg >= clipThreshold, blue: hb >= clipThreshold)
+            shadowChannels: ClippedChannels(red: r[0] >= clipThreshold, green: g[0] >= clipThreshold, blue: b[0] >= clipThreshold),
+            highlightChannels: ClippedChannels(red: r[255] >= clipThreshold, green: g[255] >= clipThreshold, blue: b[255] >= clipThreshold)
         )
     }
 }

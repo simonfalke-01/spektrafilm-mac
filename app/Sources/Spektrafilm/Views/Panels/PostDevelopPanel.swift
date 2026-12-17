@@ -73,7 +73,7 @@ struct PostDevelopPanel: View {
                     shadowSplit: numberBinding("ParametricShadowSplit", fallback: 25),
                     midtoneSplit: numberBinding("ParametricMidtoneSplit", fallback: 50),
                     highlightSplit: numberBinding("ParametricHighlightSplit", fallback: 75),
-                    histogram: curveHistogram,
+                    histogram: { curveHistogram },
                     resetParametric: {
                         session.postDevelop.resetParametricCurve()
                         session.commitNow(named: "Reset Parametric Curve")
@@ -92,7 +92,7 @@ struct PostDevelopPanel: View {
                     session.postDevelop.curve(key)
                 } set: {
                     session.postDevelop.setCurve($0, for: key)
-                }, histogram: curveHistogram,
+                }, histogram: { curveHistogram },
                 siblingCurves: siblingCurves(excluding: channel),
                 tint: channel == .all ? Color.scopeText : channel.color,
                 channelName: channel == .all ? "Tone" : channel.label,
@@ -1097,7 +1097,7 @@ private struct InlineCurveCoordinate: View {
 
 private struct PostCurveEditor: View {
     @Binding var points: [Int]
-    let histogram: [Double]
+    let histogram: () -> [Double]
     let siblingCurves: [(color: Color, points: [Int])]
     let tint: Color
     let channelName: String
@@ -1151,6 +1151,7 @@ private struct PostCurveEditor: View {
             ResponsiveWidthContainer { availW in
                 let side = min(320, max(180, floor(availW)))
                 GeometryReader { geometry in
+                    let histogram = histogram()
                     let size = geometry.size
                     let plot = plotRect(for: size)
                     Canvas { context, _ in
@@ -1618,7 +1619,7 @@ private struct ParametricCurveEditor: View {
     @Binding var shadowSplit: Double
     @Binding var midtoneSplit: Double
     @Binding var highlightSplit: Double
-    let histogram: [Double]
+    let histogram: () -> [Double]
     let resetParametric: () -> Void
     let resetAll: () -> Void
 
@@ -1693,6 +1694,7 @@ private struct ParametricCurveEditor: View {
                 let side = min(320, max(180, floor(availW)))
                 VStack(spacing: 0) {
                     GeometryReader { geometry in
+                        let histogram = histogram()
                         let plot = CGRect(x: inset, y: inset,
                                           width: max(1, geometry.size.width - inset * 2),
                                           height: max(1, geometry.size.height - inset * 2))

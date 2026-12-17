@@ -202,14 +202,7 @@ struct ToolPanel: View {
                     } else {
                         if session.tool.showsHistogram && showsHistogram {
                             AdjustmentCard(title: "Histogram", isExpanded: session.cardExpanded("workspace.histogram")) {
-                                HistogramGraph(
-                                    histogram: session.histogram,
-                                    showsShadowClipping: $session.showsShadowClipping,
-                                    showsHighlightClipping: $session.showsHighlightClipping,
-                                    onHoverShadows: { session.isPeekingShadowClipping = $0 },
-                                    onHoverHighlights: { session.isPeekingHighlightClipping = $0 }
-                                )
-                                .frame(height: Size.histogramHeight)
+                                LiveHistogram(session: session)
                                 CaptureLine(info: session.info)
                             }
                         }
@@ -239,6 +232,23 @@ struct ToolPanel: View {
         .overlay(RoundedRectangle(cornerRadius: Radius.panel).strokeBorder(Color.panelBorder, lineWidth: 0.5))
         .environment(\.commitEdit, CommitAction(owner: ObjectIdentifier(session)) { [session] in session.commitNow(named: nil) })
         .environment(\.dragRange, DragRangeHint(owner: ObjectIdentifier(session)) { [session] ranges in session.dragRanges = ranges })
+    }
+}
+
+/// Keep per-frame histogram observation confined to the graph, so a
+/// drag does not invalidate the inspector, menus or slider rows.
+private struct LiveHistogram: View {
+    @Bindable var session: PhotoSession
+
+    var body: some View {
+        HistogramGraph(
+            histogram: session.histogram,
+            showsShadowClipping: $session.showsShadowClipping,
+            showsHighlightClipping: $session.showsHighlightClipping,
+            onHoverShadows: { session.isPeekingShadowClipping = $0 },
+            onHoverHighlights: { session.isPeekingHighlightClipping = $0 }
+        )
+        .frame(height: Size.histogramHeight)
     }
 }
 

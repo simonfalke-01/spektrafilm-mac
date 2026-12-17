@@ -11,7 +11,10 @@ import SpektraEngine
 final class PostPreviewFrame: @unchecked Sendable {
     let surface: IOSurface
 
-    init(_ surface: IOSurface) {
+    let histogram: Histogram
+
+    init(_ surface: IOSurface, histogram: Histogram) {
+        self.histogram = histogram
         self.surface = surface
         surface.incrementUseCount()
     }
@@ -43,6 +46,9 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private let pDehazeApply: MTLComputePipelineState
     private let pToneExposure: MTLComputePipelineState
     private let pFinishROMM: MTLComputePipelineState
+    private let pHistogram: MTLComputePipelineState
+    private let histogramCounts: MTLBuffer
+    private static let histogramBytes = (4 * Histogram.binCount + 2) * MemoryLayout<UInt32>.stride
     private let pResampleScan: MTLComputePipelineState
     private var displayScan: (key: FrameCacheKey, buffer: MTLBuffer)?
     private let pFinishSurface: MTLComputePipelineState
@@ -214,6 +220,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
               let pDehazeApply = pipe("post_dehaze_apply"),
               let pToneExposure = pipe("post_tone_exposure"),
               let pFinishROMM = pipe("post_finish_romm"),
+              let pHistogram = pipe("post_histogram"),
+              let histogramCounts = device.makeBuffer(length: Self.histogramBytes, options: .storageModeShared),
               let pResampleScan = pipe("post_resample_scan"),
               let pFinishSurface = pipe("post_finish_surface"),
               let pFusedSurface = pipe("post_fused_surface"),
@@ -249,6 +257,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         self.pDehazeApply = pDehazeApply
         self.pToneExposure = pToneExposure
         self.pFinishROMM = pFinishROMM
+        self.pHistogram = pHistogram
+        self.histogramCounts = histogramCounts
         self.pResampleScan = pResampleScan
         self.pFinishSurface = pFinishSurface
         self.pFusedSurface = pFusedSurface
@@ -328,7 +338,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width,
                                                                 height: height, mipmapped: false)
             desc.storageMode = .shared
-            desc.usage = .shaderWrite
+            desc.usage = [.shaderRead, .shaderWrite]
             guard let texture = device.makeTexture(descriptor: desc, iosurface: surface, plane: 0) else { return nil }
             target = (surface, texture)
             surfaces.append(target)
@@ -339,7 +349,17 @@ final class NativePostDevelopMetal: @unchecked Sendable {
                              finishPipe: pFinishSurface, fusedPipe: pFusedSurface,
                              width: width, height: height, params: params, stats: stats,
                              frameLUTs: tables, cacheKey: cacheKey) else { return nil }
-        return PostPreviewFrame(target.surface)
+        // The command buffer has completed and the renderer lock still owns
+        // the counter buffer. Snapshot only the 1,026 counters for this frame.
+        let bins = histogramCounts.contents().assumingMemoryBound(to: UInt32.self)
+        let n = Histogram.binCount
+        func channel(_ index: Int) -> [Double] {
+            (0..<n).map { Double(bins[index * n + $0]) }
+        }
+        let size = Histogram.sampleSize(width: width, height: height)
+        let histogram = Histogram.normalized(channel(0), channel(1), channel(2), channel(3),
+            shadows: Int(bins[4 * n]), highlights: Int(bins[4 * n + 1]), count: size.width * size.height)
+        return PostPreviewFrame(target.surface, histogram: histogram)
     }
 
     /// Renders `image` (ROMM RGB) through PV15.4 Post-Develop directly to a Display P3 `CGImage` on GPU.
@@ -788,6 +808,21 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
     // MARK: - Complete PV15.4 Metal Pipeline Encoding
 
+    // Count the finished Display P3 surface in the same submission, with no
+    // full-size readback, color conversion, extra GPU wait or UI-thread scan.
+    private func encodeHistogram(_ cmd: MTLCommandBuffer, surface: MTLTexture) -> Bool {
+        guard let encoder = cmd.makeComputeCommandEncoder() else { return false }
+        memset(histogramCounts.contents(), 0, Self.histogramBytes)
+        let size = Histogram.sampleSize(width: surface.width, height: surface.height)
+        var grid = SIMD2(UInt32(size.width), UInt32(size.height))
+        encoder.setTexture(surface, index: 0)
+        encoder.setBuffer(histogramCounts, offset: 0, index: 0)
+        encoder.setBytes(&grid, length: MemoryLayout<SIMD2<UInt32>>.stride, index: 1)
+        dispatch(encoder, pHistogram, width: size.width, height: size.height)
+        encoder.endEncoding()
+        return true
+    }
+
     private func encodePipeline(
         image: RGBImage,
         input: MTLBuffer,
@@ -909,6 +944,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             enc.setBuffer(colorGradeBuf, offset: 0, index: 9)
             dispatch(enc, fusedPipe, width: width, height: height)
             enc.endEncoding()
+            if let outputSurface, !encodeHistogram(cmd, surface: outputSurface) { return false }
             cmd.commit()
             cmd.waitUntilCompleted()
             return cmd.status == .completed
@@ -1037,6 +1073,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         encFin.setBuffer(colorGradeBuf, offset: 0, index: 7)
         dispatch(encFin, finishPipe, width: width, height: height)
         encFin.endEncoding()
+        if let outputSurface, !encodeHistogram(cmd, surface: outputSurface) { return false }
 
         cmd.commit()
         cmd.waitUntilCompleted()
@@ -1050,6 +1087,24 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private static let metalSource = """
     #include <metal_stdlib>
     using namespace metal;
+
+    kernel void post_histogram(texture2d<float, access::sample> image [[texture(0)]],
+                               device atomic_uint *bins [[buffer(0)]],
+                               constant uint2 &grid [[buffer(1)]],
+                               uint2 gid [[thread_position_in_grid]]) {
+        if (any(gid >= grid)) return;
+        constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+        const float2 uv = (float2(gid) + 0.5f) / float2(grid);
+        // A BGRA texture is sampled in logical RGB order.
+        const uint3 c = uint3(image.sample(linearSampler, uv).rgb * 255.0f + 0.5f);
+        const uint luma = (2126u*c.r + 7152u*c.g + 722u*c.b) / 10000u;
+        atomic_fetch_add_explicit(bins + c.r, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(bins + 256 + c.g, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(bins + 512 + c.b, 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(bins + 768 + luma, 1u, memory_order_relaxed);
+        if (any(c == 0u)) atomic_fetch_add_explicit(bins + 1024, 1u, memory_order_relaxed);
+        if (any(c == 255u)) atomic_fetch_add_explicit(bins + 1025, 1u, memory_order_relaxed);
+    }
 
     kernel void post_resample_scan(device const packed_float3 *src [[buffer(0)]],
                                    device packed_float3 *dst [[buffer(1)]],

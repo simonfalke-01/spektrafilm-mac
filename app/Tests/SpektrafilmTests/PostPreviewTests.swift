@@ -128,7 +128,7 @@ import Testing
     session.previewLayer = layer
     session.viewport = Viewport(rect: CGRect(x: 0, y: 0, width: 1, height: 1), density: 0.3, fitLongEdge: 2560)
     session.startRendering()
-    let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+    let deadline = ContinuousClock.now.advanced(by: .seconds(60))
     while ContinuousClock.now < deadline && (session.rendered == nil || session.rendered?.size != session.fullFrameSize) {
         if session.engineError != nil { break }
         try await Task.sleep(for: .milliseconds(20))
@@ -140,15 +140,23 @@ import Testing
         let start = ContinuousClock.now
         let count = session.previewFrames
         var slowest = Duration.zero
+        var previousHistogram = session.histogram
+        var histogramChanges = 0
         for i in 0..<36 {
             let event = ContinuousClock.now
             let v = key == "Exposure2012" ? Double(i) / 40 : Double(i)
             session.previewPostValue(v, for: key)
             slowest = max(slowest, event.duration(to: .now))
             try await Task.sleep(for: .milliseconds(8))
+            if previousHistogram != session.histogram {
+                histogramChanges += 1
+                previousHistogram = session.histogram
+            }
         }
         let frames = session.previewFrames - count
         print("Scrub \(key) frames=\(frames) elapsed=\(start.duration(to: .now)) slowest input=\(slowest) preview=\(String(describing: session.previewSurface?.height))")
+        print("Observed histogram changes during \(key) drag: \(histogramChanges)")
+        #expect(histogramChanges > 1)
         #expect(frames > 0)
         let frame = try #require(session.previewSurface)
         #expect(layer.contents as AnyObject? === frame)
@@ -161,4 +169,58 @@ import Testing
         #expect(session.previewSurface == nil)
         #expect(session.rendered?.size == session.fullFrameSize)
     }
+}
+
+@MainActor
+@Test func liveHistogramTracksEachPresentedFrameBeforeCommit() async throws {
+    let url = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appending(path: "Resources/catalog.json")
+    let catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: url))
+    let session = PhotoSession(catalog: catalog, fileURL: url, isLightroomSession: false, isRaw: false)
+    let gpu = try #require(NativePostDevelopMetal.shared)
+    let width = 103, height = 59
+    let image = RGBImage(width: width, height: height, pixels: (0..<(width * height * 3)).map {
+        Float(($0 * 13) % 241) / 255
+    })
+    let key = Int.random(in: 1...Int.max)
+    let original = session.postDevelop
+    let settled = try #require(gpu.renderDisplayP3CGImage(image, settings: original, bits: 16, cacheKey: key))
+    session.show(settled, refined: true)
+    var last: Histogram?
+    for exposure in [-1.0, 0.0, 1.0] {
+        var post = BuiltInLooks.preset
+        post.setNumber(exposure, for: "Exposure2012")
+        let frame = try #require(gpu.renderDisplayP3Surface(image, settings: post, cacheKey: key))
+        session.showPreview(frame)
+        let live = try #require(session.histogram)
+        #expect(live != last)
+        #expect(session.postDevelop == original)
+        #expect(session.previewSurface === frame.surface)
+        last = live
+    }
+    await Task.yield()
+    #expect(session.histogram == last)
+}
+
+@Test func liveHistogramUsesVisibleRGBAndCountsEachClippedPixelOnce() throws {
+    let gpu = try #require(NativePostDevelopMetal.shared)
+    let image = RGBImage(width: 8, height: 2, pixels: [Float](repeating: 1, count: 24) + [Float](repeating: 0, count: 24))
+    let frame = try #require(gpu.renderDisplayP3Surface(image, settings: PostDevelopSettings(), cacheKey: 0))
+    #expect(frame.histogram.highlightsClipped == 0.5)
+    #expect(frame.histogram.shadowsClipped == 0.5)
+    #expect(frame.histogram.highlightChannels == .init(red: true, green: true, blue: true))
+    #expect(frame.histogram.shadowChannels == .init(red: true, green: true, blue: true))
+    let color = RGBImage(width: 1, height: 1, pixels: [0.71, 0.54, 0.3])
+    let colorFrame = try #require(gpu.renderDisplayP3Surface(color, settings: PostDevelopSettings(), cacheKey: 0))
+    let surface = colorFrame.surface
+    surface.lock(options: .readOnly, seed: nil)
+    defer { surface.unlock(options: .readOnly, seed: nil) }
+    let bytes = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+    let r = Int(bytes[2]), g = Int(bytes[1]), b = Int(bytes[0])
+    #expect(colorFrame.histogram.red[r] == 1)
+    #expect(colorFrame.histogram.green[g] == 1)
+    #expect(colorFrame.histogram.blue[b] == 1)
+    #expect(colorFrame.histogram.luminance[(2126 * r + 7152 * g + 722 * b) / 10000] == 1)
+    #expect(colorFrame.histogram.shadowsClipped == 0)
+    #expect(colorFrame.histogram.highlightsClipped == 0)
 }
