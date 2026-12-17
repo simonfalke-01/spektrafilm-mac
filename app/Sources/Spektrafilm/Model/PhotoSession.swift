@@ -276,7 +276,8 @@ final class PhotoSession {
     var rendered: NSImage? { didSet { if let image = rendered?.cgImage(forProposedRect: nil, context: nil, hints: nil) { analyse(image) } } }
     /// The live preview while editing: drawn by the GPU straight into a surface the canvas
     /// shows without copying. Cleared when an exact render arrives.
-    var previewSurface: IOSurface?
+    private var postFrame: PostPreviewFrame?
+    var previewSurface: IOSurface? { postFrame?.surface }
     var previewSize: CGSize?
     var original: NSImage?
     /// Full uncropped display frame in source orientation, for interactive non-destructive cropping.
@@ -307,6 +308,25 @@ final class PhotoSession {
 
     func startRendering() { pipeline?.open() }
 
+    // An in-progress slider is local to its row. Publishing the whole
+    // PostDevelopSettings dictionary here would invalidate every control.
+    func previewPostValue(_ value: Double, for key: String) {
+        var post = postDevelop
+        post.setNumber(value, for: key)
+        pipeline?.scrubPost(post)
+    }
+
+    func finishPostValue(_ value: Double, for key: String) {
+        var post = postDevelop
+        post.setNumber(value, for: key)
+        if post == postDevelop {
+            // The slider returned to its start. Clear any in-flight preview.
+            pipeline?.adjustmentsChanged()
+        } else {
+            postDevelop = post
+        }
+    }
+
     func refreshPostDevelop() {
         if postDevelop.isActive { pipeline?.adjustmentsChanged() }
     }
@@ -314,7 +334,7 @@ final class PhotoSession {
     func show(_ image: CGImage, refined: Bool) {
         if !refined { previewFrames += 1 }
         rendered = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
-        previewSurface = nil
+        postFrame = nil
         isShowingRefined = refined
     }
 
@@ -322,13 +342,14 @@ final class PhotoSession {
     /// Preview frames shown so far (for measuring how well the canvas keeps up).
     @ObservationIgnored private(set) var previewFrames = 0
 
-    func showPreview(_ surface: IOSurface, size: CGSize, histogramImage: CGImage?) {
+    func showPreview(_ frame: PostPreviewFrame) {
         previewFrames += 1
-        previewSurface = surface
-        previewSize = size
+        postFrame = frame
+        previewSize = CGSize(width: frame.surface.width, height: frame.surface.height)
         isShowingRefined = false
-        if let histogramImage { analyse(histogramImage) }
     }
+
+    func clearPreview() { postFrame = nil }
 
     func setThumbnail(_ image: NSImage, key: String) {
         if key.hasPrefix("film:") { filmThumbnails[String(key.dropFirst(5))] = image }

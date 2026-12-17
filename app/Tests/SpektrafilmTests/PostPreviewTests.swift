@@ -1,3 +1,5 @@
+import AppKit
+import IOSurface
 import Foundation
 import SpektraEngine
 import Testing
@@ -62,4 +64,52 @@ import Testing
         visible = next
         print("Full resolution \(w)x\(h) \(control) \(elapsed)")
     }
+}
+
+@Test func livePostSurfaceMatchesDisplayPixelsAndKeepsPreviousFrame() throws {
+    let renderer = try #require(NativePostDevelopMetal.shared)
+    let w = 103, h = 59
+    let image = RGBImage(width: w, height: h, pixels: (0..<(w*h*3)).map { Float($0 % 233) / 232 })
+    let id = Int.random(in: 1...Int.max)
+    var previous: PostPreviewFrame?
+    for settings in [PostDevelopSettings(), BuiltInLooks.preset] {
+        let frame = try #require(renderer.renderDisplayP3Surface(image, settings: settings, cacheKey: id))
+        let surface = frame.surface
+        #expect(surface !== previous?.surface)
+        #expect(surface.width == w && surface.height == h)
+        let cg = try #require(renderer.renderDisplayP3CGImage(image, settings: settings, bits: 8, cacheKey: id))
+        let target = try #require(cg.dataProvider?.data) as Data
+        surface.lock(options: .readOnly, seed: nil)
+        defer { surface.unlock(options: .readOnly, seed: nil) }
+        let pixels = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+        var peak = 0
+        for y in 0..<h {
+            for i in 0..<(w * 4) {
+                peak = max(peak, abs(Int(pixels[y * surface.bytesPerRow + i]) - Int(target[y * cg.bytesPerRow + i])))
+            }
+        }
+        #expect(peak <= 1)
+        previous = frame
+    }
+}
+
+@MainActor
+@Test func postScrubCommitsOnlyTheLastValueAndUndoesOnce() throws {
+    let url = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appending(path: "Resources/catalog.json")
+    let catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: url))
+    let session = PhotoSession(catalog: catalog, fileURL: url, isLightroomSession: false, isRaw: false)
+    session.start(with: BuiltInLooks.look)
+    let original = session.postDevelop
+    let undo = UndoManager()
+    session.undoManager = undo
+    for value in -100...100 { session.previewPostValue(Double(value), for: "Shadows2012") }
+    #expect(session.postDevelop == original)
+    #expect(!undo.canUndo)
+    session.finishPostValue(100, for: "Shadows2012")
+    session.commitNow(named: nil)
+    #expect(session.postDevelop.number("Shadows2012") == 100)
+    undo.undo()
+    #expect(session.postDevelop == original)
+    #expect(!undo.canUndo)
 }

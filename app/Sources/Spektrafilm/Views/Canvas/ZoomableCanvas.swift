@@ -236,7 +236,7 @@ final class CanvasHostView: NSView {
             content.frame = CGRect(origin: .zero, size: base)
         }
 
-        let renderedCG = cgImage(session.rendered)
+        let renderedCG = session.previewSurface == nil ? cgImage(session.rendered) : nil
         // the live preview is a GPU surface shown as is; otherwise the last exact render
         if let surface = session.previewSurface {
             if document.filmLayer.contents as AnyObject? !== surface { document.filmLayer.contents = surface }

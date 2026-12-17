@@ -201,6 +201,14 @@ struct SliderRow: View {
     var labelWidth: CGFloat = Compact.label
     var valueWidth: CGFloat = Compact.value
     var onEditingChanged: ((Bool) -> Void)?
+    var onScrub: ((Double) -> Void)?
+    var onScrubEnd: ((Double) -> Void)?
+
+    @State private var scrubValue: Double?
+    private var displayedValue: Double { scrubValue ?? value }
+    private var readout: Binding<Double> {
+        Binding { displayedValue } set: { value = $0 }
+    }
 
     @Environment(\.dragRange) private var dragRange
     @Environment(\.commitEdit) private var commitEdit
@@ -215,7 +223,7 @@ struct SliderRow: View {
     @State private var resetTrigger = 0
 
     private var span: Double { range.upperBound - range.lowerBound }
-    private var isAtDefault: Bool { abs(value - defaultValue) <= span * 0.0005 }
+    private var isAtDefault: Bool { abs(displayedValue - defaultValue) <= span * 0.0005 }
 
     var body: some View {
         HStack(spacing: Space.xs) {
@@ -227,7 +235,7 @@ struct SliderRow: View {
                 .frame(width: labelWidth, alignment: .leading)
                 .onTapGesture(count: 2, perform: reset)
             GeometryReader { geometry in
-                Track(fraction: fraction(value), origin: fraction(defaultValue), style: style,
+                Track(fraction: fraction(displayedValue), origin: fraction(defaultValue), style: style,
                       isHovering: isHoveringTrack, isDragging: isDragging,
                       isFine: isFineDragging, isAtOrigin: isAtDefault)
                     .contentShape(Rectangle())
@@ -237,7 +245,7 @@ struct SliderRow: View {
             .frame(height: Compact.rowHeight)
             .focusable(interactions: .activate)
             .onMoveCommand(perform: move)
-            EditableValue(value: $value, range: range, defaultValue: defaultValue, format: format,
+            EditableValue(value: readout, range: range, defaultValue: defaultValue, format: format,
                           isEmphasized: isDragging)
                 .frame(width: valueWidth)
         }
@@ -245,11 +253,14 @@ struct SliderRow: View {
         .opacity(isEnabled ? 1 : 0.4)
         .sensoryFeedback(.alignment, trigger: snapTrigger)
         .sensoryFeedback(.impact(weight: .light, intensity: 0.55), trigger: resetTrigger)
+        .onDisappear {
+            if scrubValue != nil { finishScrub(); commitEdit() }
+        }
         .help(help ?? "")
         .contextMenu { Button("Reset \(title)", action: reset) }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(title)
-        .accessibilityValue(format.string(value))
+        .accessibilityValue(format.string(displayedValue))
         .accessibilityAdjustableAction { direction in nudge(direction == .increment ? step : -step) }
     }
 
@@ -277,17 +288,24 @@ struct SliderRow: View {
                 isFineDragging = fine
                 var next: Double
                 if fine {
-                    if fineAnchor == nil { fineAnchor = drag.location.x; fineStart = value }
+                    if fineAnchor == nil { fineAnchor = drag.location.x; fineStart = displayedValue }
                     next = fineStart + Double((drag.location.x - (fineAnchor ?? 0)) / usable) * span * 0.1
                 } else {
                     fineAnchor = nil
                     next = range.lowerBound + Double((drag.location.x - Track.thumbWidth / 2) / usable) * span
                     if abs(next - defaultValue) < span * 0.015 {
-                        if value != defaultValue { snapTrigger += 1 }
+                        if displayedValue != defaultValue { snapTrigger += 1 }
                         next = defaultValue
                     }
                 }
-                value = min(max(next, range.lowerBound), range.upperBound)
+                let clamped = min(max(next, range.lowerBound), range.upperBound)
+                guard clamped != displayedValue else { return }
+                if let onScrub {
+                    scrubValue = clamped
+                    onScrub(clamped)
+                } else {
+                    value = clamped
+                }
             }
             .onEnded { _ in
                 let wasSuppressed = suppressDrag
@@ -296,10 +314,17 @@ struct SliderRow: View {
                 suppressDrag = false
                 fineAnchor = nil
                 if !wasSuppressed {
+                    finishScrub()
                     onEditingChanged?(false)
                     commitEdit()
                 }
             }
+    }
+
+    private func finishScrub() {
+        guard let last = scrubValue else { return }
+        scrubValue = nil
+        if let onScrubEnd { onScrubEnd(last) } else { value = last }
     }
 
     private func move(_ direction: MoveCommandDirection) {

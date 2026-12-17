@@ -1,9 +1,23 @@
 import CoreGraphics
+import IOSurface
 import Foundation
 import Metal
 import MetalPerformanceShaders
 import simd
 import SpektraEngine
+
+/// A completed GPU frame. Keep its surface out of the pool until both the
+/// session and the window server have finished presenting it.
+final class PostPreviewFrame: @unchecked Sendable {
+    let surface: IOSurface
+
+    init(_ surface: IOSurface) {
+        self.surface = surface
+        surface.incrementUseCount()
+    }
+
+    deinit { surface.decrementUseCount() }
+}
 
 /// Hyper-optimized Apple Silicon Metal + MetalPerformanceShaders (MPS) compute engine for
 /// Adobe Lightroom Classic 15.5.1 (CameraRaw 18.5.1 / PV15.4) Post-Develop in Linear ProPhoto RGB.
@@ -29,6 +43,9 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private let pDehazeApply: MTLComputePipelineState
     private let pToneExposure: MTLComputePipelineState
     private let pFinishROMM: MTLComputePipelineState
+    private let pFinishSurface: MTLComputePipelineState
+    private let pFusedSurface: MTLComputePipelineState
+    private var surfaces: [(surface: IOSurface, texture: MTLTexture)] = []
     private let pFinishP3_8: MTLComputePipelineState
     private let pFinishP3_16: MTLComputePipelineState
     private let pFusedROMM: MTLComputePipelineState
@@ -195,6 +212,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
               let pDehazeApply = pipe("post_dehaze_apply"),
               let pToneExposure = pipe("post_tone_exposure"),
               let pFinishROMM = pipe("post_finish_romm"),
+              let pFinishSurface = pipe("post_finish_surface"),
+              let pFusedSurface = pipe("post_fused_surface"),
               let pFinishP3_8 = pipe("post_finish_p3_8"),
               let pFinishP3_16 = pipe("post_finish_p3_16"),
               let pFusedROMM = pipe("post_fused_romm"),
@@ -227,6 +246,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         self.pDehazeApply = pDehazeApply
         self.pToneExposure = pToneExposure
         self.pFinishROMM = pFinishROMM
+        self.pFinishSurface = pFinishSurface
+        self.pFusedSurface = pFusedSurface
         self.pFinishP3_8 = pFinishP3_8
         self.pFinishP3_16 = pFinishP3_16
         self.pFusedROMM = pFusedROMM
@@ -250,6 +271,46 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     }
 
     // MARK: - Public GPU Render API
+
+    /// Interactive preview writes to the layer's backing store. The settled
+    /// image and exports still use their original precision and color paths.
+    func renderDisplayP3Surface(_ image: RGBImage, settings: PostDevelopSettings, cacheKey: Int) -> PostPreviewFrame? {
+        let params = NativePostDevelop.Params(settings)
+        lock.lock()
+        defer { lock.unlock() }
+        let width = image.width, height = image.height
+        guard width > 0, height > 0, image.pixels.count == width * height * 3,
+              let input = uploadOrCached(image, cacheKey: cacheKey),
+              ensureScratch(width: width, height: height, needTextures: params.needsSpatial, needROMMOutput: false)
+        else { return nil }
+
+        surfaces.removeAll { $0.surface.width != width || $0.surface.height != height }
+        let target: (surface: IOSurface, texture: MTLTexture)
+        if let available = surfaces.first(where: { !$0.surface.isInUse }) {
+            target = available
+        } else {
+            guard surfaces.count < 3,
+                  let surface = IOSurface(properties: [.width: width, .height: height, .bytesPerElement: 4,
+                                                       .pixelFormat: 0x42475241]) else { return nil }
+            if let icc = ColorSpaceOption.displayP3.space.copyICCData() {
+                IOSurfaceSetValue(surface, kIOSurfaceICCProfile, icc)
+            }
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width,
+                                                                height: height, mipmapped: false)
+            desc.storageMode = .shared
+            desc.usage = .shaderWrite
+            guard let texture = device.makeTexture(descriptor: desc, iosurface: surface, plane: 0) else { return nil }
+            target = (surface, texture)
+            surfaces.append(target)
+        }
+        let stats = cachedOrAnalyzeScene(image, params: params, cacheKey: cacheKey)
+        let tables = NativePostDevelop.FrameLUTs(params: params, stats: stats)
+        guard encodePipeline(image: image, input: input, outputBuf: nil, outputSurface: target.texture,
+                             finishPipe: pFinishSurface, fusedPipe: pFusedSurface,
+                             width: width, height: height, params: params, stats: stats,
+                             frameLUTs: tables, cacheKey: cacheKey) else { return nil }
+        return PostPreviewFrame(target.surface)
+    }
 
     /// Renders `image` (ROMM RGB) through PV15.4 Post-Develop directly to a Display P3 `CGImage` on GPU.
     func renderDisplayP3CGImage(
@@ -700,7 +761,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private func encodePipeline(
         image: RGBImage,
         input: MTLBuffer,
-        outputBuf: MTLBuffer,
+        outputBuf: MTLBuffer?,
+        outputSurface: MTLTexture? = nil,
         finishPipe: MTLComputePipelineState,
         fusedPipe: MTLComputePipelineState,
         width: Int,
@@ -805,7 +867,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         if !params.needsSpatial {
             guard let enc = cmd.makeComputeCommandEncoder() else { return false }
             enc.setBuffer(input, offset: 0, index: 0)
-            enc.setBuffer(outputBuf, offset: 0, index: 1)
+            if let outputSurface { enc.setTexture(outputSurface, index: 6) }
+            else { enc.setBuffer(outputBuf, offset: 0, index: 1) }
             enc.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 2)
             enc.setBuffer(blacksBuf, offset: 0, index: 3)
             enc.setBuffer(contrastBuf, offset: 0, index: 4)
@@ -933,7 +996,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         encFin.setTexture(tFineTex, index: 3)
         encFin.setTexture(clarTex, index: 4)
         encFin.setTexture(sBlurTex, index: 5)
-        encFin.setBuffer(outputBuf, offset: 0, index: 0)
+        if let outputSurface { encFin.setTexture(outputSurface, index: 6) }
+        else { encFin.setBuffer(outputBuf, offset: 0, index: 0) }
         encFin.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 1)
         encFin.setBuffer(contrastBuf, offset: 0, index: 2)
         encFin.setBuffer(parametricBuf, offset: 0, index: 3)
@@ -1590,6 +1654,25 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         outBuf[gid.y * u.flags5.z + gid.x] = uchar4(q.z, q.y, q.x, 255);
     }
 
+    kernel void post_fused_surface(
+        device const float* inBuf [[buffer(0)]],
+        texture2d<float, access::write> display [[texture(6)]],
+        constant PostUniforms& u [[buffer(2)]],
+        device const float* blacksLUT [[buffer(3)]],
+        device const float* contrastLUT [[buffer(4)]],
+        device const float* parametricLUT [[buffer(5)]],
+        device const float* pointCurveLUT [[buffer(6)]],
+        device const float4* rgbCurvesLUT [[buffer(7)]],
+        device const float4* hueLUT [[buffer(8)]],
+        device const float4* gradeLUT [[buffer(9)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        if (gid.x >= u.flags5.z || gid.y >= u.flags5.w) return;
+        float3 lin = runFusedCore(gid, inBuf, u, blacksLUT, contrastLUT, parametricLUT, pointCurveLUT, rgbCurvesLUT, hueLUT, gradeLUT);
+        float3 p3 = encodeSRGB_3(kProPhotoToDisplayP3 * lin);
+        display.write(float4(clamp01(p3), 1.0f), gid);
+    }
+
     kernel void post_fused_p3_16(
         device const float* inBuf [[buffer(0)]],
         device ushort4* outBuf [[buffer(1)]],
@@ -1957,6 +2040,31 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         float3 p3 = encodeSRGB_3(kProPhotoToDisplayP3 * lin);
         uchar3 q = uchar3(clamp01(p3) * 255.0f + 0.5f);
         outBuf[gid.y * w + gid.x] = uchar4(q.z, q.y, q.x, 255);
+    }
+
+    kernel void post_finish_surface(
+        texture2d<float, access::read> workTex [[texture(0)]],
+        texture2d<float, access::read> guideTex [[texture(1)]],
+        texture2d<float, access::read> texMedTex [[texture(2)]],
+        texture2d<float, access::read> texFineTex [[texture(3)]],
+        texture2d<float, access::sample> clarAB [[texture(4)]],
+        texture2d<float, access::read> sharpBlurTex [[texture(5)]],
+        texture2d<float, access::write> display [[texture(6)]],
+        constant PostUniforms& u [[buffer(1)]],
+        device const float* contrastLUT [[buffer(2)]],
+        device const float* parametricLUT [[buffer(3)]],
+        device const float* pointCurveLUT [[buffer(4)]],
+        device const float4* rgbCurvesLUT [[buffer(5)]],
+        device const float4* hueLUT [[buffer(6)]],
+        device const float4* gradeLUT [[buffer(7)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = workTex.get_width(), h = workTex.get_height();
+        if (gid.x >= w || gid.y >= h) return;
+        float3 lin = runFinishCore(gid, workTex, guideTex, texMedTex, texFineTex, clarAB, sharpBlurTex,
+                                   u, contrastLUT, parametricLUT, pointCurveLUT, rgbCurvesLUT, hueLUT, gradeLUT);
+        float3 p3 = encodeSRGB_3(kProPhotoToDisplayP3 * lin);
+        display.write(float4(clamp01(p3), 1.0f), gid);
     }
 
     kernel void post_finish_p3_16(

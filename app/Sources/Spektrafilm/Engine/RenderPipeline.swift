@@ -11,6 +11,8 @@ final class RenderPipeline {
     private var actualPixelsTask: Task<Void, Never>?
     private var cropPreviewTask: Task<Void, Never>?
     private var pendingDraft: (look: Look, source: SourceSettings, exact: Bool, full: Bool, generation: Int)?
+    private var scrubTask: Task<Void, Never>?
+    private var pendingPost: PostDevelopSettings?
     private var fullScanKey: NativeRenderer.PostPreviewKey?
     private var thumbs: Task<Void,Never>?
     private var currentFrame: CGImage?
@@ -27,6 +29,7 @@ final class RenderPipeline {
 
     func open() {
         guard let session = owner else { return }
+        endScrub()
         fullScanKey = nil
         opening?.cancel()
         rendering?.cancel()
@@ -68,6 +71,7 @@ final class RenderPipeline {
 
     func reframe() {
         guard ready, let session = owner else { open(); return }
+        endScrub()
         fullScanKey = nil
         opening?.cancel()
         rendering?.cancel()
@@ -102,7 +106,49 @@ final class RenderPipeline {
         }
     }
 
+    func endScrub() {
+        scrubTask?.cancel()
+        scrubTask = nil
+        pendingPost = nil
+        owner?.clearPreview()
+    }
+
+    func scrubPost(_ post: PostDevelopSettings) {
+        guard ready, let session = owner else { return }
+        pendingPost = post
+        guard scrubTask == nil else { return }
+        var look = session.adjustments.look
+        look.camera.compensationEV = session.displayedExposure
+        let source = session.sourceSettings
+        let key = NativeRenderer.PostPreviewKey(look: look, source: source, exact: exact)
+        scrubTask = Task(priority: .userInitiated) { [weak self, weak session, renderer] in
+            while !Task.isCancelled, let self, let session, var settings = pendingPost {
+                pendingPost = nil
+                for key in session.bypassedPostKeys { settings.values.removeValue(forKey: key) }
+                if !session.showsShadowClippingOverlay && !session.showsHighlightClippingOverlay,
+                   let live = await renderer.scrubPost(settings, scan: key) {
+                    guard !Task.isCancelled else { return }
+                    session.showPreview(live)
+                } else {
+                    guard !Task.isCancelled else { return }
+                    var temporary = look
+                    temporary.post = settings
+                    let actual = fullScanKey == key
+                    if let image = try? await renderer.render(temporary, source: source,
+                                                             pass: actual ? .actualPixels : .live, exact: key.exact),
+                       !Task.isCancelled {
+                        session.show(image, refined: false)
+                    }
+                }
+            }
+            if !Task.isCancelled { self?.scrubTask = nil }
+        }
+    }
+
     func adjustmentsChanged(sourceChanged: Bool = false, reframeOnly: Bool = false) {
+        scrubTask?.cancel()
+        scrubTask = nil
+        pendingPost = nil
         if sourceChanged {
             if reframeOnly { reframe() } else { open() }
             return

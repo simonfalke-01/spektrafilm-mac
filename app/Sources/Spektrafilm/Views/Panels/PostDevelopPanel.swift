@@ -476,7 +476,9 @@ struct PostDevelopPanel: View {
         } set: {
             session.postDevelop.setNumber($0, for: key)
         }, range: range, defaultValue: fallback, format: format, step: step, style: style,
-        labelWidth: labelWidth, valueWidth: valueWidth)
+        labelWidth: labelWidth, valueWidth: valueWidth,
+        onScrub: { session.previewPostValue($0, for: key) },
+        onScrubEnd: { session.finishPostValue($0, for: key) })
     }
 
     private func apply(_ preset: PostDevelopSettings) {
