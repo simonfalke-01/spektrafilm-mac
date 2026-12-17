@@ -34,9 +34,13 @@ extension SourceSettings {
     /// `forDisplay`, a RAW is developed as the system shows it instead (its standard contrast and
     /// exposure), for the original the canvas compares against; white balance and lens correction
     /// are the same either way, so the two line up.
-    func decode(_ url: URL, lens info: LensInfo?, gpu: GPU, forDisplay: Bool = false) throws -> CIImage {
+    func decode(_ url: URL, lens info: LensInfo?, gpu: GPU, forDisplay: Bool = false, previewEdge: Float? = nil) throws -> CIImage {
         if url.isRawImage {
             guard let raw = CIRAWFilter(imageURL: url) else { throw PipelineError.invalid("Unsupported RAW image") }
+            if let previewEdge {
+                raw.isDraftModeEnabled = true
+                raw.scaleFactor = min(1, previewEdge / Float(max(raw.nativeSize.width, raw.nativeSize.height)))
+            }
             if !forDisplay {
                 raw.boostAmount = 0
                 raw.shadowBias = 0

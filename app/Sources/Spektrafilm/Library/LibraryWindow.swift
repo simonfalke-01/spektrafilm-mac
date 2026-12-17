@@ -247,7 +247,7 @@ private struct LibraryBrowser: View {
     private func cell(_ tile: LibraryTile, width: CGFloat) -> some View {
         let selected = library.selection.contains(tile.id)
         return LibraryCell(tile: tile, size: width, selected: selected, filenames: filenames,
-                           source: library.data.recipes[tile.photo.recipe]?.source ?? SourceSettings()) {
+                           edits: library.data.recipes[tile.photo.recipe] ?? .original) {
             library.toggle(tile.group)
         }
         .id(tile.id)
@@ -358,14 +358,19 @@ private struct LibraryBrowser: View {
 actor LibraryThumbnails {
     static let shared = LibraryThumbnails()
     private let cache = NSCache<NSString, CGImage>()
+    private lazy var renderer = NativeRenderer(allowLightroom: false)
     private let context = CIContext(options: [.cacheIntermediates: false])
     init() { cache.totalCostLimit = 192 * 1024 * 1024 }
 
-    func image(_ photo: LibraryPhoto, source: SourceSettings) -> CGImage? {
+    func image(_ photo: LibraryPhoto, edits: Adjustments) async -> CGImage? {
         guard !Task.isCancelled else { return nil }
         let key = photo.previewKey as NSString
         if let image = cache.object(forKey: key) { return image }
-        guard let input = CGImageSourceCreateWithURL(photo.url as CFURL, nil) else { return nil }
+        if photo.edited, let image = try? await renderer.catalogPreview(photo, edits: edits) {
+            cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
+            return image
+        }
+        guard !Task.isCancelled, let input = CGImageSourceCreateWithURL(photo.url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -382,7 +387,7 @@ actor LibraryThumbnails {
             original = decoded.transformed(by: .init(scaleX: scale, y: scale))
         } else { return nil }
         let oriented = CatalogMetadata.oriented(original, from: embedded, to: target)
-        let framed = source.framed(oriented)
+        let framed = edits.source.framed(oriented)
         guard !Task.isCancelled, let image = context.createCGImage(framed, from: framed.extent) else { return nil }
         cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         return image
@@ -398,7 +403,7 @@ private struct LibraryCell: View {
     let size: CGFloat
     let selected: Bool
     let filenames: Bool
-    let source: SourceSettings
+    let edits: Adjustments
     let toggle: () -> Void
     @State private var preview: CGImage?
     @State private var unavailable = false
@@ -450,7 +455,7 @@ private struct LibraryCell: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
         .help(photo.path)
         .task(id: photo.previewKey) {
-            let image = await LibraryThumbnails.shared.image(photo, source: source)
+            let image = await LibraryThumbnails.shared.image(photo, edits: edits)
             guard !Task.isCancelled else { return }
             preview = image
             unavailable = image == nil

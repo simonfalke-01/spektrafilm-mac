@@ -56,7 +56,7 @@ final class LooksStore {
     private let defaults: UserDefaults
     var defaultLookID: UUID? {
         // An empty selection means the user explicitly chose None.
-        didSet { defaults.set(defaultLookID?.uuidString ?? "", forKey: "defaultLookID") }
+        didSet { defaults.set(defaultLookID?.uuidString ?? "", forKey: "openPhoto.defaultLookID") }
     }
 
     private let fileURL: URL
@@ -73,10 +73,13 @@ final class LooksStore {
         if let data = try? Data(contentsOf: fileURL), let decoded = try? LookMigration.savedLooks(from: data) {
             userLooks = decoded.filter { $0.id != BuiltInLooks.look.id }
         }
-        if let stored = defaults.string(forKey: "defaultLookID") {
+        // Earlier versions saved the bundled starter look without an explicit choice.
+        // Preserve personal defaults and honor future opt-ins, including the built-in look.
+        if let stored = defaults.string(forKey: "openPhoto.defaultLookID") {
             defaultLookID = UUID(uuidString: stored)
         } else {
-            defaultLookID = nil
+            let legacy = defaults.string(forKey: "defaultLookID").flatMap(UUID.init(uuidString:))
+            defaultLookID = legacy == BuiltInLooks.look.id ? nil : legacy
         }
     }
 

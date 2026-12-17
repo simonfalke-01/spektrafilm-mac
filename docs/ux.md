@@ -102,3 +102,27 @@ looks library, paper browser, Lightroom Classic round trip.
 A control is enabled only when it can affect the current photo. Keep unavailable tools visible and dimmed, with the same behavior in the inspector, toolbar, menus and keyboard shortcuts. A change in availability must preserve the surrounding layout.
 
 In No Film mode, photographers can select a stock, adjust the source, crop, apply a Post-Develop preset and export. Film exposure, development chemistry, grain, halation, printing and scanning depend on a selected stock. Choosing No Film preserves independent adjustments. Opening a catalog photo restores its saved edits and leaves untouched photos ungraded.
+
+## Catalog browsing
+
+The date sidebar follows the capture day recorded at the camera. A Lightroom stack keeps its cover and order, and takes its date from the original RAW when available. Standalone files use the EXIF capture date, then the file creation date. Selecting a date narrows the grid. Use the Select button beside a day to include the visible photos from that day in a batch. Expand stacks and pairs first to target their individual members.
+
+| Shortcut | Catalog action |
+| --- | --- |
+| ⌘L | Browse the catalog |
+| ⇧⌘I | Import in place or copy to a destination |
+| ⌘R | Refresh linked catalogs |
+| Arrow keys | Move through the grid |
+| Shift-click or Shift-arrow | Extend selection |
+| ⌘-click | Toggle a photo in the selection |
+| ⌘A / ⌘D | Select all visible photos / deselect |
+| Return | Open the selected photo |
+| ⇧⌘G in the editor | Return to the catalog |
+| ⇧⌘C / ⇧⌘V | Copy / paste adjustments |
+| ⌘G / ⇧⌘G | Group / unstack local photos |
+| ⌘E | Export the selection |
+| ⇧⌘R | Reveal selected files in Finder |
+| Delete | Remove references from Spektrafilm |
+| ⌘Delete | Confirm moving selected original files to the Trash |
+
+Removing a linked photo excludes it from the Spektrafilm view on future syncs. Restore Last Removal reverses the last catalog removal in the current session. Moving files to the Trash affects every app that uses those originals.

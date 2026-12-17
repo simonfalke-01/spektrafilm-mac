@@ -88,9 +88,36 @@ actor NativeRenderer {
         return pipe
     }
 
+    /// Visible catalog cells share this renderer. No full-size film buffers or files are produced.
+    func catalogPreview(_ photo: LibraryPhoto, edits: Adjustments) throws -> CGImage {
+        try Task.checkCancellation()
+        let url = photo.url
+        let look = edits.look
+        let pipe = try selected(look)
+        let lens = url.isRawImage && edits.source.lens.enabled ? NativeLens.info(url) : nil
+        let decoded = try edits.source.decode(url, lens: lens, gpu: pipe.gpu, forDisplay: !look.hasFilm, previewEdge: 640)
+        let embedded = CGImageSourceCreateWithURL(url as CFURL, nil).map(CatalogMetadata.embedded) ?? .up
+        let original = CatalogMetadata.oriented(decoded, from: embedded, to: CatalogMetadata.orientation(photo.orientation))
+        let framed = edits.source.framed(original)
+        let image = RGBImage.scaledDown(framed, maxPixels: 640)
+        try Task.checkCancellation()
+        let input = RGBImage(rendering: image)
+        var parameters = try look.parameters(for: pipe, exact: false, preview: true,
+            output: look.post.isActive ? .proPhoto : .displayP3, source: edits.source)
+        parameters.camera.filmFormatMm *= max(framed.extent.width, framed.extent.height) / max(original.extent.width, original.extent.height)
+        let scan = try pipe.process(input, parameters: parameters, fast: true, digested: true)
+        let output = try finishPost(scan, settings: look.post, output: .displayP3, linear: false, pipeline: pipe, draft: true)
+        return try pipe.picture(output)
+    }
+
+    private var balanceUsesFilm = false
     private var balanceFilter: CIRAWFilter?
     func whiteBalancePreview(_ url: URL, source: SourceSettings, look: Look) throws -> CGImage {
         try Task.checkCancellation()
+        if balanceUsesFilm != look.hasFilm {
+            balanceUsesFilm = look.hasFilm
+            balanceFilter = nil
+        }
         guard let raw = balanceFilter ?? CIRAWFilter(imageURL: url) else { throw PipelineError.invalid("Unsupported RAW image") }
         if balanceFilter == nil {
             raw.isDraftModeEnabled = true

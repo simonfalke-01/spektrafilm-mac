@@ -60,7 +60,7 @@ import ImageIO
     #expect(!hidden.photos.contains { $0.id == photo.id })
     try await store.restore([photo])
     if let sample = refreshed.photos.first(where: { $0.name == "20261214_untitled_-27.tif" }) {
-        let preview = try #require(await LibraryThumbnails.shared.image(sample, source: SourceSettings()))
+        let preview = try #require(await LibraryThumbnails.shared.image(sample, edits: .original))
         #expect(preview.height > preview.width)
     }
     try await store.disconnect(path)
@@ -80,6 +80,9 @@ import ImageIO
     let edits = try #require(edited.recipes.values.first)
     #expect(edits.look.post == BuiltInLooks.preset)
     #expect(!edits.look.hasFilm)
+    let item = try #require(edited.photos.first)
+    let preview = try await NativeRenderer(allowLightroom: false).catalogPreview(item, edits: edits)
+    #expect(max(preview.width, preview.height) <= 640)
     let existing = dir.appending(path: "source-film.tif")
     try Data("keep".utf8).write(to: existing)
     let renderer = NativeRenderer(allowLightroom: false)

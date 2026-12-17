@@ -26,6 +26,8 @@ import Testing
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: file)
     }
+    #expect(LooksStore(fileURL: file, defaults: defaults).defaultLook == nil)
+    defaults.set(BuiltInLooks.look.id.uuidString, forKey: "defaultLookID")
     let store = LooksStore(fileURL: file, defaults: defaults)
     #expect(store.defaultLook == nil)
     let builtIn = try #require(store.looks.first)
