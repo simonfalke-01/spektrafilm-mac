@@ -87,7 +87,7 @@ enum NativePostDevelop {
         let logP9999: Float      // stats + 0xa0 (p99.99% of log2(L + eps))
         let logMax: Float        // stats + 0xa8 (max of log2(L + eps))
         let logMean: Float       // stats + 0xb0 (mean of log2(L + eps))
-        let midLog: Float        // stats + 0x10 (ProPhoto 1.8 trimmed perceptual mean in log2(L + eps), 0x4e3180..0x4e3344)
+        let midLog: Float        // stats + 0x10 (sRGB-encoded trimmed mean expressed as log2(L + eps), 0x4e3180..0x4e3344)
         let logSkew: Float       // stats + 0xd0 (skewness of log2(L + eps))
 
         init(
@@ -135,7 +135,6 @@ enum NativePostDevelop {
         let pixelCount = width * height
         guard pixelCount > 0 else { return .neutral }
 
-        let luts = TransferLUTs.shared
         let baseEps = 1.0 / 4096.0
         let epsD = params.exposureEV > 0 ? min(baseEps, baseEps * exp2(Double(-params.exposureEV))) : baseEps
         let eps = Float(epsD)
@@ -143,58 +142,28 @@ enum NativePostDevelop {
         // Measure the same log-luminance pyramid level as the local tone map.
         var (samples, w, h) = logLuminanceProxy(image: image, params: params, eps: eps)
         while max(w, h) > 127 { (samples, w, h) = reducePyramid(samples, w: w, h: h) }
-        let lumSamples = filteredLogSamples(samples, eps: eps).map { max(0, exp2f($0) - eps) }
-        let n = lumSamples.count
+        let logs = filteredLogSamples(samples, eps: eps)
+        let n = logs.count
+        let bounds = toneBounds(logs, eps: eps)
+        let logP0001 = Double(bounds.low)
+        let logP9999 = Double(bounds.high)
+        let logP01 = Double(logs[n / 100])
+        let logP99 = Double(logs[n * 99 / 100])
+        let logMax = Double(logs[n - 1])
+        let midLog = bounds.mid
+        let midLin = max(0, exp2(midLog) - epsD)
 
-        @inline(__always) func idx(_ p: Double) -> Int {
-            min(n - 1, max(0, Int(floor(Double(n) * p))))
-        }
-
-        let i0001 = idx(0.0001)
-        let i01 = idx(0.01)
-        let i99 = idx(0.99)
-        let i9999 = idx(0.9999)
-
-        let logP0001 = log2(Double(lumSamples[i0001]) + epsD)
-        let logP01 = log2(Double(lumSamples[i01]) + epsD)
-        let logP99 = log2(Double(lumSamples[i99]) + epsD)
-        let logP9999 = log2(Double(lumSamples[i9999]) + epsD)
-        let logMax = log2(Double(lumSamples[n - 1]) + epsD)
-
-        // Exact mean, variance, skewness in log2(L + eps) (`0x4e2ef4..0x4e2ff0`)
-        var sumLog = 0.0
-        for v in lumSamples { sumLog += log2(Double(v) + epsD) }
-        let logMean = sumLog / Double(n)
-
+        // Keep the original log samples for moments, without a float exp/log round trip.
+        let logMean = logs.reduce(0.0) { $0 + Double($1) } / Double(n)
         var m2 = 0.0
         var m3 = 0.0
-        for v in lumSamples {
-            let d = log2(Double(v) + epsD) - logMean
-            let d2 = d * d
-            m2 += d2
-            m3 += d2 * d
+        for value in logs {
+            let d = Double(value) - logMean
+            m2 += d * d
+            m3 += d * d * d
         }
         let variance = m2 / Double(n)
         let logSkew = variance > 1e-12 ? (m3 / Double(n)) / pow(variance, 1.5) : 0.0
-
-        // Exact stats + 0x10 (`midLog` from `0x4e3180..0x4e3344`):
-        // ProPhoto 1.8 perceptual average of linear luminance trimmed to [p0.01%, p99.99%].
-        let lMin = Double(lumSamples[i0001])
-        let lMax = Double(lumSamples[i9999])
-        let midLin: Double
-        if lMax - lMin > 1e-12, i9999 >= i0001 {
-            let invSpan = 1.0 / (lMax - lMin)
-            var sumEnc = 0.0
-            for i in i0001...i9999 {
-                let u = min(1.0, max(0.0, (Double(lumSamples[i]) - lMin) * invSpan))
-                sumEnc += Double(luts.encodePro18(Float(u)))
-            }
-            let avgEnc = sumEnc / Double(i9999 - i0001 + 1)
-            midLin = lMin + (lMax - lMin) * PostDevelopSettings.proPhoto18Decode(avgEnc)
-        } else {
-            midLin = lMin
-        }
-        let midLog = log2(max(0.0, midLin) + epsD)
 
         // Exact 0x432770 exposure split. Positive Whites transfers up to 2*Whites
         // stops from the shoulder into the linear exposure component.
@@ -2102,22 +2071,24 @@ enum NativePostDevelop {
         }
     }
 
-    // GP-Reduce/Expand (0x1014a8): sample at pixel centers, renormalizing the
-    // truncated Gaussian at each boundary. Odd dimensions use the actual scale.
-    private static func resamplePyramid(_ source: [Float], sw: Int, sh: Int, tw: Int, th: Int) -> [Float] {
+    // GP-Reduce and Expand use edge_repeat. Keep the complete Gaussian
+    // support, clamping source addresses only after calculating the weights.
+    static func resamplePyramid(_ source: [Float], sw: Int, sh: Int, tw: Int, th: Int) -> [Float] {
         func taps(from count: Int, to target: Int) -> [[(Int, Float)]] {
             let scale = Double(count) / Double(target)
             let radius = max(1.0, scale)
             return (0..<target).map { i in
                 let center = (Double(i) + 0.5) * scale - 0.5
-                let start = max(0, Int(floor(center - 2 * radius)) + 1)
-                let end = min(count, Int(ceil(center + 2 * radius)))
+                let start = Int(floor(center - 2 * radius)) + 1
+                let end = Int(ceil(center + 2 * radius))
                 let weights = (start..<end).map { j in
                     let x = (Double(j) - center) / radius
                     return exp(-2 * x * x)
                 }
                 let sum = weights.reduce(0, +)
-                return weights.enumerated().map { (start + $0.offset, Float($0.element / sum)) }
+                return weights.enumerated().map { offset, weight in
+                    (min(count - 1, max(0, start + offset)), Float(weight / sum))
+                }
             }
         }
         var rows = source
@@ -2169,6 +2140,28 @@ enum NativePostDevelop {
             sigmaLin = res
         }
         return log2f(eps + sigmaLin)
+    }
+
+    // The statistics routine at 0x4e3180 uses the sRGB transfer functions
+    // at 0xed19a0 / 0xed1a28 for both the original and collapsed pyramid.
+    static func toneBounds(_ sortedLogs: [Float], eps: Float) -> (low: Float, high: Float, mid: Double) {
+        let count = sortedLogs.count
+        let first = count / 10_000
+        let last = count * 9_999 / 10_000
+        let low = sortedLogs[first], high = sortedLogs[last]
+        guard high > low else { return (low, high, Double(low)) }
+        let minimum = max(0, exp2(Double(low)) - Double(eps))
+        let maximum = max(0, exp2(Double(high)) - Double(eps))
+        let span = maximum - minimum
+        guard span > 0 else { return (low, high, Double(low)) }
+        var sum = 0.0
+        for logValue in sortedLogs[first...last] {
+            let linear = max(0, exp2(Double(logValue)) - Double(eps))
+            sum += PostDevelopSettings.curveEncode((linear - minimum) / span)
+        }
+        let average = sum / Double(last - first + 1)
+        let midpoint = minimum + span * PostDevelopSettings.curveDecode(average)
+        return (low, high, log2(midpoint + Double(eps)))
     }
 
     private static func filteredLogSamples(_ samples: [Float], eps: Float) -> [Float] {
@@ -2270,29 +2263,8 @@ enum NativePostDevelop {
         // CameraRaw recenters the collapsed pyramid so its perceptual midpoint matches stats1,
         // then caps positive delta at four stops before the per-pixel kernel consumes it.
         let filteredBase = filteredLogSamples(baseAtStatsLevel ?? baseMap, eps: eps)
-        let statsCount = filteredBase.count
-        let lowIndex = min(statsCount - 1, max(0, Int(floor(Double(statsCount) * 0.0001))))
-        let highIndex = min(statsCount - 1, max(0, Int(floor(Double(statsCount) * 0.9999))))
-        let baseLo = filteredBase[lowIndex]
-        let baseHi = filteredBase[highIndex]
-        let luts = TransferLUTs.shared
-        var sumEnc = 0.0
-        if baseHi > baseLo {
-            let loLinear = max(0, exp2(Double(baseLo)) - Double(eps))
-            let hiLinear = max(loLinear, exp2(Double(baseHi)) - Double(eps))
-            let invLinearSpan = 1.0 / max(1e-12, hiLinear - loLinear)
-            for value in filteredBase[lowIndex...highIndex] {
-                let linear = max(0, exp2(Double(value)) - Double(eps))
-                let u = Float(min(1.0, max(0.0, (linear - loLinear) * invLinearSpan)))
-                sumEnc += Double(luts.encodePro18(u))
-            }
-        }
-        let trimmedCount = max(1, highIndex - lowIndex + 1)
-        let avgEnc = Float(sumEnc / Double(trimmedCount))
-        let loLinear = max(0, exp2f(baseLo) - eps)
-        let hiLinear = max(loLinear, exp2f(baseHi) - eps)
-        let baseMid = log2f(loLinear + (hiLinear - loLinear) * luts.decodePro18(avgEnc) + eps)
-        let baseShift = stats.midLog - baseMid
+        let base = toneBounds(filteredBase, eps: eps)
+        let baseShift = stats.midLog - Float(base.mid)
 
         var packed = [SIMD2<Float>](repeating: .zero, count: n)
         for i in 0..<n {
@@ -2302,9 +2274,9 @@ enum NativePostDevelop {
         // eps = 2^(-12 - max(EV, 0)). Translate both ramps by the same EV.
         let offset = logEps + 12
         let s17 = stats.logP0001 + offset
-        let s18 = baseLo + baseShift + offset
+        let s18 = base.low + baseShift + offset
         let s19 = stats.logP9999 + offset
-        let s20 = baseHi + baseShift + offset
+        let s20 = base.high + baseShift + offset
         let s27 = stats.midLog + offset
         let minL = stats.minimumLuminance
 

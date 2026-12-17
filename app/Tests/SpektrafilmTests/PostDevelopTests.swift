@@ -454,3 +454,34 @@ import Testing
         }
     }
 }
+
+@Test func tonePyramidExtendsTheBoundaryBeforeFiltering() {
+    // A half-scale Gaussian centered at x=0.5 is symmetric. All taps
+    // left of the image sample pixel zero, so that pixel has half the weight.
+    let impulse: [Float] = [1, 0, 0, 0, 0, 0, 0, 0]
+    let reduced = NativePostDevelop.resamplePyramid(impulse, sw: 8, sh: 1, tw: 4, th: 1)
+    #expect(abs(reduced[0] - 0.5) < 1e-6)
+    let vertical = NativePostDevelop.resamplePyramid(impulse.reversed(), sw: 1, sh: 8, tw: 1, th: 4)
+    #expect(abs(vertical[3] - 0.5) < 1e-6)
+    let expanded = NativePostDevelop.resamplePyramid([1, 0, 0, 0], sw: 4, sh: 1, tw: 8, th: 1)
+    let weights = (-2...1).map { exp(-2 * pow(Double($0) + 0.25, 2)) }
+    let expected = 1 - weights[3] / weights.reduce(0, +)
+    #expect(abs(Double(expanded[0]) - expected) < 1e-6)
+    let constant = NativePostDevelop.resamplePyramid(Array(repeating: -3.0, count: 15),
+                                                    sw: 3, sh: 5, tw: 2, th: 3)
+    #expect(constant.allSatisfy { abs($0 + 3) < 1e-5 })
+}
+
+@Test func sceneMidpointUsesSRGBOnRangeNormalizedLinearLuminance() {
+    // The two endpoints normalize to 0 and 1. Their mean in encoded space
+    // is 0.5. Decode it before rescaling into the measured luminance range.
+    let pixels: [Float] = [0.2, 0.2, 0.2, 0.8, 0.8, 0.8]
+    var settings = PostDevelopSettings()
+    settings.setNumber(31, for: "Shadows2012")
+    let stats = NativePostDevelop.analyzeScene(RGBImage(width: 2, height: 1, pixels: pixels),
+                                              params: NativePostDevelop.Params(settings))
+    let low = exp2(Double(stats.logP0001))
+    let high = exp2(Double(stats.logP9999))
+    let expected = log2(low + (high - low) * pow(0.555 / 1.055, 2.4))
+    #expect(abs(Double(stats.midLog) - expected) < 1e-6)
+}
