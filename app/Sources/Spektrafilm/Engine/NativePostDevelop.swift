@@ -2188,7 +2188,7 @@ enum NativePostDevelop {
     }
 
     /// Computes CameraRaw 18.5.1's exact Fast Local Laplacian base tone map (`0x517ed8` + `0x5194c4`)
-    /// and PV15.4 `0x945ea8` statistics from a downsampled `log2(L + eps)` proxy (`maxDim <= 384`).
+    /// and PV15.4 `0x945ea8` statistics from a downsampled `log2(L + eps)` proxy (`maxDim <= 512`).
     private static func buildToneMapField(logLProxy: [Float], pw: Int, ph: Int, stats: SceneStats) -> ToneMapField {
         let n = pw * ph
         let eps = stats.eps
@@ -2338,11 +2338,11 @@ enum NativePostDevelop {
     private static func logLuminanceProxy(image: RGBImage, params: Params, eps: Float) -> ([Float], Int, Int) {
         let width = image.width
         let height = image.height
-        let maxDim = max(width, height)
-        let targetMax = 384
-        let scale = maxDim > targetMax ? Double(targetMax) / Double(maxDim) : 1.0
-        let pw = max(1, Int((Double(width) * scale).rounded()))
-        let ph = max(1, Int((Double(height) * scale).rounded()))
+        var pw = width, ph = height
+        while max(pw, ph) > 512 {
+            pw = (pw + 1) / 2
+            ph = (ph + 1) / 2
+        }
         let luts = TransferLUTs.shared
 
         var logLProxy = [Float](repeating: log2f(eps), count: pw * ph)
@@ -2368,13 +2368,13 @@ enum NativePostDevelop {
                             let p = (row + sx) * 3
                             let lin = applyWBAndCalibration(SIMD3(base[p], base[p + 1], base[p + 2]),
                                                             params: params, luts: luts)
-                            sumL += max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z)
+                            sumL += log2f(max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z) + eps)
                             cnt += 1
                             sx += xStep
                         }
                         sy += yStep
                     }
-                    logLProxy[py * pw + px] = log2f(sumL / Float(max(1, cnt)) + eps)
+                    logLProxy[py * pw + px] = sumL / Float(max(1, cnt))
                 }
             }
         }
@@ -2383,11 +2383,11 @@ enum NativePostDevelop {
 
     /// Computes `ToneMapField` from linear `workLin` buffer (post WB/Calibration/Dehaze) for CPU path.
     private static func computeToneMapField(workLin: [Float], width: Int, height: Int, stats: SceneStats) -> ToneMapField {
-        let maxDim = max(width, height)
-        let targetMax = 384
-        let scale = maxDim > targetMax ? Double(targetMax) / Double(maxDim) : 1.0
-        let pw = max(1, Int((Double(width) * scale).rounded()))
-        let ph = max(1, Int((Double(height) * scale).rounded()))
+        var pw = width, ph = height
+        while max(pw, ph) > 512 {
+            pw = (pw + 1) / 2
+            ph = (ph + 1) / 2
+        }
         let eps = stats.eps
 
         var logLProxy = [Float](repeating: log2f(eps), count: pw * ph)
@@ -2411,13 +2411,13 @@ enum NativePostDevelop {
                         var sx = x0
                         while sx < x1 {
                             let p = (row + sx) * 3
-                            sumL += max(0, 0.30 * base[p] + 0.59 * base[p + 1] + 0.11 * base[p + 2])
+                            sumL += log2f(max(0, 0.30 * base[p] + 0.59 * base[p + 1] + 0.11 * base[p + 2]) + eps)
                             cnt += 1
                             sx += xStep
                         }
                         sy += yStep
                     }
-                    logLProxy[py * pw + px] = log2f(sumL / Float(max(1, cnt)) + eps)
+                    logLProxy[py * pw + px] = sumL / Float(max(1, cnt))
                 }
             }
         }
