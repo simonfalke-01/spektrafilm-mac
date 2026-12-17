@@ -225,8 +225,8 @@ final class RenderPipeline {
                     let directActual = await renderer.hasActualPixelsCache(for: look, source: source, exact: quality)
                     frame = try await renderer.render(look, source: source, pass: directActual ? .actualPixels : .full, exact: quality)
                     settledIsActual = directActual
-                    session?.lightroomNotice = (wantsLightroom && !LightroomPostRenderer.isReady)
-                        ? "Lightroom Classic render catalog is not connected. Showing Native preview. Open the Spektrafilm Render catalog in Lightroom Classic, or set Renderer to Automatic in Settings."
+                    session?.lightroomNotice = (look.post.isActive && PostRenderMode.current == .lightroom && !LightroomPostRenderer.isReady)
+                        ? "Lightroom Classic render catalog is not connected. Using Native for preview and export. Open the Spektrafilm Render catalog in Lightroom Classic, or set Renderer to Automatic in Settings."
                         : nil
                 }
                 guard !Task.isCancelled, let self, let session, currentGeneration == id else { return }

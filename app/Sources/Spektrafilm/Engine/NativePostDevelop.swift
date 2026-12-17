@@ -16,7 +16,7 @@ enum PostRenderMode: String, CaseIterable, Identifiable {
     static var current: Self {
         UserDefaults.standard.string(forKey: "postRenderMode").flatMap(Self.init(rawValue:)) ?? .automatic
     }
-    var usesLightroom: Bool { self == .lightroom || (self == .automatic && LightroomPostRenderer.isReady) }
+    var usesLightroom: Bool { self != .native && LightroomPostRenderer.isReady }
 }
 
 /// Native SDR finishing in encoded ProPhoto RGB (ISO 22028-2 ROMM RGB), implementing
