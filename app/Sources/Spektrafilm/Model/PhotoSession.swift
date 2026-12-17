@@ -134,7 +134,7 @@ final class PhotoSession {
     var expandedPanels: Set<String> = ["basic"]
     /// Optional inspector cards explicitly revealed by the user via the panel '+' menu.
     var shownModules: Set<String> = []
-    var tool = Tool.film
+    var tool = Tool.film { didSet { if tool != oldValue { pipeline?.toolChanged() } } }
 
     func showsModule(_ id: String, active: Bool) -> Bool {
         active || shownModules.contains(id)
@@ -276,9 +276,9 @@ final class PhotoSession {
     var rendered: NSImage? { didSet { if let image = rendered?.cgImage(forProposedRect: nil, context: nil, hints: nil) { analyse(image) } } }
     /// The live preview while editing: drawn by the GPU straight into a surface the canvas
     /// shows without copying. Cleared when an exact render arrives.
-    private var postFrame: PostPreviewFrame?
+    @ObservationIgnored weak var previewLayer: CALayer?
+    @ObservationIgnored private var postFrame: PostPreviewFrame?
     var previewSurface: IOSurface? { postFrame?.surface }
-    var previewSize: CGSize?
     var original: NSImage?
     /// Full uncropped display frame in source orientation, for interactive non-destructive cropping.
     var uncroppedOriginal: NSImage?
@@ -345,7 +345,9 @@ final class PhotoSession {
     func showPreview(_ frame: PostPreviewFrame) {
         previewFrames += 1
         postFrame = frame
-        previewSize = CGSize(width: frame.surface.width, height: frame.surface.height)
+        // A changing surface does not change the document layout, scroll
+        // position, zoom or viewport. Publish only the layer's contents.
+        previewLayer?.contents = frame.surface
         isShowingRefined = false
     }
 

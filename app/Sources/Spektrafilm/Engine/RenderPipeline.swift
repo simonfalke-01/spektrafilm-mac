@@ -18,7 +18,7 @@ final class RenderPipeline {
     private var currentFrame: CGImage?
     private var currentFrameIsActualPixels = false
     private var ready = false
-    private var thumbnailsReady = false
+    private var nextThumbnail = 0
     private(set) var currentGeneration = 0
     private var exact: Bool { UserDefaults.standard.bool(forKey: "exactRendering") }
     private var alwaysFullResPreview: Bool {
@@ -38,8 +38,9 @@ final class RenderPipeline {
         cancelDraft()
         cropPreviewTask?.cancel()
         thumbs?.cancel()
+        thumbs = nil
         ready = false
-        thumbnailsReady = false
+        nextThumbnail = 0
         currentFrame = nil
         currentFrameIsActualPixels = false
         currentGeneration += 1
@@ -80,6 +81,7 @@ final class RenderPipeline {
         cancelDraft()
         cropPreviewTask?.cancel()
         thumbs?.cancel()
+        thumbs = nil
         currentFrame = nil
         currentFrameIsActualPixels = false
         currentGeneration += 1
@@ -125,12 +127,18 @@ final class RenderPipeline {
             while !Task.isCancelled, let self, let session, var settings = pendingPost {
                 pendingPost = nil
                 for key in session.bypassedPostKeys { settings.values.removeValue(forKey: key) }
-                if !session.showsShadowClippingOverlay && !session.showsHighlightClippingOverlay,
-                   let live = await renderer.scrubPost(settings, scan: key) {
-                    guard !Task.isCancelled else { return }
+                let displayEdge = session.isFitting && !session.wantsLoupe && !session.wantsHalationLoupe
+                    ? session.viewport?.fitLongEdge : nil
+                let result = await renderer.scrubPost(settings, scan: key, displayLongEdge: displayEdge)
+                guard !Task.isCancelled else { return }
+                switch result {
+                case .frame(let live):
                     session.showPreview(live)
-                } else {
-                    guard !Task.isCancelled else { return }
+                case .busy:
+                    // Core Animation still owns every surface. Do not enqueue
+                    // a full 16-bit CGImage conversion behind the in-flight frames.
+                    continue
+                case .unavailable:
                     var temporary = look
                     temporary.post = settings
                     let actual = fullScanKey == key
@@ -234,10 +242,7 @@ final class RenderPipeline {
                     session.filmCurves = try await renderer.curves(look, source: source)
                 }
                 try Task.checkCancellation()
-                if !thumbnailsReady {
-                    thumbnailsReady = true
-                    scheduleThumbnails(look)
-                }
+                scheduleThumbnails(look)
                 upgradeToActualPixelsIfNeeded()
                 // Only a visible crop overlay needs an additional uncropped render.
                 if session.isCropping { prepareCropPreview() }
@@ -384,12 +389,29 @@ final class RenderPipeline {
         }
     }
 
-    private func scheduleThumbnails(_ base: Look) {
+    // The thumbnail and photo passes share the film pipeline. Never submit
+    // offscreen stock work while the user is in Develop.
+    func toolChanged() {
         guard let session = owner else { return }
+        if session.tool == .develop {
+            thumbs?.cancel()
+            thumbs = nil
+        } else if ready, currentFrame != nil {
+            scheduleThumbnails(session.adjustments.look)
+        }
+    }
+
+    private func scheduleThumbnails(_ base: Look) {
+        guard let session = owner, session.tool != .develop, thumbs == nil else { return }
         let catalog = session.catalog, source = session.sourceSettings
-        thumbs = Task(priority: .utility) { [weak session, renderer] in
-            for stock in catalog.films + catalog.papers {
+        let stocks = catalog.films + catalog.papers
+        guard nextThumbnail < stocks.count else { return }
+        let start = nextThumbnail
+        thumbs = Task(priority: .utility) { [weak self, weak session, renderer] in
+            defer { if !Task.isCancelled { self?.thumbs = nil } }
+            for index in start..<stocks.count {
                 guard !Task.isCancelled, session != nil else { return }
+                let stock = stocks[index]
                 let film = catalog.film(stock.id) != nil
                 var look = base
                 if film {
@@ -405,6 +427,8 @@ final class RenderPipeline {
                     guard !Task.isCancelled else { return }
                     session?.setThumbnail(NSImage(frameImage: image), key: (film ? "film:" : "paper:") + stock.id)
                 } catch { if !Task.isCancelled { session?.engineError = error.localizedDescription } }
+                guard !Task.isCancelled else { return }
+                self?.nextThumbnail = index + 1
             }
         }
     }

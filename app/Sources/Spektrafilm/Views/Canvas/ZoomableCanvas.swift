@@ -187,6 +187,7 @@ final class CanvasHostView: NSView {
         addSubview(scrollView)
         addSubview(seam)
         seam.onDrag = { [weak self] x in self?.dragSeam(to: x) }
+        session.previewLayer = document.filmLayer
         document.onDoubleClick = { [weak self] point in self?.toggleZoom(at: point) }
 
         let center = NotificationCenter.default
@@ -236,7 +237,8 @@ final class CanvasHostView: NSView {
             content.frame = CGRect(origin: .zero, size: base)
         }
 
-        let renderedCG = session.previewSurface == nil ? cgImage(session.rendered) : nil
+        let rendered = session.rendered
+        let renderedCG = session.previewSurface == nil ? cgImage(rendered) : nil
         // the live preview is a GPU surface shown as is; otherwise the last exact render
         if let surface = session.previewSurface {
             if document.filmLayer.contents as AnyObject? !== surface { document.filmLayer.contents = surface }
@@ -319,7 +321,7 @@ final class CanvasHostView: NSView {
     }
 
     private func imageSize() -> CGSize {
-        session.fullFrameSize ?? session.original?.size ?? session.rendered?.size ?? session.previewSize ?? CGSize(width: 3000, height: 2000)
+        session.fullFrameSize ?? session.original?.size ?? session.rendered?.size ?? CGSize(width: 3000, height: 2000)
     }
 
     private func cgImage(_ image: NSImage?) -> CGImage? {

@@ -43,6 +43,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private let pDehazeApply: MTLComputePipelineState
     private let pToneExposure: MTLComputePipelineState
     private let pFinishROMM: MTLComputePipelineState
+    private let pResampleScan: MTLComputePipelineState
+    private var displayScan: (key: FrameCacheKey, buffer: MTLBuffer)?
     private let pFinishSurface: MTLComputePipelineState
     private let pFusedSurface: MTLComputePipelineState
     private var surfaces: [(surface: IOSurface, texture: MTLTexture)] = []
@@ -212,6 +214,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
               let pDehazeApply = pipe("post_dehaze_apply"),
               let pToneExposure = pipe("post_tone_exposure"),
               let pFinishROMM = pipe("post_finish_romm"),
+              let pResampleScan = pipe("post_resample_scan"),
               let pFinishSurface = pipe("post_finish_surface"),
               let pFusedSurface = pipe("post_fused_surface"),
               let pFinishP3_8 = pipe("post_finish_p3_8"),
@@ -246,6 +249,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         self.pDehazeApply = pDehazeApply
         self.pToneExposure = pToneExposure
         self.pFinishROMM = pFinishROMM
+        self.pResampleScan = pResampleScan
         self.pFinishSurface = pFinishSurface
         self.pFusedSurface = pFusedSurface
         self.pFinishP3_8 = pFinishP3_8
@@ -272,15 +276,41 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
     // MARK: - Public GPU Render API
 
+    // A fitted photo can have many sensor pixels per screen pixel. Integrate
+    // the original scan once per display size, before the interactive passes.
+    private func inputForDisplay(_ source: MTLBuffer, image: RGBImage, key: FrameCacheKey) -> MTLBuffer? {
+        if key.width == image.width && key.height == image.height { return source }
+        if key.id != 0, let cached = displayScan, cached.key == key { return cached.buffer }
+        guard let result = device.makeBuffer(length: key.area * 3 * MemoryLayout<Float>.stride, options: .storageModePrivate),
+              let command = queue.makeCommandBuffer(),
+              let encoder = command.makeComputeCommandEncoder() else { return nil }
+        var dimensions = SIMD4(UInt32(image.width), UInt32(image.height), UInt32(key.width), UInt32(key.height))
+        encoder.setBuffer(source, offset: 0, index: 0)
+        encoder.setBuffer(result, offset: 0, index: 1)
+        encoder.setBytes(&dimensions, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 2)
+        dispatch(encoder, pResampleScan, width: key.width, height: key.height)
+        encoder.endEncoding()
+        command.commit()
+        command.waitUntilCompleted()
+        guard command.status == .completed else { return nil }
+        if key.id != 0 { displayScan = (key, result) }
+        return result
+    }
+
     /// Interactive preview writes to the layer's backing store. The settled
     /// image and exports still use their original precision and color paths.
-    func renderDisplayP3Surface(_ image: RGBImage, settings: PostDevelopSettings, cacheKey: Int) -> PostPreviewFrame? {
+    func renderDisplayP3Surface(_ image: RGBImage, settings: PostDevelopSettings, cacheKey: Int, displayLongEdge: Int? = nil) -> PostPreviewFrame? {
         let params = NativePostDevelop.Params(settings)
         lock.lock()
         defer { lock.unlock() }
-        let width = image.width, height = image.height
-        guard width > 0, height > 0, image.pixels.count == width * height * 3,
-              let input = uploadOrCached(image, cacheKey: cacheKey),
+        let longEdge = max(image.width, image.height)
+        guard image.width > 0, image.height > 0, image.pixels.count == image.width * image.height * 3 else { return nil }
+        let scale = min(1.0, Double(max(1, displayLongEdge ?? longEdge)) / Double(longEdge))
+        let width = Int(ceil(Double(image.width) * scale))
+        let height = Int(ceil(Double(image.height) * scale))
+        let key = FrameCacheKey(id: cacheKey, width: width, height: height)
+        guard let source = uploadOrCached(image, cacheKey: cacheKey),
+              let input = inputForDisplay(source, image: image, key: key),
               ensureScratch(width: width, height: height, needTextures: params.needsSpatial, needROMMOutput: false)
         else { return nil }
 
@@ -1020,6 +1050,25 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private static let metalSource = """
     #include <metal_stdlib>
     using namespace metal;
+
+    kernel void post_resample_scan(device const packed_float3 *src [[buffer(0)]],
+                                   device packed_float3 *dst [[buffer(1)]],
+                                   constant uint4 &dims [[buffer(2)]],
+                                   uint2 gid [[thread_position_in_grid]]) {
+        if (any(gid >= dims.zw)) return;
+        float2 scale = float2(dims.xy) / float2(dims.zw);
+        float2 start = float2(gid) * scale;
+        float2 end = min(float2(gid + 1u) * scale, float2(dims.xy));
+        float3 sum = 0;
+        for (uint y = uint(start.y); y < uint(ceil(end.y)); y++) {
+            float wy = min(end.y, float(y + 1)) - max(start.y, float(y));
+            for (uint x = uint(start.x); x < uint(ceil(end.x)); x++) {
+                float wx = min(end.x, float(x + 1)) - max(start.x, float(x));
+                sum += float3(src[y * dims.x + x]) * (wx * wy);
+            }
+        }
+        dst[gid.y * dims.z + gid.x] = packed_float3(sum / (scale.x * scale.y));
+    }
 
     struct PostUniforms {
         float4 wbRow0, wbRow1, wbRow2;

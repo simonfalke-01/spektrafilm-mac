@@ -213,13 +213,22 @@ actor NativeRenderer {
 
     // Called only while dragging. Read the existing scan directly without
     // materializing an NSImage, rebuilding film parameters or querying Lightroom.
-    func scrubPost(_ settings: PostDevelopSettings, scan key: PostPreviewKey) -> PostPreviewFrame? {
-        guard !Task.isCancelled, let metal = NativePostDevelopMetal.shared else { return nil }
+    enum ScrubResult: Sendable {
+        case frame(PostPreviewFrame)
+        case unavailable
+        case busy
+    }
+
+    func scrubPost(_ settings: PostDevelopSettings, scan key: PostPreviewKey, displayLongEdge: Int?) -> ScrubResult {
+        guard !Task.isCancelled, let metal = NativePostDevelopMetal.shared else { return .unavailable }
         for cached in [postActualCache, postFullCache, postPreview] {
             guard let cached, cached.key == key else { continue }
-            return metal.renderDisplayP3Surface(cached.image, settings: settings, cacheKey: cached.cacheID)
+            guard let frame = metal.renderDisplayP3Surface(cached.image, settings: settings,
+                                                          cacheKey: cached.cacheID, displayLongEdge: displayLongEdge)
+            else { return .busy }
+            return .frame(frame)
         }
-        return nil
+        return .unavailable
     }
 
     func render(_ look: Look, source: SourceSettings? = nil, pass: Pass, exact: Bool) throws -> CGImage {

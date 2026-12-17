@@ -113,3 +113,52 @@ import Testing
     #expect(session.postDevelop == original)
     #expect(!undo.canUndo)
 }
+
+@MainActor
+@Test func measurePostScrubThroughSession() async throws {
+    guard let file = ProcessInfo.processInfo.environment["SFM_SCRUB_IMAGE"] else { return }
+    let catalogURL = URL(filePath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appending(path: "Resources/catalog.json")
+    let catalog = try JSONDecoder().decode(Catalog.self, from: Data(contentsOf: catalogURL))
+    let session = PhotoSession(catalog: catalog, fileURL: URL(filePath: file), isLightroomSession: false, isRaw: false)
+    session.start(with: BuiltInLooks.look)
+    session.tool = .develop
+    let layer = CALayer()
+    layer.actions = ["contents": NSNull()]
+    session.previewLayer = layer
+    session.viewport = Viewport(rect: CGRect(x: 0, y: 0, width: 1, height: 1), density: 0.3, fitLongEdge: 2560)
+    session.startRendering()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+    while ContinuousClock.now < deadline && (session.rendered == nil || session.rendered?.size != session.fullFrameSize) {
+        if session.engineError != nil { break }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    try #require(session.engineError == nil)
+    try #require(session.rendered != nil && session.rendered?.size == session.fullFrameSize)
+    for key in ["Exposure2012", "Vibrance", "Shadows2012", "IncrementalTemperature", "Contrast2012"] {
+        session.isFitting = key != "Contrast2012"
+        let start = ContinuousClock.now
+        let count = session.previewFrames
+        var slowest = Duration.zero
+        for i in 0..<36 {
+            let event = ContinuousClock.now
+            let v = key == "Exposure2012" ? Double(i) / 40 : Double(i)
+            session.previewPostValue(v, for: key)
+            slowest = max(slowest, event.duration(to: .now))
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        let frames = session.previewFrames - count
+        print("Scrub \(key) frames=\(frames) elapsed=\(start.duration(to: .now)) slowest input=\(slowest) preview=\(String(describing: session.previewSurface?.height))")
+        #expect(frames > 0)
+        let frame = try #require(session.previewSurface)
+        #expect(layer.contents as AnyObject? === frame)
+        let full = try #require(session.fullFrameSize)
+        let longest = Int(max(full.width, full.height))
+        #expect(max(frame.width, frame.height) == (session.isFitting ? min(longest, 2560) : longest))
+        session.finishPostValue(key == "Exposure2012" ? 0.875 : 35, for: key)
+        session.commitNow(named: nil)
+        try await Task.sleep(for: .milliseconds(180))
+        #expect(session.previewSurface == nil)
+        #expect(session.rendered?.size == session.fullFrameSize)
+    }
+}
