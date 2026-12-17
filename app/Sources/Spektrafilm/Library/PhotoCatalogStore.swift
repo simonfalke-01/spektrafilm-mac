@@ -142,6 +142,7 @@ actor PhotoCatalogStore {
         if !hasOrientation {
             try db.run("ALTER TABLE photos ADD COLUMN orientation TEXT NOT NULL DEFAULT ''")
         }
+        try db.run("CREATE TABLE IF NOT EXISTS excluded(id TEXT PRIMARY KEY)")
         try db.run("CREATE INDEX IF NOT EXISTS photo_source ON photos(source,visible)")
         try db.run("CREATE INDEX IF NOT EXISTS photo_recipe ON photos(recipe)")
         // Early catalogs seeded every import with a look. Only explicit changes set edited.
@@ -195,7 +196,7 @@ actor PhotoCatalogStore {
         try db.statement("SELECT path FROM sources WHERE connected=1 ORDER BY path").run { result.sources.append($0[0]) }
         try db.statement("""
             SELECT id,source,path,stack,position,copy,captured,rating,recipe,edited,orientation FROM photos
-            WHERE visible=1 AND (source='' OR source IN (SELECT path FROM sources WHERE connected=1))
+            WHERE visible=1 AND id NOT IN (SELECT id FROM excluded) AND (source='' OR source IN (SELECT path FROM sources WHERE connected=1))
             ORDER BY captured DESC, path COLLATE NOCASE, copy, id
             """).run { row in
             result.photos.append(LibraryPhoto(id: row[0], source: row[1], path: row[2], stack: row[3],
@@ -206,6 +207,7 @@ actor PhotoCatalogStore {
             let data = Data(row[1].utf8)
             result.recipes[row.int(0)] = try JSONDecoder().decode(Adjustments.self, from: data)
         }
+        result.orderByCapture()
         return result
     }
 
@@ -234,7 +236,7 @@ actor PhotoCatalogStore {
         }
     }
 
-    func add(_ urls: [URL], initial: Adjustments) throws {
+    func add(_ urls: [URL], initial: Adjustments, destination: URL? = nil) throws {
         let fm = FileManager.default
         var files = Set<String>()
         func collect(_ file: URL) {
@@ -252,6 +254,24 @@ actor PhotoCatalogStore {
             } else { collect(url) }
         }
         guard !files.isEmpty else { throw LibraryError(message: "No supported photos were found.") }
+        var copies = [URL]()
+        var committed = false
+        defer {
+            if !committed { for copy in copies { try? fm.removeItem(at: copy) } }
+        }
+        if let destination {
+            // Preserve each selected directory tree. Never replace an existing file.
+            for path in files.sorted() {
+                let original = URL(fileURLWithPath: path)
+                let root = urls.first { path.hasPrefix($0.standardizedFileURL.path + "/") }
+                let relative = root.map { String(path.dropFirst($0.standardizedFileURL.deletingLastPathComponent().path.count + 1)) } ?? original.lastPathComponent
+                let target = destination.appendingPathComponent(relative)
+                try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.copyItem(at: original, to: target)
+                copies.append(target)
+            }
+            files = Set(copies.map(\.path))
+        }
         let dated = files.map { ($0, CatalogMetadata.captureTime(URL(fileURLWithPath: $0))) }
         let db = try open()
         try db.transaction {
@@ -262,6 +282,7 @@ actor PhotoCatalogStore {
                 """)
             for (path,date) in dated { try insert.run(["file:" + path, path, recipe, date]) }
         }
+        committed = true
     }
 
     func group(_ photos: [LibraryPhoto], stacked: Bool) throws {
@@ -277,7 +298,17 @@ actor PhotoCatalogStore {
         let db = try open()
         try db.transaction {
             let hide = try db.statement("UPDATE photos SET visible=0 WHERE id=? AND source=''")
-            for photo in photos { try hide.run([photo.id]) }
+            let exclude = try db.statement("INSERT OR IGNORE INTO excluded(id) VALUES(?)")
+            for photo in photos { try (photo.source.isEmpty ? hide : exclude).run([photo.id]) }
+        }
+    }
+
+    func restore(_ photos: [LibraryPhoto]) throws {
+        let db = try open()
+        try db.transaction {
+            let show = try db.statement("UPDATE photos SET visible=1 WHERE id=? AND source=''")
+            let include = try db.statement("DELETE FROM excluded WHERE id=?")
+            for photo in photos { try (photo.source.isEmpty ? show : include).run([photo.id]) }
         }
     }
 

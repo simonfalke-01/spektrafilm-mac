@@ -1,5 +1,6 @@
 import SwiftUI
 import ImageIO
+import CoreImage
 
 struct LibraryWindow: View {
     let library: PhotoLibrary
@@ -27,12 +28,25 @@ struct LibraryWindow: View {
             } else if !library.loaded {
                 ProgressView()
             } else if !library.hasSourcePhotos {
-                EmptyCatalog(library: library)
+                NavigationSplitView {
+                    CatalogSidebar(library: library).navigationTitle("Catalog")
+                } detail: {
+                    EmptyCatalog(library: library)
+                }
+                .focusedSceneValue(library)
             } else {
-                LibraryBrowser(library: library)
+                LibraryBrowser(library: library).focusedSceneValue(library)
             }
         }
-        .frame(minWidth: 1080, minHeight: 640)
+        .frame(minWidth: 1000, minHeight: 640)
+        .sheet(item: Binding(get: { library.importRequest }, set: { library.importRequest = $0 })) { request in
+            CatalogImportSheet(request: request, library: library)
+        }
+        .alert(library.removal?.title ?? "", isPresented: Binding(get: { library.removal != nil },
+               set: { if !$0 { library.removal = nil } }), presenting: library.removal) { request in
+            Button(request.trash ? "Move to Trash" : "Remove from Catalog", role: .destructive) { library.remove(request) }
+            Button("Cancel", role: .cancel) {}
+        } message: { Text($0.message) }
         .task { await library.watch() }
         .onChange(of: library.data.isConfigured) { _, configured in
             if !configured {
@@ -49,35 +63,8 @@ struct LibraryWindow: View {
     }
 }
 
-private struct CatalogMenu: View {
-    let library: PhotoLibrary
-
-    var body: some View {
-        Menu {
-            Button("All Photos") { library.source = nil }
-            if let name = library.data.localName { Button(name) { library.source = "" } }
-            if !library.data.sources.isEmpty {
-                Section("Lightroom Classic") {
-                    ForEach(library.data.sources, id: \.self) { source in
-                        Button(URL(fileURLWithPath: source).deletingPathExtension().lastPathComponent) { library.source = source }
-                            .help(source)
-                    }
-                }
-                Button("Refresh Catalogs") { Task { await library.refresh(force: true) } }
-                if let source = library.source, !source.isEmpty {
-                    Button("Disconnect Catalog") { library.perform { try await library.store.disconnect(source) } }
-                }
-            }
-        } label: { Label("Catalogs", systemImage: "books.vertical") }
-        .help("Choose catalog")
-        .disabled(library.busy)
-    }
-}
-
 private struct EmptyCatalog: View {
     let library: PhotoLibrary
-    @Environment(\.openWindow) private var openWindow
-
     var body: some View {
         Group {
             if library.busy {
@@ -94,34 +81,31 @@ private struct EmptyCatalog: View {
                     Button("Choose Another Catalog…") { library.choose(lightroom: true) }
                 }
             } else {
-                ContentUnavailableView {
-                    Label(library.title, systemImage: "folder")
-                } actions: {
-                    Button("Add Photos or Folders…") { library.choose(lightroom: false) }.buttonStyle(.borderedProminent)
-                    Button("Open Photo…") {
-                        for url in PhotoDocument.choose() { openWindow(value: url.standardizedFileURL) }
-                    }
+                VStack(spacing: Space.l) {
+                    Image(systemName: "folder").font(.system(size: 40)).foregroundStyle(.secondary)
+                    Text(library.title).font(.title.weight(.semibold))
+                    VStack(spacing: Space.xs) {
+                        Button { library.choose(lightroom: false) } label: {
+                            Label("Import photos or folders…", systemImage: "square.and.arrow.down")
+                                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                        }
+                        Button { library.choose(lightroom: true) } label: {
+                            Label("Connect a Lightroom catalog…", systemImage: "link")
+                                .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
+                        }
+                    }.controlSize(.large).frame(width: 276)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .dropDestination(for: URL.self) { urls, _ in
                     guard !library.busy else { return false }
-                    library.add(urls)
+                    library.importRequest = CatalogImport(files: urls)
                     return true
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(library.title)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                if !library.data.sources.isEmpty {
-                    CatalogMenu(library: library)
-                } else {
-                    Button("Connect Lightroom Catalog…", systemImage: "link") { library.choose(lightroom: true) }
-                        .help("Connect a Lightroom Classic catalog")
-                        .disabled(library.busy)
-                }
-            }
-        }
+
     }
 }
 
@@ -129,34 +113,42 @@ private struct LibraryBrowser: View {
     @Bindable var library: PhotoLibrary
     @AppStorage("catalog.thumbnailSize") private var size = 190.0
     @FocusState private var focused: Bool
+    @AppStorage("catalog.showFilenames") private var filenames = false
+    @State private var columns = 1
 
     var body: some View {
-        VStack(spacing: 0) {
-            if library.tiles.isEmpty {
-                empty
-            } else {
-                grid
+        NavigationSplitView {
+            CatalogSidebar(library: library)
+                .navigationTitle("Catalog")
+        } detail: {
+            VStack(spacing: 0) {
+                if library.tiles.isEmpty { empty } else { grid }
+                if !library.tiles.isEmpty || library.exportTask != nil {
+                    Divider()
+                    footer
+                }
             }
-            if !library.tiles.isEmpty || library.exportTask != nil {
-                Divider()
-                footer
-            }
+            .navigationTitle(library.title)
+            .navigationSubtitle(library.selection.isEmpty ? "\(library.tiles.count.formatted()) photos" :
+                "\(library.selection.count.formatted()) of \(library.tiles.count.formatted()) selected")
         }
-        .navigationTitle(library.title)
-        .navigationSubtitle("\(library.tiles.count.formatted()) visible · \(library.selection.count.formatted()) selected")
         .searchable(text: $library.search, prompt: "Filename or folder")
         .toolbar {
-            ToolbarItemGroup(placement: .navigation) {
-                CatalogMenu(library: library)
-                Menu {
-                    Button("Add Photos or Folders…") { library.choose(lightroom: false) }
-                    Button("Connect Lightroom Catalog…") { library.choose(lightroom: true) }
-                } label: { Label("Add", systemImage: "plus") }
-                .help("Add photos or connect a catalog")
-                .disabled(library.busy)
+            ToolbarItem(placement: .navigation) {
+                Button("Import", systemImage: "square.and.arrow.down") { library.choose(lightroom: false) }
+                    .help("Import photos or folders (⇧⌘I)").disabled(library.busy)
             }
             ToolbarItemGroup {
                 Menu {
+                    Picker("Capture Time", selection: $library.newestFirst) {
+                        Text("Newest First").tag(true)
+                        Text("Oldest First").tag(false)
+                    }
+                    Picker("Rating", selection: $library.minimumRating) {
+                        Text("Any Rating").tag(0)
+                        ForEach(1...5, id: \.self) { value in Text(String(repeating: "★", count: value) + (value < 5 ? " and Up" : "")).tag(value) }
+                    }
+                    Toggle("Show Filenames", isOn: $filenames)
                     Toggle("Edited Only", isOn: $library.editedOnly)
                     Toggle("Expand All Stacks and Pairs", isOn: $library.expandAll)
                     Divider()
@@ -164,7 +156,7 @@ private struct LibraryBrowser: View {
                     Button("Deselect All") { library.selection.removeAll() }
                 } label: { Label("View", systemImage: "line.3.horizontal.decrease.circle") }
                 .help("Filter and select photos")
-                Menu { batchMenu } label: { Label("Apply", systemImage: "slider.horizontal.3") }
+                Menu { batchMenu(library.selected, includeFiles: false) } label: { Label("Apply", systemImage: "slider.horizontal.3") }
                     .disabled(library.selection.isEmpty || library.busy)
                     .help("Apply settings to selected photos")
                 Button("Edit", systemImage: "pencil") { editSelected() }
@@ -177,7 +169,7 @@ private struct LibraryBrowser: View {
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard !library.busy else { return false }
-            library.add(urls)
+            library.importRequest = CatalogImport(files: urls)
             return true
         }
     }
@@ -186,37 +178,44 @@ private struct LibraryBrowser: View {
         ContentUnavailableView {
             Label("No Matching Photos", systemImage: "magnifyingglass")
         } actions: {
-            Button("Clear Filters") { library.search = ""; library.editedOnly = false }
+            Button("Clear Filters") { library.clearFilters() }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    var grid: some View {
+    private var grid: some View {
         ScrollViewReader { reader in
-            ScrollView {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: size), spacing: Space.m)], spacing: Space.m) {
-                    ForEach(library.tiles) { tile in
-                        LibraryCell(tile: tile, size: size, selected: library.selection.contains(tile.id)) {
-                            library.toggle(tile.group)
-                        }
-                        .onTapGesture(count: 2) { library.edit(tile.photo) }
-                        .onTapGesture {
-                            focused = true
-                            library.select(tile.id, flags: NSEvent.modifierFlags)
-                        }
-                        .contextMenu {
-                            Button("Edit") { library.edit(tile.photo) }
-                            if tile.count > 1 { Button("Toggle Stack or Pair") { library.toggle(tile.group) } }
-                            Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([tile.photo.url]) }
-                            if library.selection.contains(tile.id) {
-                                Divider()
-                                batchMenu
+            GeometryReader { geometry in
+                let width = geometry.size.width - 2 * Space.m
+                let count = max(1, Int((width + Space.xs) / (size + Space.xs)))
+                let edge = max(1, (width - CGFloat(count - 1) * Space.xs) / CGFloat(count))
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: Space.xs), count: count),
+                              spacing: Space.xs, pinnedViews: [.sectionHeaders]) {
+                        ForEach(library.days) { day in
+                            Section {
+                                ForEach(day.tiles) { tile in
+                                    cell(tile, width: edge)
+                                }
+                            } header: {
+                                HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
+                                    Text(day.title).font(.title3.weight(.semibold))
+                                    Text(day.tiles.count.formatted()).foregroundStyle(.secondary).monospacedDigit()
+                                    Spacer()
+                                    Button(day.tiles.allSatisfy { library.selection.contains($0.id) } ? "Deselect" : "Select") {
+                                        library.selectDay(day)
+                                    }.buttonStyle(.borderless).help("Toggle selection for this day")
+                                }
+                                .padding(.vertical, Space.s)
+                                .background(Color.canvas)
+                                .id("day-" + day.id)
                             }
                         }
-                        .accessibilityAction { library.edit(tile.photo) }
                     }
+                    .padding(.horizontal, Space.m)
+                    .padding(.bottom, Space.m)
                 }
-                .padding(Space.l)
+                .onChange(of: count, initial: true) { _, value in columns = value }
             }
             .background(Color.canvas)
             .focusable().focused($focused).focusEffectDisabled()
@@ -224,22 +223,50 @@ private struct LibraryBrowser: View {
                 focused = true
                 if let id = library.current { reader.scrollTo(id, anchor: .center) }
             }
+            .onChange(of: library.dayFilter) { _, _ in
+                if let id = library.days.first?.id { reader.scrollTo("day-" + id, anchor: .top) }
+            }
             .onKeyPress(.return) { editSelected(); return .handled }
+            .onKeyPress(.escape) { library.selection.removeAll(); return .handled }
             .onKeyPress(keys: ["a"]) { key in
                 guard key.modifiers.contains(.command) else { return .ignored }
                 selectAll()
                 return .handled
             }
-            .onKeyPress(keys: [.leftArrow, .rightArrow]) { key in
-                let index = library.tiles.firstIndex { $0.id == library.anchor } ?? -1
-                let next = max(0, min(library.tiles.count-1, index + (key.key == .rightArrow ? 1 : -1)))
-                guard library.tiles.indices.contains(next) else { return .ignored }
-                let id = library.tiles[next].id
-                library.select(id, flags: [])
-                reader.scrollTo(id)
+            .onKeyPress(keys: [.leftArrow, .rightArrow, .upArrow, .downArrow]) { key in
+                let offset = key.key == .leftArrow ? -1 : key.key == .rightArrow ? 1 : key.key == .upArrow ? -columns : columns
+                let next = library.neighbor(offset: offset, columns: columns)
+                guard let next else { return .ignored }
+                library.select(next, flags: key.modifiers.contains(.shift) ? [.shift] : [])
+                reader.scrollTo(next, anchor: .center)
                 return .handled
             }
         }
+    }
+
+    private func cell(_ tile: LibraryTile, width: CGFloat) -> some View {
+        let selected = library.selection.contains(tile.id)
+        return LibraryCell(tile: tile, size: width, selected: selected, filenames: filenames,
+                           source: library.data.recipes[tile.photo.recipe]?.source ?? SourceSettings()) {
+            library.toggle(tile.group)
+        }
+        .id(tile.id)
+        .onTapGesture {
+            focused = true
+            library.select(tile.id, flags: NSEvent.modifierFlags)
+        }
+        .simultaneousGesture(TapGesture(count: 2).onEnded { library.edit(tile.photo) })
+        .contextMenu {
+            let targets = selected ? library.selected : [tile.photo]
+            Button("Edit", systemImage: "pencil") { library.edit(tile.photo) }
+            Button("Export…", systemImage: "square.and.arrow.up") { library.export(targets) }
+                .disabled(library.exportTask != nil)
+            Button("Show in Finder", systemImage: "folder") { library.reveal(targets) }
+            if tile.count > 1 { Button("Expand or Collapse Group") { library.toggle(tile.group) } }
+            Divider()
+            batchMenu(targets)
+        }
+        .accessibilityAction { library.edit(tile.photo) }
     }
 
     func selectAll() { library.selection = Set(library.tiles.map(\.id)) }
@@ -247,57 +274,54 @@ private struct LibraryBrowser: View {
         if library.selection.count == 1, let photo = library.selected.first { library.edit(photo) }
     }
 
-    @ViewBuilder var batchMenu: some View {
+    @ViewBuilder func batchMenu(_ targets: [LibraryPhoto], includeFiles: Bool = true) -> some View {
         Menu("Apply Look") {
-            ForEach(LooksStore.shared.looks) { look in Button(look.name) { library.apply(.look(look)) } }
+            ForEach(LooksStore.shared.looks) { look in Button(look.name) { library.apply(to: targets, .look(look)) } }
         }
         Menu("Choose Film") {
-            Button("No Film") { library.apply(.noFilm) }
+            Button("No Film") { library.apply(to: targets, .noFilm) }
             Divider()
             ForEach(StockFamily.allCases) { family in
                 Menu(family.label) {
                     ForEach(Catalog.bundled.films(in: family)) { film in
-                        Button(film.displayName) { library.apply(.film(film)) }
+                        Button(film.displayName) { library.apply(to: targets, .film(film)) }
                     }
                 }
             }
         }
         Menu("Post-Develop Preset") {
-            Button("None") { library.apply(.preset(PostDevelopSettings())) }
+            Button("None") { library.apply(to: targets, .preset(PostDevelopSettings())) }
             Section("Built-in") {
-                Button(BuiltInLooks.presetName) { library.apply(.preset(BuiltInLooks.preset)) }
+                Button(BuiltInLooks.presetName) { library.apply(to: targets, .preset(BuiltInLooks.preset)) }
             }
             if !library.presets.isEmpty {
                 Section("Lightroom Classic") {
                     ForEach(library.presets) { preset in
-                        Button(preset.settings.presetName ?? preset.id.lastPathComponent) { library.apply(.preset(preset.settings)) }
+                        Button(preset.settings.presetName ?? preset.id.lastPathComponent) { library.apply(to: targets, .preset(preset.settings)) }
                     }
                 }
             }
         }
         Divider()
         Button("Copy All Adjustments") {
-            if let first = library.selected.first { library.copied = library.data.recipes[first.recipe] }
-        }.disabled(library.selection.count != 1)
+            if let first = targets.first { library.copied = library.data.recipes[first.recipe] }
+        }.disabled(targets.count != 1)
         Button("Paste All Adjustments") {
-            if let copy = library.copied { library.apply(.settings(copy)) }
+            if let copy = library.copied { library.apply(to: targets, .settings(copy)) }
         }.disabled(library.copied == nil)
-        Button("Reset All Adjustments") { library.apply(.reset(library.initial)) }
-        Divider()
-        if library.selected.allSatisfy({ $0.source.isEmpty }) {
-            Button("Group into Stack") {
-                let selected = library.selected
-                library.perform { try await library.store.group(selected, stacked: true) }
-            }.disabled(library.selection.count < 2)
-            Button("Unstack") {
-                let stacks = Set(library.selected.map(\.stack).filter { !$0.isEmpty })
-                let members = library.data.photos.filter { $0.source.isEmpty && stacks.contains($0.stack) }
-                library.perform { try await library.store.group(members, stacked: false) }
-            }.disabled(!library.selected.contains { !$0.stack.isEmpty })
-            Button("Remove from Catalog") {
-                let selected = library.selected
-                library.perform { try await library.store.remove(selected) }
+        Button("Reset All Adjustments") { library.apply(to: targets, .reset(library.initial)) }
+        if includeFiles {
+            Divider()
+            if targets.allSatisfy({ $0.source.isEmpty }) {
+                Button("Group into Stack") { library.group(targets, stack: true) }.disabled(targets.count < 2)
+                Button("Unstack") { library.group(targets, stack: false) }.disabled(!targets.contains { !$0.stack.isEmpty })
+                Divider()
             }
+            Button("Remove from Catalog…", systemImage: "minus.circle") { library.requestRemoval(targets, trash: false) }
+                .disabled(library.exportTask != nil)
+            Button("Move Originals to Trash…", systemImage: "trash", role: .destructive) {
+                library.requestRemoval(targets, trash: true)
+            }.disabled(library.exportTask != nil || targets.contains { !$0.copy.isEmpty })
         }
     }
 
@@ -313,7 +337,10 @@ private struct LibraryBrowser: View {
                 Text("Exporting \(library.progress) of \(library.total)").monospacedDigit()
                 Button("Cancel") { task.cancel() }
             } else {
-                Text(library.status).foregroundStyle(.secondary)
+                if let photo = library.focusedPhoto {
+                    Text(photo.name).lineLimit(1).truncationMode(.middle)
+                    Text(photo.folder).lineLimit(1).truncationMode(.head).foregroundStyle(.secondary)
+                } else { Text(library.status).foregroundStyle(.secondary) }
             }
             Spacer()
             if !library.tiles.isEmpty {
@@ -328,68 +355,102 @@ private struct LibraryBrowser: View {
     }
 }
 
-private actor LibraryThumbnails {
+actor LibraryThumbnails {
     static let shared = LibraryThumbnails()
     private let cache = NSCache<NSString, CGImage>()
-    init() { cache.totalCostLimit = 128 * 1024 * 1024 }
+    private let context = CIContext(options: [.cacheIntermediates: false])
+    init() { cache.totalCostLimit = 192 * 1024 * 1024 }
 
-    func image(_ path: String) -> CGImage? {
+    func image(_ photo: LibraryPhoto, source: SourceSettings) -> CGImage? {
         guard !Task.isCancelled else { return nil }
-        if let image = cache.object(forKey: path as NSString) { return image }
-        guard let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: 640,
-                kCGImageSourceShouldCacheImmediately: true
-              ] as CFDictionary) else { return nil }
-        cache.setObject(image, forKey: path as NSString, cost: image.bytesPerRow * image.height)
+        let key = photo.previewKey as NSString
+        if let image = cache.object(forKey: key) { return image }
+        guard let input = CGImageSourceCreateWithURL(photo.url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 640,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        let target = CatalogMetadata.orientation(photo.orientation)
+        let embedded = CatalogMetadata.embedded(input)
+        let original: CIImage
+        if let thumbnail = CGImageSourceCreateThumbnailAtIndex(input, 0, options as CFDictionary) {
+            original = CIImage(cgImage: thumbnail)
+        } else if let decoded = CIImage(contentsOf: photo.url, options: [.applyOrientationProperty: true]) {
+            let scale = min(1, 640 / max(decoded.extent.width, decoded.extent.height))
+            original = decoded.transformed(by: .init(scaleX: scale, y: scale))
+        } else { return nil }
+        let oriented = CatalogMetadata.oriented(original, from: embedded, to: target)
+        let framed = source.framed(oriented)
+        guard !Task.isCancelled, let image = context.createCGImage(framed, from: framed.extent) else { return nil }
+        cache.setObject(image, forKey: key, cost: image.bytesPerRow * image.height)
         return image
     }
+}
+
+private extension LibraryPhoto {
+    var previewKey: String { "\(path)|\(orientation)|\(recipe)" }
 }
 
 private struct LibraryCell: View {
     let tile: LibraryTile
     let size: CGFloat
     let selected: Bool
+    let filenames: Bool
+    let source: SourceSettings
     let toggle: () -> Void
     @State private var preview: CGImage?
     @State private var unavailable = false
+    @State private var hovered = false
 
     var body: some View {
+        let photo = tile.photo
+        let shape = RoundedRectangle(cornerRadius: Radius.medium, style: .continuous)
         VStack(spacing: Space.xs) {
             ZStack {
                 if let preview {
-                    Image(decorative: preview, scale: 1).resizable().scaledToFit()
+                    Image(decorative: preview, scale: 1).resizable().interpolation(.high).scaledToFit()
+                        .clipShape(RoundedRectangle(cornerRadius: Radius.tile, style: .continuous))
                 } else if unavailable {
-                    Label("Unavailable", systemImage: "photo.badge.exclamationmark").foregroundStyle(.secondary)
-                } else { Color.thumbnailPlaceholder }
+                    Label("Unavailable", systemImage: "exclamationmark.triangle").foregroundStyle(.secondary)
+                } else {
+                    Color.thumbnailPlaceholder.clipShape(RoundedRectangle(cornerRadius: Radius.tile))
+                }
             }
-            .frame(maxWidth: .infinity).frame(height: size * 0.76)
-            HStack(spacing: Space.xxs) {
+            .frame(maxWidth: .infinity).frame(height: (size - Space.m) * 0.76)
+            HStack(spacing: Space.xs) {
                 if tile.count > 1 {
                     Button(action: toggle) {
                         HStack(spacing: Space.xxs) {
                             Image(systemName: tile.member ? "arrow.turn.down.right" : "square.stack")
-                            if !tile.member { Text(tile.paired && tile.count == 2 ? "+JPG" : String(tile.count)) }
+                            if !tile.member { Text(tile.paired && tile.count == 2 ? "RAW + JPG" : String(tile.count)) }
                         }
                     }.buttonStyle(.borderless).help("Expand or collapse related photos")
                 }
-                Text(tile.photo.copy.isEmpty ? tile.photo.name : tile.photo.name + " · " + tile.photo.copy)
-                    .lineLimit(1).truncationMode(.middle)
+                if filenames || !photo.copy.isEmpty {
+                    Text(photo.copy.isEmpty ? photo.name : photo.copy).lineLimit(1).truncationMode(.middle)
+                } else if !tile.paired || tile.count > 2 {
+                    Text(photo.ext.uppercased())
+                }
                 Spacer(minLength: 0)
-                if tile.photo.edited { Image(systemName: "slider.horizontal.3").accessibilityLabel("Edited") }
+                if photo.edited { Image(systemName: "slider.horizontal.3").accessibilityLabel("Edited") }
+                if !filenames && tile.capture.count >= 16 {
+                    Text(String(tile.capture.dropFirst(11).prefix(5))).monospacedDigit()
+                }
             }
-            .font(.caption)
+            .font(.caption).foregroundStyle(selected ? .primary : .secondary).frame(height: 14)
         }
         .padding(Space.xs)
-        .background(selected ? Color.accentColor.opacity(0.14) : .clear, in: RoundedRectangle(cornerRadius: Radius.tile))
-        .overlay(RoundedRectangle(cornerRadius: Radius.tile).stroke(selected ? Color.selection : .clear, lineWidth: Size.selectionRing))
-        .contentShape(Rectangle())
+        .background(selected ? Color.selection.opacity(0.15) : hovered ? Color.controlHover : Color.support, in: shape)
+        .overlay(shape.strokeBorder(selected ? Color.selection : .clear, lineWidth: Size.selectionRing))
+        .contentShape(shape)
+        .onHover { hovered = $0 }
+        .accessibilityLabel(photo.name)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(tile.photo.path)
-        .task(id: tile.photo.path) {
-            let image = await LibraryThumbnails.shared.image(tile.photo.path)
+        .help(photo.path)
+        .task(id: photo.previewKey) {
+            let image = await LibraryThumbnails.shared.image(photo, source: source)
             guard !Task.isCancelled else { return }
             preview = image
             unavailable = image == nil

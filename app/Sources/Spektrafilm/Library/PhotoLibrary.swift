@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct LibraryTile: Identifiable, Sendable {
     var photo: LibraryPhoto
     var id: String { photo.id }
+    var capture = ""
     var group: String = ""
     var count = 1
     var paired = false
@@ -11,9 +12,9 @@ struct LibraryTile: Identifiable, Sendable {
 }
 
 extension LibrarySnapshot {
-    func tiles(source: String?, search: String, editedOnly: Bool, expanded: Set<String>, expandAll: Bool) -> [LibraryTile] {
+    func tiles(source: String?, search: String, editedOnly: Bool, expanded: Set<String>, expandAll: Bool, minimumRating: Int = 0) -> [LibraryTile] {
         let filtered = photos.filter {
-            (source == nil || $0.source == source) && (!editedOnly || $0.edited) &&
+            (source == nil || $0.source == source) && $0.rating >= minimumRating && (!editedOnly || $0.edited) &&
             (search.isEmpty || $0.path.localizedCaseInsensitiveContains(search) || $0.copy.localizedCaseInsensitiveContains(search))
         }
         var pairs = [String:LibraryPhoto]()
@@ -37,7 +38,7 @@ extension LibrarySnapshot {
             let group = members.flatMap { item in [item] + (paired[item.id].map { [$0] } ?? []) }
             let open = expandAll != expanded.contains(key)
             for (i,item) in group.prefix(open ? group.count : 1).enumerated() {
-                tiles.append(LibraryTile(photo: item, group: key, count: group.count, paired: paired[item.id] != nil, member: i > 0))
+                tiles.append(LibraryTile(photo: item, capture: p.captured, group: key, count: group.count, paired: paired[item.id] != nil, member: i > 0))
             }
         }
         return tiles
@@ -51,7 +52,21 @@ final class PhotoLibrary {
     var hasSourcePhotos = false
     var data = LibrarySnapshot()
     var tiles = [LibraryTile]()
-    var source: String? { didSet { rebuild() } }
+    var allDays = [CatalogDay]()
+    var days = [CatalogDay]()
+    var years = [CatalogPeriod]()
+    var dayFilter = "" { didSet { if dayFilter != oldValue { filterDates() } } }
+    var newestFirst = true { didSet { rebuild() } }
+    var minimumRating = 0 { didSet { rebuild() } }
+    var source: String? {
+        didSet {
+            guard source != oldValue else { return }
+            dayFilter = ""
+            current = nil
+            selection.removeAll()
+            rebuild()
+        }
+    }
     var search = "" { didSet { rebuild() } }
     var editedOnly = false { didSet { rebuild() } }
     var expanded = Set<String>()
@@ -69,6 +84,14 @@ final class PhotoLibrary {
     var progress = 0
     var total = 0
     var status = ""
+    var removal: CatalogRemoval?
+    var lastRemoved = [LibraryPhoto]()
+    var importRequest: CatalogImport?
+    var selectionCursor: String?
+    var focusedPhoto: LibraryPhoto? {
+        guard selection.count == 1, let id = selection.first else { return nil }
+        return tiles.first { $0.id == id }?.photo
+    }
     private var signatures = [String:String]()
     private var pending = [String:Adjustments]()
     var initial: Adjustments { .original }
@@ -81,8 +104,33 @@ final class PhotoLibrary {
 
     func rebuild() {
         hasSourcePhotos = data.photos.contains { source == nil || $0.source == source }
-        tiles = data.tiles(source: source, search: search, editedOnly: editedOnly, expanded: expanded, expandAll: expandAll)
-        selection.formIntersection(tiles.map(\.id))
+        let visible = data.tiles(source: source, search: search, editedOnly: editedOnly, expanded: expanded,
+                                 expandAll: expandAll, minimumRating: minimumRating)
+        allDays = visible.captureDays(newestFirst: newestFirst)
+        years = CatalogPeriod.years(allDays)
+        filterDates()
+    }
+
+    private func filterDates() {
+        days = dayFilter.isEmpty ? allDays : allDays.filter { $0.id.hasPrefix(dayFilter) }
+        tiles = days.flatMap(\.tiles)
+        let visible = Set(tiles.map(\.id))
+        selection.formIntersection(visible)
+        if let anchor, !visible.contains(anchor) { self.anchor = nil }
+        if let current, !visible.contains(current) { self.current = nil }
+    }
+
+    func clearFilters() {
+        dayFilter = ""
+        if !search.isEmpty { search = "" }
+        if editedOnly { editedOnly = false }
+        if minimumRating != 0 { minimumRating = 0 }
+    }
+
+    func selectDay(_ day: CatalogDay) {
+        let ids = Set(day.tiles.map(\.id))
+        if ids.isSubset(of: selection) { selection.subtract(ids) }
+        else { selection.formUnion(ids) }
     }
 
     func toggle(_ group: String) {
@@ -91,6 +139,7 @@ final class PhotoLibrary {
     }
 
     func select(_ id: String, flags: NSEvent.ModifierFlags) {
+        selectionCursor = id
         if flags.contains(.shift), let a = tiles.firstIndex(where: { $0.id == anchor }),
            let b = tiles.firstIndex(where: { $0.id == id }) {
             let range = tiles[min(a,b)...max(a,b)].map(\.id)
@@ -162,11 +211,10 @@ final class PhotoLibrary {
         do { try await reload() } catch { self.error = error.localizedDescription }
     }
 
-    func add(_ files: [URL]) {
+    func add(_ files: [URL], destination: URL? = nil) {
         perform {
-            try await self.store.add(files, initial: self.initial)
-            self.search = ""
-            self.editedOnly = false
+            try await self.store.add(files, initial: self.initial, destination: destination)
+            self.clearFilters()
             self.source = ""
         }
     }
@@ -213,8 +261,7 @@ final class PhotoLibrary {
         try await store.sync(url, initial: initial)
         signatures[path] = stamp
         offline[path] = nil
-        search = ""
-        editedOnly = false
+        clearFilters()
         source = path
     }
 
@@ -228,11 +275,11 @@ final class PhotoLibrary {
         panel.allowsMultipleSelection = true
         panel.prompt = "Add"
         panel.allowedContentTypes = [.image, .rawImage, .folder]
-        if panel.runModal() == .OK { add(panel.urls) }
+        if panel.runModal() == .OK { importRequest = CatalogImport(files: panel.urls) }
     }
 
-    func apply(_ change: LibraryChange) {
-        let photos = selected
+    func apply(to targets: [LibraryPhoto]? = nil, _ change: LibraryChange) {
+        let photos = targets ?? selected
         guard !photos.isEmpty else { return }
         perform {
             try await self.store.apply(change, to: photos, recipes: self.data.recipes)
@@ -267,8 +314,8 @@ final class PhotoLibrary {
         if !pending.isEmpty { perform {} }
     }
 
-    func export() {
-        let photos = selected
+    func export(_ targets: [LibraryPhoto]? = nil) {
+        let photos = targets ?? selected
         guard !photos.isEmpty, exportTask == nil else { return }
         let panel = NSOpenPanel()
         panel.canChooseFiles = false

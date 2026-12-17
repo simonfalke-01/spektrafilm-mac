@@ -220,7 +220,7 @@ final class CanvasHostView: NSView {
 
     func sync() {
         let base = imageSize()
-        let margin = session.showsPrintBorder ? min(base.width, base.height) * 0.04 : 0
+        let margin = session.printApplies && session.showsPrintBorder ? min(base.width, base.height) * 0.04 : 0
         let size = CGSize(width: base.width + margin * 2, height: base.height + margin * 2)
         if size != documentSize {
             documentSize = size
@@ -229,7 +229,7 @@ final class CanvasHostView: NSView {
         }
 
         let photoRect = CGRect(x: margin, y: margin, width: base.width, height: base.height)
-        document.layer?.backgroundColor = session.showsPrintBorder ? NSColor(Color.printPaper).cgColor : NSColor.clear.cgColor
+        document.layer?.backgroundColor = session.printApplies && session.showsPrintBorder ? NSColor(Color.printPaper).cgColor : NSColor.clear.cgColor
         for container in [document.filmContainer, document.originalContainer] {
             container.frame = photoRect
         }

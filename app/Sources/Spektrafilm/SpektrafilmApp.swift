@@ -14,7 +14,7 @@ struct SpektrafilmApp: App {
         .windowBackgroundDragBehavior(.enabled)
         .defaultLaunchBehavior(.presented)
         .restorationBehavior(.disabled)
-        .commands { AppCommands(library: library) }
+        .commands { AppCommands(library: library); CatalogCommands() }
 
 
         // One window per photo, identified by the file it was opened with. Each window owns its
@@ -110,6 +110,7 @@ struct AppCommands: Commands {
     let library: PhotoLibrary
     @Environment(\.dismissWindow) private var dismissWindow
     @FocusedValue(PhotoSession.self) private var session
+    @FocusedValue(PhotoLibrary.self) private var browser
     @FocusedValue(\.openPhotos) private var openPhotos
     @Environment(\.openWindow) private var openWindow
     @AppStorage("showsHistogram") private var showsHistogram = true
@@ -139,22 +140,25 @@ struct AppCommands: Commands {
             }
             .keyboardShortcut("s")
             .disabled(session == nil || session?.activity != nil)
-            Button("Export…") { session?.presentExport() }
+            Button("Export…") { if let browser { browser.export() } else { session?.presentExport() } }
                 .keyboardShortcut("e")
-                .disabled(session == nil || session?.activity != nil)
+                .disabled(browser.map { $0.selection.isEmpty || $0.exportTask != nil || $0.busy } ?? (session == nil || session?.activity != nil))
             Divider()
             Button("Show in Finder") {
+                if let browser { browser.reveal(browser.selected); return }
                 if let url = session?.lightroomTarget ?? session?.fileURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])
-            .disabled(session == nil)
+            .disabled(browser?.selection.isEmpty ?? (session == nil))
         }
 
         CommandGroup(after: .pasteboard) {
             Divider()
-            Button("Copy Settings") { session?.copyLook() }
+            Button("Copy Settings") { if let browser { browser.copySettings(browser.selected) } else { session?.copyLook() } }
+                .disabled(browser.map { $0.selection.count != 1 } ?? (session == nil))
                 .keyboardShortcut("c", modifiers: [.command, .shift])
-            Button("Paste Settings") { session?.pasteLook() }
+            Button("Paste Settings") { if let browser, let copy = browser.copied { browser.apply(.settings(copy)) } else { session?.pasteLook() } }
+                .disabled(browser.map { $0.copied == nil || $0.selection.isEmpty } ?? (session == nil))
                 .keyboardShortcut("v", modifiers: [.command, .shift])
             Divider()
             Button("Reset \(session?.tool.title ?? "Tool")") { if let session { session.reset(tool: session.tool) } }

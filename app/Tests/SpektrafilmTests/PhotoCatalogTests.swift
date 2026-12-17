@@ -54,6 +54,15 @@ import ImageIO
     let refreshed = try await store.snapshot()
     #expect(refreshed.photos.count == data.photos.count)
     #expect(refreshed.photos.first { $0.id == photo.id }?.edited == true)
+    try await store.remove([photo])
+    try await store.sync(url, initial: .original)
+    let hidden = try await store.snapshot()
+    #expect(!hidden.photos.contains { $0.id == photo.id })
+    try await store.restore([photo])
+    if let sample = refreshed.photos.first(where: { $0.name == "20261214_untitled_-27.tif" }) {
+        let preview = try #require(await LibraryThumbnails.shared.image(sample, source: SourceSettings()))
+        #expect(preview.height > preview.width)
+    }
     try await store.disconnect(path)
     #expect(try await store.snapshot().photos.isEmpty)
 }
@@ -145,4 +154,77 @@ import ImageIO
     #expect(vertical.extent.size == CGSize(width: 4, height: 8))
     #expect(CatalogMetadata.oriented(vertical, from: .left, to: .left).extent.size == vertical.extent.size)
     #expect(CatalogMetadata.oriented(vertical, from: .left, to: .up).extent.size == horizontal.extent.size)
+}
+
+@MainActor @Test func timelineUsesRawCaptureAndPreservesCover() throws {
+    let library = PhotoLibrary()
+    library.data.photos = [
+        LibraryPhoto(id: "tif", source: "lr", path: "/photos/edit.tif", stack: "1", position: 1, captured: "2026-12-15T15:04:51"),
+        LibraryPhoto(id: "raw", source: "lr", path: "/photos/original.RAF", stack: "1", position: 2, captured: "2026-11-29T23:14:19-07:00"),
+        LibraryPhoto(id: "jpg", source: "lr", path: "/photos/original.JPG", captured: "2026-11-29T23:14:19-07:00"),
+        LibraryPhoto(id: "new", source: "lr", path: "/photos/new.jpg", captured: "2026-12-02T12:00:00")
+    ]
+    library.data.orderByCapture()
+    library.rebuild()
+    #expect(library.days.map(\.id) == ["2026-12-02", "2026-11-29"])
+    #expect(library.years.first?.count == 2)
+    #expect(library.tiles.map(\.id) == ["new", "tif"])
+    library.select("new", flags: [])
+    #expect(library.neighbor(offset: 4, columns: 4) == "tif")
+    library.dayFilter = "2026-11"
+    #expect(library.selection.isEmpty)
+    #expect(library.tiles.first?.count == 3)
+    library.expandAll = true
+    #expect(library.tiles.map(\.id) == ["tif", "raw", "jpg"])
+    let day = try #require(library.days.first)
+    library.selectDay(day)
+    #expect(library.selected.count == 3)
+    library.dayFilter = "2026-12-02"
+    #expect(library.tiles.map(\.id) == ["new"])
+    library.clearFilters()
+    #expect(library.tiles.count == 4)
+}
+
+@Test func copyImportAndRemoveAreNondestructive() async throws {
+    let dir = URL.temporaryDirectory.appending(path: UUID().uuidString)
+    let input = dir.appending(path: "card/roll/one.jpg")
+    let destination = dir.appending(path: "album")
+    let target = destination.appending(path: "card/roll/one.jpg")
+    let store = PhotoCatalogStore(location: dir.appending(path: "catalog.sqlite"))
+    try FileManager.default.createDirectory(at: input.deletingLastPathComponent(), withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let bytes = Data("test".utf8)
+    try bytes.write(to: input)
+    try await store.add([dir.appending(path: "card")], initial: .original, destination: destination)
+    let photos = try await store.snapshot().photos
+    let photo = try #require(photos.first)
+    #expect(photo.path == target.path)
+    #expect(!photo.captured.isEmpty)
+    try store.save(BuiltInLooks.look.applied(to: .original), id: photo.id)
+    try await store.remove(photos)
+    #expect(try await store.snapshot().photos.isEmpty)
+    #expect(try Data(contentsOf: target) == bytes)
+    #expect(try Data(contentsOf: input) == bytes)
+    try await store.restore(photos)
+    #expect(try await store.snapshot().photos.first?.edited == true)
+    await #expect(throws: (any Error).self) {
+        try await store.add([dir.appending(path: "card")], initial: .original, destination: destination)
+    }
+    #expect(try Data(contentsOf: target) == bytes)
+}
+
+@Test func liveRawBalanceChangesPreview() async throws {
+    guard let path = ProcessInfo.processInfo.environment["SFM_STANDALONE_DIR"] else { try Test.cancel("No RAW fixture") }
+    let input = URL(fileURLWithPath: path).appending(path: "source.RAF")
+    let renderer = NativeRenderer(allowLightroom: false)
+    var source = SourceSettings()
+    source.whiteBalance = .custom
+    source.temperature = 3200
+    let cool = try await renderer.whiteBalancePreview(input, source: source, look: Adjustments.original.look)
+    source.temperature = 7800
+    let warm = try await renderer.whiteBalancePreview(input, source: source, look: Adjustments.original.look)
+    #expect(cool.width == warm.width)
+    let first = try #require(cool.dataProvider?.data) as Data
+    let second = try #require(warm.dataProvider?.data) as Data
+    #expect(first != second)
 }
