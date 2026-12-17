@@ -4,138 +4,118 @@ struct WelcomeWindow: View {
     let library: PhotoLibrary
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
+    @Environment(\.colorScheme) private var appearance
     @State private var step = Step.start
     @State private var name = "My Catalog"
-    @State private var detected: URL?
     @State private var working: String?
     @State private var failure: String?
     @FocusState private var naming: Bool
 
-    private enum Step { case start, create, connect }
+    private enum Step { case start, create, connect(URL) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(spacing: Space.xs) {
-                Image(nsImage: NSApplication.shared.applicationIconImage)
-                    .resizable().interpolation(.high).frame(width: 108, height: 108)
-                    .accessibilityHidden(true)
-                Text("Spektrafilm").font(.largeTitle.weight(.semibold))
-            }
-            .padding(.top, Space.xl)
-            Spacer()
-            if let working {
-                ProgressView(working)
-            } else if !library.loaded {
-                if failure == nil { ProgressView() }
-                else { Button("Try Again") { Task { await load() } } }
-            } else {
-                switch step {
-                case .start:
-                    if library.data.isConfigured { returning } else { setup }
-                case .create: create
-                case .connect: connect
-                }
-            }
-            Spacer()
+        VStack(spacing: Space.xl) {
+            brand
+            actions
+                .frame(width: 332, height: 112)
         }
-        .frame(width: 344, height: 474)
-        .padding(.horizontal, 48)
-        .padding(.bottom, Space.l)
+        .frame(width: 436, height: 428)
+        .overlay(alignment: .topLeading) {
+            Button { dismissWindow(id: "welcome") } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .font(.system(size: 13)).foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).accessibilityLabel("Close")
+            .disabled(working != nil)
+            .padding(Space.m)
+        }
+        .ignoresSafeArea()
         .containerBackground(.thinMaterial, for: .window)
+        .background(WindowReader { window in
+            for button in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] {
+                window?.standardWindowButton(button)?.isHidden = true
+            }
+        })
         .task {
             if let url = PhotoDocument.takeLaunchPhoto() {
-                openWindow(value: url)
-                dismissWindow(id: "welcome")
+                openPhotos([url])
                 return
             }
             await load()
         }
-        .alert("Catalog Setup", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+        .alert("Spektrafilm", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
             Button("OK") { failure = nil }
         } message: { Text(failure ?? "") }
     }
 
-    private var setup: some View {
-        VStack(spacing: Space.l) {
-            Text("How would you like to set up your catalog?")
-                .font(.headline)
-            VStack(spacing: Space.xs) {
-                action("Create a Spektrafilm Catalog", symbol: "folder.badge.plus") { step = .create }
-                detail("Choose which photos and folders to include in a new catalog on this Mac.")
-            }
-            VStack(spacing: Space.xs) {
-                action("Connect Lightroom Classic…", symbol: "link") {
-                    detected = PhotoLibrary.defaultCatalog()
-                    step = .connect
-                }
-                detail("Follow new imports and stacks in an existing Lightroom catalog while keeping your edits separate.")
-            }
+    private var brand: some View {
+        VStack(spacing: 0) {
+            let resource = appearance == .dark ? "Welcome-Dark" : "Welcome-Default"
+            let image = Bundle.main.url(forResource: resource, withExtension: "png").flatMap(NSImage.init(contentsOf:))
+            Image(nsImage: image ?? NSApplication.shared.applicationIconImage)
+                .resizable().interpolation(.high)
+                .frame(width: 104, height: 104)
+                .accessibilityHidden(true)
+            Text("Spektrafilm")
+                .font(.system(size: 36, weight: .heavy))
+                .padding(.top, Space.l)
         }
     }
 
-    private var create: some View {
-        VStack(alignment: .leading, spacing: Space.m) {
-            Text("Create a Spektrafilm Catalog").font(.title3.weight(.semibold))
-            Text("You can add photos after you name the catalog. Spektrafilm will save your edits on this Mac without copying the original files.")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                Text("Catalog name")
-                TextField("Catalog name", text: $name).labelsHidden().controlSize(.large)
-                    .focused($naming).onAppear { naming = true }
-            }
-            HStack {
-                back
-                Spacer()
-                Button("Create Catalog") {
-                    complete("Creating catalog…") {
-                        try await library.store.createLocal(named: name)
-                        library.source = ""
+    @ViewBuilder private var actions: some View {
+        if let working {
+            ProgressView(working)
+        } else if !library.loaded {
+            if failure == nil { ProgressView() }
+            else { Button("Try Again") { Task { await load() } } }
+        } else {
+            switch step {
+            case .start:
+                VStack(spacing: Space.xs) {
+                    if library.data.isConfigured {
+                        action("Browse catalog", symbol: "square.grid.2x2", perform: browse)
+                        action("Open a photo…", symbol: "folder") { openPhotos(PhotoDocument.choose()) }
+                    } else {
+                        action("Create a Spektrafilm catalog", symbol: "plus.square") { step = .create }
+                        action("Connect a Lightroom catalog…", symbol: "link") {
+                            if let url = PhotoLibrary.defaultCatalog() { step = .connect(url) }
+                            else { chooseCatalog() }
+                        }
                     }
                 }
-                .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }.controlSize(.large)
-        }
-    }
-
-    private var connect: some View {
-        VStack(alignment: .leading, spacing: Space.m) {
-            Text("Connect Lightroom Classic").font(.title3.weight(.semibold))
-            if let detected {
-                Label(detected.lastPathComponent, systemImage: "doc")
-                    .lineLimit(1).truncationMode(.middle).help(detected.path)
-                Text(detected.deletingLastPathComponent().path(percentEncoded: false))
-                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-            } else {
-                Text("Select the .lrcat file you use in Lightroom Classic. You can also choose a catalog on an external drive.")
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Text("Spektrafilm reads the catalog without changing your Lightroom edits or writing to the original photos.")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            HStack {
-                back
-                Spacer()
-                Button(detected == nil ? "Choose Catalog…" : "Choose Another…") {
-                    if let url = PhotoLibrary.chooseCatalog() { sync(url) }
+            case .create:
+                VStack(alignment: .leading, spacing: Space.s) {
+                    Text("Catalog name").font(.headline)
+                    TextField("Catalog name", text: $name).labelsHidden().controlSize(.large)
+                        .focused($naming).onAppear { naming = true }
+                    HStack {
+                        back
+                        Spacer()
+                        Button("Create Catalog") {
+                            complete("Creating catalog…") {
+                                try await library.store.createLocal(named: name)
+                                library.source = ""
+                            }
+                        }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
                 }
-                if let detected {
-                    Button("Connect") { sync(detected) }.keyboardShortcut(.defaultAction)
+            case .connect(let url):
+                VStack(alignment: .leading, spacing: Space.m) {
+                    VStack(alignment: .leading, spacing: Space.xxs) {
+                        Label(url.lastPathComponent, systemImage: "doc").font(.headline)
+                        Text(url.deletingLastPathComponent().path(percentEncoded: false)).foregroundStyle(.secondary)
+                    }.lineLimit(1).truncationMode(.middle).help(url.path)
+                    HStack {
+                        back
+                        Spacer()
+                        Button("Choose Another…", action: chooseCatalog)
+                        Button("Connect") { sync(url) }.keyboardShortcut(.defaultAction)
+                    }
                 }
-            }.controlSize(.large)
-        }
-    }
-
-    private var returning: some View {
-        VStack(spacing: Space.s) {
-            action("Browse Catalog", symbol: "square.grid.2x2") { browse() }
-                .keyboardShortcut(.defaultAction)
-            action("Open Photo…", symbol: "photo") {
-                let urls = PhotoDocument.choose()
-                guard !urls.isEmpty else { return }
-                for url in urls { openWindow(value: url.standardizedFileURL) }
-                dismissWindow(id: "welcome")
             }
-            detail("Open a photo directly to edit it without adding it to your catalog.")
         }
     }
 
@@ -143,14 +123,14 @@ struct WelcomeWindow: View {
         Button("Back") { step = .start }.keyboardShortcut(.cancelAction)
     }
 
-    private func detail(_ text: String) -> some View {
-        Text(text).foregroundStyle(.secondary).multilineTextAlignment(.center)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
     private func action(_ title: String, symbol: String, perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
-            Label(title, systemImage: symbol).frame(maxWidth: .infinity)
+            HStack(spacing: Space.xs) {
+                Image(systemName: symbol).font(.system(size: 16)).frame(width: 22)
+                Text(title).font(.body.weight(.semibold))
+            }
+            .padding(.leading, Space.xs)
+            .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
         }
         .controlSize(.large)
     }
@@ -158,6 +138,10 @@ struct WelcomeWindow: View {
     private func load() async {
         guard !library.loaded else { return }
         do { try await library.reload() } catch { failure = error.localizedDescription }
+    }
+
+    private func chooseCatalog() {
+        if let url = PhotoLibrary.chooseCatalog() { sync(url) }
     }
 
     private func sync(_ url: URL) {
@@ -179,6 +163,12 @@ struct WelcomeWindow: View {
 
     private func browse() {
         openWindow(id: "photo-catalog")
+        dismissWindow(id: "welcome")
+    }
+
+    private func openPhotos(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        for url in urls { openWindow(value: url.standardizedFileURL) }
         dismissWindow(id: "welcome")
     }
 }

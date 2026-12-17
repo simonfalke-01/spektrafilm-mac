@@ -96,8 +96,6 @@ private struct EmptyCatalog: View {
             } else {
                 ContentUnavailableView {
                     Label(library.title, systemImage: "folder")
-                } description: {
-                    Text("Drag photos or folders here to add them to your catalog, or open a single photo without adding it.")
                 } actions: {
                     Button("Add Photos or Folders…") { library.choose(lightroom: false) }.buttonStyle(.borderedProminent)
                     Button("Open Photo…") {

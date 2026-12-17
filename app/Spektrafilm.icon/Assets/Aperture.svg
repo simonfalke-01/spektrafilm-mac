@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <g transform="translate(512 512) scale(10 -10)" fill="black">
+    <path fill-rule="evenodd" d="M-36 0a36 36 0 1 0 72 0a36 36 0 1 0-72 0 M-30 0a30 30 0 1 0 60 0a30 30 0 1 0-60 0 M-17 0a17 17 0 1 0 34 0a17 17 0 1 0-34 0 M-13 0a13 13 0 1 0 26 0a13 13 0 1 0-26 0"/>
+    <path d="M-18 -6h5v35h-5z"/>
+    <path transform="rotate(60)" d="M-18 -6h5v35h-5z"/>
+    <path transform="rotate(120)" d="M-18 -6h5v35h-5z"/>
+    <path transform="rotate(180)" d="M-18 -6h5v35h-5z"/>
+    <path transform="rotate(240)" d="M-18 -6h5v35h-5z"/>
+    <path transform="rotate(300)" d="M-18 -6h5v35h-5z"/>
+  </g>
+</svg>

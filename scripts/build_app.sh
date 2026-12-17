@@ -19,6 +19,16 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/Spektrafilm"
 cp -R "$root/app/Resources/." "$app/Contents/Resources/"
+# Compile the system icon and render the same two appearances for the welcome window.
+icon="$root/app/Spektrafilm.icon"
+xcrun actool "$icon" --compile "$app/Contents/Resources" --app-icon Spektrafilm \
+    --platform macosx --target-device mac --minimum-deployment-target 27.0 \
+    --output-partial-info-plist "$root/app/build/IconInfo.plist" --output-format human-readable-text
+iconTool="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+for variant in Default Dark; do
+    "$iconTool" "$icon" --export-image --platform macOS --rendition "$variant" \
+        --width 104 --height 104 --scale 2 --output-file "$app/Contents/Resources/Welcome-$variant.png" >/dev/null
+done
 cp -R "$root/lightroom/SpektrafilmRender.lrplugin" "$app/Contents/Resources/"
 cp -R "${binary:h}/SpektraEngine_SpektraEngine.bundle" "$app/Contents/Resources/"
 cp "$root/../spektrafilm-swift/"{LICENSE,SPEKTRAFILM_LICENSE.txt} "$app/Contents/Resources/"
@@ -31,7 +41,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleIdentifier</key><string>com.simonfalke.spektrafilm</string>
   <key>CFBundleName</key><string>Spektrafilm</string>
-  <key>CFBundleIconFile</key><string>Spektrafilm.icns</string>
   <key>CFBundleDisplayName</key><string>Spektrafilm</string>
   <key>CFBundleExecutable</key><string>Spektrafilm</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -55,5 +64,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
+/usr/libexec/PlistBuddy -c "Merge \"$root/app/build/IconInfo.plist\"" "$app/Contents/Info.plist"
 codesign --force --sign - "$app" >/dev/null 2>&1
 echo "built $app"

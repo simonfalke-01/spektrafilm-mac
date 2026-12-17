@@ -343,7 +343,7 @@ private struct PanelResizeHandle: View {
 }
 
 /// Hands over the window a view is in, once it is in one.
-private struct WindowReader: NSViewRepresentable {
+struct WindowReader: NSViewRepresentable {
     let onWindow: (NSWindow?) -> Void
 
     func makeNSView(context: Context) -> ReaderView {

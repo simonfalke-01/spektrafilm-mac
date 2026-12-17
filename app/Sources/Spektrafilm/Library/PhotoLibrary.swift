@@ -198,7 +198,6 @@ final class PhotoLibrary {
         let panel = NSOpenPanel()
         panel.title = "Connect Lightroom Classic Catalog"
         panel.prompt = "Connect"
-        panel.message = "Choose the .lrcat file that Lightroom Classic opens for your photos."
         panel.directoryURL = catalogDirectory(pictures: pictures, home: FileManager.default.homeDirectoryForCurrentUser)
         if let type = UTType(filenameExtension: "lrcat") { panel.allowedContentTypes = [type] }
         guard panel.runModal() == .OK else { return nil }
@@ -228,7 +227,6 @@ final class PhotoLibrary {
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = true
         panel.prompt = "Add"
-        panel.message = "Choose photos or folders to add to your catalog without moving the originals."
         panel.allowedContentTypes = [.image, .rawImage, .folder]
         if panel.runModal() == .OK { add(panel.urls) }
     }
