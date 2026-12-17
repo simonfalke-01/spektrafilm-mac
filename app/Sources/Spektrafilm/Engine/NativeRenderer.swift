@@ -36,16 +36,26 @@ actor NativeRenderer {
     private var openedURL: URL?
     /// The long side of the transformed frame over the decoded photo's: crops magnify the film.
     private var frameFraction = 1.0
-    private struct PostPreviewKey: Equatable {
+    struct PostPreviewKey: Equatable, Sendable {
         let look: Look
         let source: SourceSettings
         let exact: Bool
+
+        init(look: Look, source: SourceSettings, exact: Bool) {
+            var scan = look
+            scan.post = PostDevelopSettings()
+            self.look = scan
+            self.source = source
+            self.exact = exact
+        }
     }
     private var postPreview: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var postFullCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var postActualCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
     private var cropPostCache: (key: PostPreviewKey, image: RGBImage, cacheID: Int)?
-    private var nextCacheID = 1
+    // NativePostDevelopMetal is shared by all windows. Its input IDs must
+    // distinguish same-size scans opened by different renderer actors.
+    private func newCacheID() -> Int { Int.random(in: 1...Int.max) }
 
     private func selected(_ look: Look) throws -> FilmPipeline {
         if engine == nil { engine = try FilmPipeline() }
@@ -203,8 +213,17 @@ actor NativeRenderer {
 
     func render(_ look: Look, source: SourceSettings? = nil, pass: Pass, exact: Bool) throws -> CGImage {
         try Task.checkCancellation()
-        let pipe = try selected(look)
         let activeSource = source ?? settings ?? SourceSettings()
+        // A post-only edit neither changes the scan nor needs the film pipeline.
+        if pass == .actualPixels, look.post.isActive, let cached = postActualCache,
+           cached.key == PostPreviewKey(look: look, source: activeSource, exact: exact),
+           !PostRenderMode.current.usesLightroom,
+           let frame = NativePostDevelopMetal.shared?.renderDisplayP3CGImage(
+               cached.image, settings: look.post, bits: 16, cacheKey: cached.cacheID) {
+            try Task.checkCancellation()
+            return frame
+        }
+        let pipe = try selected(look)
         let input: RGBImage? = switch pass {
         case .live: preview
         case .full: settled ?? full
@@ -245,16 +264,14 @@ actor NativeRenderer {
         let scanned: RGBImage
         var postCacheID = 0
         if post.isActive && pass != .thumbnail {
-            var baseLook = look
-            baseLook.post = PostDevelopSettings()
-            let key = PostPreviewKey(look: baseLook, source: activeSource, exact: exact)
+            let key = PostPreviewKey(look: look, source: activeSource, exact: exact)
             if pass == .live {
                 if let postPreview, postPreview.key == key {
                     scanned = postPreview.image
                     postCacheID = postPreview.cacheID
                 } else {
                     scanned = try pipe.process(input, parameters: p, fast: quick, digested: true)
-                    postCacheID = nextCacheID; nextCacheID += 1
+                    postCacheID = newCacheID()
                     postPreview = (key, scanned, postCacheID)
                 }
             } else if pass == .actualPixels {
@@ -263,7 +280,7 @@ actor NativeRenderer {
                     postCacheID = postActualCache.cacheID
                 } else {
                     scanned = try pipe.process(input, parameters: p, fast: false, digested: true)
-                    postCacheID = nextCacheID; nextCacheID += 1
+                    postCacheID = newCacheID()
                     postActualCache = (key, scanned, postCacheID)
                 }
             } else {
@@ -272,7 +289,7 @@ actor NativeRenderer {
                     postCacheID = postFullCache.cacheID
                 } else {
                     scanned = try pipe.process(input, parameters: p, fast: false, digested: true)
-                    postCacheID = nextCacheID; nextCacheID += 1
+                    postCacheID = newCacheID()
                     postFullCache = (key, scanned, postCacheID)
                 }
             }
@@ -300,15 +317,13 @@ actor NativeRenderer {
         let pipe = try selected(look)
         guard let target = settled ?? full else { throw PipelineError.invalid("Open a photo first.") }
         let p = try parameters(look, pipe, source: source, exact: exact, preview: false, output: .proPhoto)
-        var baseLook = look
-        baseLook.post = PostDevelopSettings()
-        let key = PostPreviewKey(look: baseLook, source: source ?? settings ?? SourceSettings(), exact: exact)
+        let key = PostPreviewKey(look: look, source: source ?? settings ?? SourceSettings(), exact: exact)
         let scanned: RGBImage
         if let postFullCache, postFullCache.key == key {
             scanned = postFullCache.image
         } else {
             scanned = try pipe.process(target, parameters: p, fast: false, digested: true)
-            let cid = nextCacheID; nextCacheID += 1
+            let cid = newCacheID()
             postFullCache = (key, scanned, cid)
         }
         return try LightroomPostRenderer.submitJob(scanned, adjustments: look.post.values,
@@ -325,9 +340,7 @@ actor NativeRenderer {
 
     func hasActualPixelsCache(for look: Look, source: SourceSettings, exact: Bool) -> Bool {
         if look.post.isActive {
-            var baseLook = look
-            baseLook.post = PostDevelopSettings()
-            let key = PostPreviewKey(look: baseLook, source: source, exact: exact)
+            let key = PostPreviewKey(look: look, source: source, exact: exact)
             return postActualCache?.key == key
         }
         return full != nil && fullTex != nil
@@ -358,15 +371,13 @@ actor NativeRenderer {
         let scanned: RGBImage
         var postCacheID = 0
         if look.post.isActive {
-            var baseLook = look
-            baseLook.post = PostDevelopSettings()
-            let key = PostPreviewKey(look: baseLook, source: uncroppedSource, exact: exact)
+            let key = PostPreviewKey(look: look, source: uncroppedSource, exact: exact)
             if let cropPostCache, cropPostCache.key == key {
                 scanned = cropPostCache.image
                 postCacheID = cropPostCache.cacheID
             } else {
                 scanned = try pipe.process(uncroppedProxy, parameters: p, fast: false, digested: true)
-                postCacheID = nextCacheID; nextCacheID += 1
+                postCacheID = newCacheID()
                 cropPostCache = (key, scanned, postCacheID)
             }
             if let metal = NativePostDevelopMetal.shared,

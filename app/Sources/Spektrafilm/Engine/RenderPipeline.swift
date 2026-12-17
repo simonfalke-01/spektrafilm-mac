@@ -10,7 +10,8 @@ final class RenderPipeline {
     private var draft: Task<Void, Never>?
     private var actualPixelsTask: Task<Void, Never>?
     private var cropPreviewTask: Task<Void, Never>?
-    private var pendingDraft: (Look, SourceSettings, Bool)?
+    private var pendingDraft: (look: Look, source: SourceSettings, exact: Bool, full: Bool, generation: Int)?
+    private var fullScanKey: NativeRenderer.PostPreviewKey?
     private var thumbs: Task<Void,Never>?
     private var currentFrame: CGImage?
     private var currentFrameIsActualPixels = false
@@ -26,6 +27,7 @@ final class RenderPipeline {
 
     func open() {
         guard let session = owner else { return }
+        fullScanKey = nil
         opening?.cancel()
         rendering?.cancel()
         actualPixelsTask?.cancel()
@@ -66,6 +68,7 @@ final class RenderPipeline {
 
     func reframe() {
         guard ready, let session = owner else { open(); return }
+        fullScanKey = nil
         opening?.cancel()
         rendering?.cancel()
         actualPixelsTask?.cancel()
@@ -108,13 +111,8 @@ final class RenderPipeline {
         rendering?.cancel()
         actualPixelsTask?.cancel()
         actualPixelsTask = nil
-        thumbs?.cancel()
         currentGeneration += 1
         let id = currentGeneration
-        currentFrame = nil
-        currentFrameIsActualPixels = false
-        session.detailTiles = [:]
-        session.renderStatus = .refining
         var look = session.adjustments.look
         look.camera.compensationEV = session.displayedExposure
         if !session.bypassedPostKeys.isEmpty {
@@ -124,17 +122,35 @@ final class RenderPipeline {
         }
         let source = session.sourceSettings
         let quality = exact
+        let wantsLightroom = look.post.isActive && PostRenderMode.current.usesLightroom
+        let key = NativeRenderer.PostPreviewKey(look: look, source: source, exact: quality)
+        if look.post.isActive, !wantsLightroom, fullScanKey == key {
+            // The 1:1 film scan is resident. Do one full-resolution pass now,
+            // coalescing only requests that arrive while the GPU is busy.
+            queueDraft(look, source: source, exact: quality, actual: true)
+            return
+        }
+        fullScanKey = nil
+        currentFrame = nil
+        currentFrameIsActualPixels = false
+        session.detailTiles = [:]
+        session.renderStatus = .refining
         if look.post.isActive {
-            queueDraft(look, source: source, exact: quality)
+            queueDraft(look, source: source, exact: quality, actual: false)
         } else {
             cancelDraft()
         }
         rendering = Task { [weak self, weak session, renderer] in
             do {
-                let wantsLightroom = look.post.isActive && PostRenderMode.current.usesLightroom
                 if look.post.isActive {
-                    // Instant native live preview is already running in queueDraft; wait briefly for gesture settle.
-                    try await Task.sleep(for: .milliseconds(wantsLightroom ? 220 : 120))
+                    if wantsLightroom {
+                        // Only the external Lightroom job waits for the gesture to settle.
+                        try await Task.sleep(for: .milliseconds(220))
+                    } else {
+                        // Cold scan: let the live frame land before starting the expensive film pass.
+                        await self?.draft?.value
+                        try Task.checkCancellation()
+                    }
                 } else {
                     let live = try await renderer.render(look, source: source, pass: .live, exact: quality)
                     guard !Task.isCancelled, self?.currentGeneration == id else { return }
@@ -163,6 +179,7 @@ final class RenderPipeline {
                 cancelDraft()
                 currentFrame = frame
                 currentFrameIsActualPixels = settledIsActual
+                if settledIsActual && look.post.isActive { fullScanKey = key }
                 session.show(frame, refined: true)
                 session.renderStatus = .idle
                 session.engineError = nil
@@ -176,10 +193,8 @@ final class RenderPipeline {
                     scheduleThumbnails(look)
                 }
                 upgradeToActualPixelsIfNeeded()
-                // Pre-warm rendered uncropped preview when photo is cropped/rotated so entering Crop never shows raw pixels.
-                if !source.transform.isIdentity || source.quarterTurns != 0 {
-                    prepareCropPreview()
-                }
+                // Only a visible crop overlay needs an additional uncropped render.
+                if session.isCropping { prepareCropPreview() }
             } catch is CancellationError {
                 return
             } catch {
@@ -197,15 +212,32 @@ final class RenderPipeline {
     }
 
     /// Finish each draft and then take the newest request. Repeated slider events cannot starve the canvas.
-    private func queueDraft(_ look: Look, source: SourceSettings, exact: Bool) {
-        pendingDraft = (look, source, exact)
+    private func queueDraft(_ look: Look, source: SourceSettings, exact: Bool, actual: Bool) {
+        pendingDraft = (look, source, exact, actual, currentGeneration)
         guard draft == nil else { return }
-        draft = Task { [weak self, renderer] in
-            while !Task.isCancelled, let self, let (look, source, quality) = pendingDraft {
+        draft = Task(priority: .userInitiated) { [weak self, renderer] in
+            while !Task.isCancelled, let self, let (look, source, quality, full, id) = pendingDraft {
                 pendingDraft = nil
-                if let frame = try? await renderer.render(look, source: source, pass: .live, exact: quality),
-                   !Task.isCancelled {
-                    owner?.show(frame, refined: false)
+                do {
+                    let frame = try await renderer.render(look, source: source,
+                                                          pass: full ? .actualPixels : .live, exact: quality)
+                    guard !Task.isCancelled, let session = owner else { break }
+                    // Never publish a completed draft over a newer settled frame.
+                    guard id == currentGeneration || pendingDraft?.full == full else { continue }
+                    if full {
+                        currentFrame = frame
+                        currentFrameIsActualPixels = true
+                        session.renderStatus = .idle
+                        session.engineError = nil
+                        session.lightroomNotice = nil
+                    }
+                    session.show(frame, refined: full && id == currentGeneration)
+                    if full { refreshLoupesNow() }
+                } catch {
+                    if full, id == currentGeneration, !Task.isCancelled {
+                        owner?.engineError = error.localizedDescription
+                        owner?.renderStatus = .idle
+                    }
                 }
             }
             if !Task.isCancelled { self?.draft = nil }
@@ -248,6 +280,9 @@ final class RenderPipeline {
                 guard !Task.isCancelled, let self, let session, currentGeneration == id else { return }
                 currentFrame = frame
                 currentFrameIsActualPixels = true
+                if look.post.isActive && !PostRenderMode.current.usesLightroom {
+                    fullScanKey = NativeRenderer.PostPreviewKey(look: look, source: source, exact: quality)
+                }
                 session.show(frame, refined: true)
                 refreshLoupesNow()
             } catch is CancellationError {

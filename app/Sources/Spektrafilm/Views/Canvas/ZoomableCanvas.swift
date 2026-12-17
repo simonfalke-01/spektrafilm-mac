@@ -252,15 +252,15 @@ final class CanvasHostView: NSView {
         if let renderedCG {
             let id = ObjectIdentifier(renderedCG)
             if lastClipSourceID != id {
-                // Frame changed: invalidate stale masks and asynchronously compute BOTH shadow & highlight
-                // masks in one zero-copy Metal GPU pass when settled or actively visible, keeping J instant.
+                // Invalidate old masks, but only run the full-frame clipping pass when visible.
                 lastClipSourceID = id
                 clipTask?.cancel()
                 cachedShadowOverlay = nil
                 cachedHighlightOverlay = nil
                 document.shadowClipLayer.contents = nil
                 document.highlightClipLayer.contents = nil
-                if session.isShowingRefined || wantShadow || wantHighlight {
+                clipTask = nil
+                if wantShadow || wantHighlight {
                     startClippingOverlayJob(for: renderedCG, id: id)
                 }
             } else if (wantShadow || wantHighlight) && cachedShadowOverlay == nil && clipTask == nil {
@@ -300,6 +300,7 @@ final class CanvasHostView: NSView {
     private func startClippingOverlayJob(for image: CGImage, id: ObjectIdentifier) {
         clipTask?.cancel()
         clipTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
             let masks = ClippingOverlayGPU.renderBoth(image)
             guard !Task.isCancelled else { return }
             await MainActor.run {

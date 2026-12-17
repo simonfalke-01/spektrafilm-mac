@@ -48,9 +48,36 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         let height: Int
         let buffer: MTLBuffer
     }
+    private struct FrameCacheKey: Hashable {
+        let id: Int
+        let width: Int
+        let height: Int
+        var area: Int { width * height }
+    }
+    private final class OutputBufferLease {
+        let buffer: MTLBuffer
+        private let recycle: (MTLBuffer) -> Void
+        init(buffer: MTLBuffer, recycle: @escaping (MTLBuffer) -> Void) {
+            self.buffer = buffer
+            self.recycle = recycle
+        }
+        deinit { recycle(buffer) }
+    }
     private var inputCache: [CachedInput] = []
-    private var statsCache: [Int: (wbHash: Int, stats: NativePostDevelop.SceneStats)] = [:]
-    private var toneMapCache: [Int: (wbHash: Int, field: NativePostDevelop.ToneMapField, texture: MTLTexture)] = [:]
+    private var statsCache: [FrameCacheKey: (wbHash: Int, stats: NativePostDevelop.SceneStats)] = [:]
+    private var toneMapCache: [FrameCacheKey: (wbHash: Int, field: NativePostDevelop.ToneMapField, texture: MTLTexture)] = [:]
+    private let outputPoolLock = NSLock()
+    private var spareOutput: MTLBuffer?
+
+    // The finish pass only reads workTex and guideTex. Keep their identity
+    // until the next write so color-only changes can skip stages 1 through 5.
+    private struct ToneResultKey: Equatable {
+        let frame: FrameCacheKey
+        let scene: Int
+        let highlights, shadows, whites, blacks, dehaze: Float
+        let needsGuide: Bool
+    }
+    private var toneResult: ToneResultKey?
 
     // Pooled full-resolution scratch textures & shared output buffers.
     private var scratchW = 0
@@ -63,8 +90,6 @@ final class NativePostDevelopMetal: @unchecked Sendable {
     private var texFineTex: MTLTexture?
     private var sharpBlurTex: MTLTexture?
     private var outROMMBuf: MTLBuffer?
-    private var outP3_8Buf: MTLBuffer?
-    private var outP3_16Buf: MTLBuffer?
 
     // Pooled clipping overlay buffers (reused across frames, zero per-toggle allocation).
     private var clipShadowBuf: MTLBuffer?
@@ -244,30 +269,40 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         let frameLUTs = NativePostDevelop.FrameLUTs(params: params, stats: stats)
 
         guard let inBuf = uploadOrCached(image, cacheKey: cacheKey),
-              ensureScratch(width: width, height: height, needTextures: params.needsSpatial) else { return nil }
+              ensureScratch(width: width, height: height, needTextures: params.needsSpatial, needROMMOutput: false) else { return nil }
 
-        let targetBuf = bits == 16 ? outP3_16Buf : outP3_8Buf
         let finishPipe = bits == 16 ? pFinishP3_16 : pFinishP3_8
         let fusedPipe = bits == 16 ? pFusedP3_16 : pFusedP3_8
-        guard let outBuf = targetBuf else { return nil }
+        let bytesPerPixel = bits == 16 ? 8 : 4
+        let outputByteCount = width * height * bytesPerPixel
+        guard let outBuf = acquireOutputBuffer(length: outputByteCount) else { return nil }
+        let lease = OutputBufferLease(buffer: outBuf) { [weak self] in self?.recycleOutputBuffer($0) }
 
         guard encodePipeline(image: image, input: inBuf, outputBuf: outBuf, finishPipe: finishPipe, fusedPipe: fusedPipe,
                              width: width, height: height, params: params, stats: stats, frameLUTs: frameLUTs, cacheKey: cacheKey)
         else { return nil }
 
         let space = ColorSpaceOption.displayP3.space
+        let leaseInfo = Unmanaged.passRetained(lease).toOpaque()
+        guard let provider = CGDataProvider(
+            dataInfo: leaseInfo,
+            data: outBuf.contents(),
+            size: outputByteCount,
+            releaseData: { info, _, _ in
+                if let info { Unmanaged<OutputBufferLease>.fromOpaque(info).release() }
+            }
+        ) else {
+            Unmanaged<OutputBufferLease>.fromOpaque(leaseInfo).release()
+            return nil
+        }
         if bits == 16 {
             let bpr = width * 8
-            let data = Data(bytes: outBuf.contents(), count: bpr * height)
-            guard let provider = CGDataProvider(data: data as CFData) else { return nil }
             let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
             return CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
                            bytesPerRow: bpr, space: space, bitmapInfo: bitmapInfo,
                            provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
         } else {
             let bpr = width * 4
-            let data = Data(bytes: outBuf.contents(), count: bpr * height)
-            guard let provider = CGDataProvider(data: data as CFData) else { return nil }
             let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
                            bytesPerRow: bpr, space: space, bitmapInfo: bitmapInfo,
@@ -289,7 +324,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         let width = image.width, height = image.height
         guard width > 0, height > 0, image.pixels.count == width * height * 3 else { return nil }
         guard let inBuf = uploadOrCached(image, cacheKey: cacheKey),
-              ensureScratch(width: width, height: height, needTextures: params.needsSpatial),
+              ensureScratch(width: width, height: height, needTextures: params.needsSpatial, needROMMOutput: true),
               let outBuf = outROMMBuf else { return nil }
 
         guard encodePipeline(image: image, input: inBuf, outputBuf: outBuf, finishPipe: pFinishROMM, fusedPipe: pFusedROMM,
@@ -424,20 +459,20 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         hasher.combine(params.calibrationMatrix.columns.2)
         hasher.combine(params.shadowTint)
         hasher.combine(params.exposureEV)
-        hasher.combine(params.whites)
         return hasher.finalize()
     }
 
     private func cachedOrAnalyzeScene(_ image: RGBImage, params: NativePostDevelop.Params, cacheKey: Int) -> NativePostDevelop.SceneStats {
         guard params.needsSceneStats else { return .neutral }
         let wbHash = sceneHash(params: params)
-        if cacheKey != 0, let hit = statsCache[cacheKey], hit.wbHash == wbHash {
-            return hit.stats
+        let frameKey = FrameCacheKey(id: cacheKey, width: image.width, height: image.height)
+        if cacheKey != 0, let hit = statsCache[frameKey], hit.wbHash == wbHash {
+            return NativePostDevelop.adjustingWhites(hit.stats, params: params)
         }
         let stats = NativePostDevelop.analyzeScene(image, params: params)
         if cacheKey != 0 {
-            if statsCache.count >= 8 { statsCache.removeAll() }
-            statsCache[cacheKey] = (wbHash, stats)
+            Self.trimFrameCache(&statsCache, inserting: frameKey, limit: 12)
+            statsCache[frameKey] = (wbHash, stats)
         }
         return stats
     }
@@ -449,7 +484,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         cacheKey: Int
     ) -> (field: NativePostDevelop.ToneMapField, texture: MTLTexture)? {
         let wbHash = sceneHash(params: params)
-        if cacheKey != 0, let hit = toneMapCache[cacheKey], hit.wbHash == wbHash {
+        let frameKey = FrameCacheKey(id: cacheKey, width: image.width, height: image.height)
+        if cacheKey != 0, let hit = toneMapCache[frameKey], hit.wbHash == wbHash {
             return (hit.field, hit.texture)
         }
         let field = NativePostDevelop.computeToneMapField(image: image, params: params, stats: stats)
@@ -469,8 +505,8 @@ final class NativePostDevelopMetal: @unchecked Sendable {
             )
         }
         if cacheKey != 0 {
-            if toneMapCache.count >= 8 { toneMapCache.removeAll() }
-            toneMapCache[cacheKey] = (wbHash, field, tex)
+            Self.trimFrameCache(&toneMapCache, inserting: frameKey, limit: 12)
+            toneMapCache[frameKey] = (wbHash, field, tex)
         }
         return (field, tex)
     }
@@ -487,25 +523,59 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         }
         guard let buf else { return nil }
         if cacheKey != 0 {
-            inputCache.removeAll { $0.cacheKey == cacheKey }
-            if inputCache.count >= 4 { inputCache.removeFirst() }
+            inputCache.removeAll { $0.cacheKey == cacheKey && $0.width == image.width && $0.height == image.height }
+            if inputCache.count >= 6 {
+                let replaceableDraft = inputCache.indices.filter {
+                    inputCache[$0].cacheKey == cacheKey
+                        && inputCache[$0].width * inputCache[$0].height <= image.width * image.height
+                }
+                let otherFrame = inputCache.indices.first { inputCache[$0].cacheKey != cacheKey }
+                let victim = replaceableDraft.min { lhs, rhs in
+                    inputCache[lhs].width * inputCache[lhs].height < inputCache[rhs].width * inputCache[rhs].height
+                } ?? otherFrame ?? inputCache.startIndex
+                inputCache.remove(at: victim)
+            }
             inputCache.append(CachedInput(cacheKey: cacheKey, width: image.width, height: image.height, buffer: buf))
         }
         return buf
     }
 
-    private func ensureScratch(width: Int, height: Int, needTextures: Bool) -> Bool {
+    private static func trimFrameCache<Value>(
+        _ cache: inout [FrameCacheKey: Value],
+        inserting key: FrameCacheKey,
+        limit: Int
+    ) {
+        guard cache[key] == nil, cache.count >= limit else { return }
+        let replaceableDraft = cache.keys.filter { $0.id == key.id && $0.area <= key.area }
+        let victim = replaceableDraft.min(by: { $0.area < $1.area })
+            ?? cache.keys.first(where: { $0.id != key.id })
+            ?? cache.keys.first!
+        cache.removeValue(forKey: victim)
+    }
+
+    private func acquireOutputBuffer(length: Int) -> MTLBuffer? {
+        outputPoolLock.lock()
+        if let buffer = spareOutput, buffer.length >= length {
+            spareOutput = nil
+            outputPoolLock.unlock()
+            return buffer
+        }
+        outputPoolLock.unlock()
+        return device.makeBuffer(length: length, options: .storageModeShared)
+    }
+
+    private func recycleOutputBuffer(_ buffer: MTLBuffer) {
+        outputPoolLock.lock()
+        if (spareOutput?.length ?? 0) < buffer.length { spareOutput = buffer }
+        outputPoolLock.unlock()
+    }
+
+    private func ensureScratch(width: Int, height: Int, needTextures: Bool, needROMMOutput: Bool) -> Bool {
         let count = width * height
-        if outROMMBuf == nil || outROMMBuf!.length < count * 3 * MemoryLayout<Float>.stride {
+        if needROMMOutput && (outROMMBuf == nil || outROMMBuf!.length < count * 3 * MemoryLayout<Float>.stride) {
             outROMMBuf = device.makeBuffer(length: count * 3 * MemoryLayout<Float>.stride, options: .storageModeShared)
         }
-        if outP3_8Buf == nil || outP3_8Buf!.length < count * 4 {
-            outP3_8Buf = device.makeBuffer(length: count * 4, options: .storageModeShared)
-        }
-        if outP3_16Buf == nil || outP3_16Buf!.length < count * 8 {
-            outP3_16Buf = device.makeBuffer(length: count * 8, options: .storageModeShared)
-        }
-        guard outROMMBuf != nil, outP3_8Buf != nil, outP3_16Buf != nil else { return false }
+        if needROMMOutput && outROMMBuf == nil { return false }
 
         guard needTextures else { return true }
         if scratchW == width, scratchH == height, workTex != nil { return true }
@@ -526,6 +596,7 @@ final class NativePostDevelopMetal: @unchecked Sendable {
               let tFine = makeTex(.r32Float),
               let sBlur = makeTex(.r32Float) else { return false }
 
+        toneResult = nil
         scratchW = width
         scratchH = height
         workTex = work
@@ -754,62 +825,70 @@ final class NativePostDevelopMetal: @unchecked Sendable {
         guard let work = workTex, let guide = guideTex, let auxA, let auxB,
               let texMed = texMedTex, let texFine = texFineTex, let sharpBlur = sharpBlurTex else { return false }
 
-        // Stages 1-2: ROMM Decode -> WB + Calibration -> Linear ProPhoto `work` + ProPhoto 1.8 `guide`
-        guard let enc1 = cmd.makeComputeCommandEncoder() else { return false }
-        enc1.setBuffer(input, offset: 0, index: 0)
-        enc1.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 1)
-        enc1.setBuffer(contrastBuf, offset: 0, index: 2)
-        enc1.setTexture(work, index: 0)
-        enc1.setTexture(guide, index: 1)
-        dispatch(enc1, pStage1, width: width, height: height)
-        enc1.endEncoding()
+        let toneKey = ToneResultKey(
+            frame: FrameCacheKey(id: cacheKey, width: width, height: height),
+            scene: sceneHash(params: params), highlights: params.highlights, shadows: params.shadows,
+            whites: params.whites, blacks: params.blacks, dehaze: params.dehaze, needsGuide: needPostStage5Guide
+        )
+        if cacheKey == 0 || toneResult != toneKey {
+            toneResult = nil
+            // Stages 1-2: ROMM Decode -> WB + Calibration -> Linear ProPhoto `work` + ProPhoto 1.8 `guide`
+            guard let enc1 = cmd.makeComputeCommandEncoder() else { return false }
+            enc1.setBuffer(input, offset: 0, index: 0)
+            enc1.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 1)
+            enc1.setBuffer(contrastBuf, offset: 0, index: 2)
+            enc1.setTexture(work, index: 0)
+            enc1.setTexture(guide, index: 1)
+            dispatch(enc1, pStage1, width: width, height: height)
+            enc1.endEncoding()
 
-        // Stage 3: Dehaze
-        if params.dehaze != 0 {
-            let minDim = min(width, height)
-            let patchR = max(1, minDim / 96)
-            let guideR = max(2, minDim / 24)
-            let guideSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
-            let dehaze = params.dehaze
-            let airlight = SIMD3<Float>(repeating: 0.90)
-            let tFloor: Float = 0.20 + 0.14 * (1.0 - max(0, dehaze))
-            let strength: Float = max(0, -dehaze) * 0.62
-            var du = DehazeUniforms(
-                airlight: SIMD4(airlight.x, airlight.y, airlight.z, dehaze),
-                params: SIMD4(tFloor, strength, Float(width), Float(height))
-            )
+            // Stage 3: Dehaze
+            if params.dehaze != 0 {
+                let minDim = min(width, height)
+                let patchR = max(1, minDim / 96)
+                let guideR = max(2, minDim / 24)
+                let guideSub = minDim >= 32 ? 4 : (minDim >= 8 ? 2 : 1)
+                let dehaze = params.dehaze
+                let airlight = SIMD3<Float>(repeating: 0.90)
+                let tFloor: Float = 0.20 + 0.14 * (1.0 - max(0, dehaze))
+                let strength: Float = max(0, -dehaze) * 0.62
+                var du = DehazeUniforms(
+                    airlight: SIMD4(airlight.x, airlight.y, airlight.z, dehaze),
+                    params: SIMD4(tFloor, strength, Float(width), Float(height))
+                )
 
-            guard let encDP = cmd.makeComputeCommandEncoder() else { return false }
-            encDP.setTexture(work, index: 0)
-            encDP.setTexture(auxA, index: 1)
-            encDP.setBytes(&du, length: MemoryLayout<DehazeUniforms>.stride, index: 0)
-            dispatch(encDP, pDehazePrep, width: width, height: height)
-            encDP.endEncoding()
+                guard let encDP = cmd.makeComputeCommandEncoder() else { return false }
+                encDP.setTexture(work, index: 0)
+                encDP.setTexture(auxA, index: 1)
+                encDP.setBytes(&du, length: MemoryLayout<DehazeUniforms>.stride, index: 0)
+                dispatch(encDP, pDehazePrep, width: width, height: height)
+                encDP.endEncoding()
 
-            mpsAreaMin(radius: patchR).encode(commandBuffer: cmd, sourceTexture: auxA, destinationTexture: auxB)
+                mpsAreaMin(radius: patchR).encode(commandBuffer: cmd, sourceTexture: auxA, destinationTexture: auxB)
 
-            let eps: Float = dehaze > 0 ? 0.002 : 0.01
-            guard let transAB = encodeGuidedFilter(cmd: cmd, guide: guide, input: auxB,
-                                                   fullW: width, fullH: height,
-                                                   radius: guideR, eps: eps, subsample: guideSub, slot: 0),
-                  let encDA = cmd.makeComputeCommandEncoder() else { return false }
-            encDA.setTexture(work, index: 0)
-            encDA.setTexture(guide, index: 1)
-            encDA.setTexture(transAB, index: 2)
-            encDA.setBytes(&du, length: MemoryLayout<DehazeUniforms>.stride, index: 0)
-            dispatch(encDA, pDehazeApply, width: width, height: height)
-            encDA.endEncoding()
+                let eps: Float = dehaze > 0 ? 0.002 : 0.01
+                guard let transAB = encodeGuidedFilter(cmd: cmd, guide: guide, input: auxB,
+                                                       fullW: width, fullH: height,
+                                                       radius: guideR, eps: eps, subsample: guideSub, slot: 0),
+                      let encDA = cmd.makeComputeCommandEncoder() else { return false }
+                encDA.setTexture(work, index: 0)
+                encDA.setTexture(guide, index: 1)
+                encDA.setTexture(transAB, index: 2)
+                encDA.setBytes(&du, length: MemoryLayout<DehazeUniforms>.stride, index: 0)
+                dispatch(encDA, pDehazeApply, width: width, height: height)
+                encDA.endEncoding()
+            }
+
+            // Stage 4: Exact PV15.4 `cr_stage_tone_map` (Fast Local Laplacian deltaMap) + Stage 5: Exposure + Whites + Blacks
+            guard let encTE = cmd.makeComputeCommandEncoder() else { return false }
+            encTE.setTexture(work, index: 0)
+            encTE.setTexture(guide, index: 1)
+            encTE.setTexture(toneMapTex, index: 2)
+            encTE.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 0)
+            encTE.setBuffer(blacksBuf, offset: 0, index: 1)
+            dispatch(encTE, pToneExposure, width: width, height: height)
+            encTE.endEncoding()
         }
-
-        // Stage 4: Exact PV15.4 `cr_stage_tone_map` (Fast Local Laplacian deltaMap) + Stage 5: Exposure + Whites + Blacks
-        guard let encTE = cmd.makeComputeCommandEncoder() else { return false }
-        encTE.setTexture(work, index: 0)
-        encTE.setTexture(guide, index: 1)
-        encTE.setTexture(toneMapTex, index: 2)
-        encTE.setBytes(&uniforms, length: MemoryLayout<PostUniforms>.stride, index: 0)
-        encTE.setBuffer(blacksBuf, offset: 0, index: 1)
-        dispatch(encTE, pToneExposure, width: width, height: height)
-        encTE.endEncoding()
 
         // Stages 6-8 spatial pre-passes (Texture, Sharpen, Clarity)
         var tMedTex: MTLTexture = dummyR
@@ -867,7 +946,9 @@ final class NativePostDevelopMetal: @unchecked Sendable {
 
         cmd.commit()
         cmd.waitUntilCompleted()
-        return cmd.status == .completed
+        let completed = cmd.status == .completed
+        toneResult = completed && cacheKey != 0 ? toneKey : nil
+        return completed
     }
 
     // MARK: - Embedded Metal Shading Language (MSL) Kernels — 100% Lockstep with NativePostDevelop.swift

@@ -44,6 +44,12 @@ enum PostRenderMode: String, CaseIterable, Identifiable {
 /// 14. Post-Crop Vignette
 /// 15. Output encode (ROMM RGB or Display P3 on Metal GPU)
 enum NativePostDevelop {
+    struct ToneProxy: Sendable {
+        let samples: [Float]
+        let width: Int
+        let height: Int
+    }
+
     // MARK: - Public Entry Point
 
     static func render(_ image: RGBImage, settings: PostDevelopSettings) throws -> RGBImage {
@@ -78,22 +84,25 @@ enum NativePostDevelop {
         let minimumLuminance: Float
         let eps: Float           // min(1/4096, (1/4096)*exp2(-exposureEV)) (0x4ea4ec)
         let midtone: Float       // clamped to [0.09, 0.36] for Contrast2012 (0x9548bc)
-        let blackMaxCut: Float   // Exposure-mapped p0.01% / sqrt(2) black clip ceiling (0x4323d0)
-        let maxBlack: Float      // Exposure-mapped black threshold from p0.01% and p99.99% (0x431d90)
-        let whiteRef: Float      // min(0.50, exp2(whiteRefLog)) for Whites2012 (0x431730)
-        let exposureGain: Float  // exp2(d0), the linear portion of Exposure2012
-        let exposureShoulderEV: Float // d1, the highlight-shoulder portion of Exposure2012
+        var blackMaxCut: Float   // Exposure-mapped p0.01% / sqrt(2) black clip ceiling (0x4323d0)
+        var maxBlack: Float      // Exposure-mapped black threshold from p0.01% and p99.99% (0x431d90)
+        var whiteRef: Float      // min(0.50, exp2(whiteRefLog)) for Whites2012 (0x431730)
+        var exposureGain: Float  // exp2(d0), the linear portion of Exposure2012
+        var exposureShoulderEV: Float // d1, the highlight-shoulder portion of Exposure2012
         let logP0001: Float      // stats + 0x68 (p0.01% of log2(L + eps))
         let logP9999: Float      // stats + 0xa0 (p99.99% of log2(L + eps))
         let logMax: Float        // stats + 0xa8 (max of log2(L + eps))
         let logMean: Float       // stats + 0xb0 (mean of log2(L + eps))
         let midLog: Float        // stats + 0x10 (sRGB-encoded trimmed mean expressed as log2(L + eps), 0x4e3180..0x4e3344)
         let logSkew: Float       // stats + 0xd0 (skewness of log2(L + eps))
+        let p01, p99: Float
+        let toneProxy: ToneProxy?
 
         init(
             minimumLuminance: Float = 0x1p-19, eps: Float, midtone: Float, blackMaxCut: Float, maxBlack: Float, whiteRef: Float,
             exposureGain: Float = 1.0, exposureShoulderEV: Float = 0.0,
-            logP0001: Float, logP9999: Float, logMax: Float, logMean: Float, midLog: Float, logSkew: Float
+            logP0001: Float, logP9999: Float, logMax: Float, logMean: Float, midLog: Float, logSkew: Float,
+            toneProxy: ToneProxy? = nil, p01: Float = 0, p99: Float = 0
         ) {
             self.minimumLuminance = minimumLuminance
             self.eps = eps
@@ -109,6 +118,9 @@ enum NativePostDevelop {
             self.logMean = logMean
             self.midLog = midLog
             self.logSkew = logSkew
+            self.p01 = p01
+            self.p99 = p99
+            self.toneProxy = toneProxy
         }
 
         static let neutral = SceneStats(
@@ -141,14 +153,15 @@ enum NativePostDevelop {
 
         // Measure the same log-luminance pyramid level as the local tone map.
         var (samples, w, h) = logLuminanceProxy(image: image, params: params, eps: eps)
+        let toneProxy = ToneProxy(samples: samples, width: w, height: h)
         while max(w, h) > 127 { (samples, w, h) = reducePyramid(samples, w: w, h: h) }
         let logs = filteredLogSamples(samples, eps: eps)
         let n = logs.count
         let bounds = toneBounds(logs, eps: eps)
         let logP0001 = Double(bounds.low)
         let logP9999 = Double(bounds.high)
-        let logP01 = Double(logs[n / 100])
-        let logP99 = Double(logs[n * 99 / 100])
+        let logP01 = logs[n / 100]
+        let logP99 = logs[n * 99 / 100]
         let logMax = Double(logs[n - 1])
         let midLog = bounds.mid
         let midLin = max(0, exp2(midLog) - epsD)
@@ -165,6 +178,43 @@ enum NativePostDevelop {
         let variance = m2 / Double(n)
         let logSkew = variance > 1e-12 ? (m3 / Double(n)) / pow(variance, 1.5) : 0.0
 
+        let levels = exposureLevels(params, low: logP0001, high: logP9999,
+                                    p01: Double(logP01), p99: Double(logP99))
+        return SceneStats(
+            minimumLuminance: min(0x1p-16, max(0x1p-120, exp2f(-19 - params.exposureEV))),
+            eps: eps,
+            midtone: Float(min(0.36, max(0.09, midLin))),
+            blackMaxCut: levels.cut,
+            maxBlack: levels.black,
+            whiteRef: levels.white,
+            exposureGain: levels.gain,
+            exposureShoulderEV: levels.shoulder,
+            logP0001: Float(logP0001),
+            logP9999: Float(logP9999),
+            logMax: Float(logMax),
+            logMean: Float(logMean),
+            midLog: Float(midLog),
+            logSkew: Float(logSkew),
+            toneProxy: toneProxy, p01: logP01, p99: logP99
+        )
+    }
+
+    // Whites changes the exposure split, but never the underlying histogram or tone field.
+    static func adjustingWhites(_ stats: SceneStats, params: Params) -> SceneStats {
+        let levels = exposureLevels(params, low: Double(stats.logP0001), high: Double(stats.logP9999),
+                                    p01: Double(stats.p01), p99: Double(stats.p99))
+        var adjusted = stats
+        adjusted.blackMaxCut = levels.cut
+        adjusted.maxBlack = levels.black
+        adjusted.whiteRef = levels.white
+        adjusted.exposureGain = levels.gain
+        adjusted.exposureShoulderEV = levels.shoulder
+        return adjusted
+    }
+
+    private static func exposureLevels(_ params: Params, low logP0001: Double, high logP9999: Double,
+                                       p01 logP01: Double, p99 logP99: Double)
+        -> (cut: Float, black: Float, white: Float, gain: Float, shoulder: Float) {
         // Exact 0x432770 exposure split. Positive Whites transfers up to 2*Whites
         // stops from the shoulder into the linear exposure component.
         var d0 = Double(params.exposureEV)
@@ -202,22 +252,7 @@ enum NativePostDevelop {
         let maxBlackLog = min(logP0001 + 2.0, logP0001 + 0.5 * (logP9999 - logP0001))
         let maxBlack = Float(min(0.90, max(0.0625, exposureMapped(exp2(maxBlackLog)))))
 
-        return SceneStats(
-            minimumLuminance: min(0x1p-16, max(0x1p-120, exp2f(-19 - params.exposureEV))),
-            eps: eps,
-            midtone: Float(min(0.36, max(0.09, midLin))),
-            blackMaxCut: blackMaxCut,
-            maxBlack: maxBlack,
-            whiteRef: whiteRef,
-            exposureGain: Float(exposureGain),
-            exposureShoulderEV: Float(d1),
-            logP0001: Float(logP0001),
-            logP9999: Float(logP9999),
-            logMax: Float(logMax),
-            logMean: Float(logMean),
-            midLog: Float(midLog),
-            logSkew: Float(logSkew)
-        )
+        return (blackMaxCut, maxBlack, whiteRef, Float(exposureGain), Float(d1))
     }
 
     // MARK: - Precomputed Parameters & Frame LUTs
@@ -2211,35 +2246,49 @@ enum NativePostDevelop {
         outLap[nLevels - 1] = gPyr[nLevels - 1].0
 
         if gMax - gMin > 1e-4 && nLevels > 1 {
-            var remapped = [Float](repeating: 0, count: n)
-
-            for k in 0...numIntervals {
-                let gk = gMin + Float(k) * step
-                let lo = gk - sigma
-                let hi = gk + sigma
-                for i in 0..<n {
-                    remapped[i] = min(hi, max(lo, logLProxy[i]))
-                }
-                var rPyr: [([Float], Int, Int)] = [(remapped, pw, ph)]
-                for _ in 1..<nLevels {
-                    let last = rPyr.last!
-                    rPyr.append(reducePyramid(last.0, w: last.1, h: last.2))
-                }
-                for l in 0..<(nLevels - 1) {
-                    let cur = rPyr[l]
-                    let nxt = rPyr[l + 1]
-                    let up = resamplePyramid(nxt.0, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
-                    let gLvl = gPyr[l].0
-                    let countL = cur.0.count
-                    for i in 0..<countL {
-                        // `0x51b4b0` assigns samples outside the trimmed range to
-                        // the first/last endpoint instead of allowing their weights to vanish.
-                        let guide = min(gMax, max(gMin, gLvl[i]))
-                        let w = max(0, 1.0 - abs(guide - gk) * invStep)
-                        if w > 0 {
-                            outLap[l][i] += w * (cur.0[i] - up[i])
+            // The remapped pyramids are independent. Compute them concurrently
+            // and add bands in the same order as the serial implementation.
+            let guidePyramid = gPyr
+            var contributions = [[[Float]]](repeating: [], count: numIntervals + 1)
+            contributions.withUnsafeMutableBufferPointer { buffer in
+                let results = MutPtr(base: buffer.baseAddress!)
+                DispatchQueue.concurrentPerform(iterations: numIntervals + 1) { k in
+                    let gk = gMin + Float(k) * step
+                    let lo = gk - sigma
+                    let hi = gk + sigma
+                    var remapped = [Float](repeating: 0, count: n)
+                    for i in 0..<n {
+                        remapped[i] = min(hi, max(lo, logLProxy[i]))
+                    }
+                    var rPyr: [([Float], Int, Int)] = [(remapped, pw, ph)]
+                    for _ in 1..<nLevels {
+                        let last = rPyr.last!
+                        rPyr.append(reducePyramid(last.0, w: last.1, h: last.2))
+                    }
+                    var bands = guidePyramid.dropLast().map { [Float](repeating: 0, count: $0.0.count) }
+                    for l in 0..<(nLevels - 1) {
+                        let cur = rPyr[l]
+                        let nxt = rPyr[l + 1]
+                        let up = resamplePyramid(nxt.0, sw: nxt.1, sh: nxt.2, tw: cur.1, th: cur.2)
+                        let gLvl = guidePyramid[l].0
+                        let countL = cur.0.count
+                        for i in 0..<countL {
+                            // `0x51b4b0` assigns samples outside the trimmed range to
+                            // the first/last endpoint instead of allowing their weights to vanish.
+                            let guide = min(gMax, max(gMin, gLvl[i]))
+                            let w = max(0, 1.0 - abs(guide - gk) * invStep)
+                            if w > 0 {
+                                bands[l][i] = w * (cur.0[i] - up[i])
+                            }
                         }
                     }
+                    results.base[k] = bands
+                }
+            }
+            for bands in contributions {
+                for level in bands.indices {
+                    let band = bands[level]
+                    for i in band.indices { outLap[level][i] += band[i] }
                 }
             }
         }
@@ -2303,6 +2352,9 @@ enum NativePostDevelop {
 
     /// Computes `ToneMapField` directly from a source `RGBImage` (post WB/Calibration) — used by Metal GPU path with caching.
     static func computeToneMapField(image: RGBImage, params: Params, stats: SceneStats) -> ToneMapField {
+        if let proxy = stats.toneProxy {
+            return buildToneMapField(logLProxy: proxy.samples, pw: proxy.width, ph: proxy.height, stats: stats)
+        }
         let (proxy, pw, ph) = logLuminanceProxy(image: image, params: params, eps: stats.eps)
         return buildToneMapField(logLProxy: proxy, pw: pw, ph: ph, stats: stats)
     }
@@ -2322,31 +2374,40 @@ enum NativePostDevelop {
             guard let base = buf.baseAddress else { return }
             let strideX = Float(width) / Float(pw)
             let strideY = Float(height) / Float(ph)
-            for py in 0..<ph {
-                let y0 = min(height - 1, Int(Float(py) * strideY))
-                let y1 = min(height, max(y0 + 1, Int(Float(py + 1) * strideY)))
-                let yStep = max(1, (y1 - y0) / 3)
-                for px in 0..<pw {
-                    let x0 = min(width - 1, Int(Float(px) * strideX))
-                    let x1 = min(width, max(x0 + 1, Int(Float(px + 1) * strideX)))
-                    let xStep = max(1, (x1 - x0) / 3)
-                    var sumL: Float = 0
-                    var cnt = 0
-                    var sy = y0
-                    while sy < y1 {
-                        let row = sy * width
-                        var sx = x0
-                        while sx < x1 {
-                            let p = (row + sx) * 3
-                            let lin = applyWBAndCalibration(SIMD3(base[p], base[p + 1], base[p + 2]),
-                                                            params: params, luts: luts)
-                            sumL += log2f(max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z) + eps)
-                            cnt += 1
-                            sx += xStep
+            let src = RawPtr(base: base)
+            let columns = pw, rows = ph
+            let workers = min(16, rows)
+            logLProxy.withUnsafeMutableBufferPointer { buffer in
+                let dst = MutPtr(base: buffer.baseAddress!)
+                // Each worker owns complete rows. Preserve summation order inside every pixel.
+                DispatchQueue.concurrentPerform(iterations: workers) { worker in
+                    for py in (worker * rows / workers)..<((worker + 1) * rows / workers) {
+                        let y0 = min(height - 1, Int(Float(py) * strideY))
+                        let y1 = min(height, max(y0 + 1, Int(Float(py + 1) * strideY)))
+                        let yStep = max(1, (y1 - y0) / 3)
+                        for px in 0..<columns {
+                            let x0 = min(width - 1, Int(Float(px) * strideX))
+                            let x1 = min(width, max(x0 + 1, Int(Float(px + 1) * strideX)))
+                            let xStep = max(1, (x1 - x0) / 3)
+                            var sumL: Float = 0
+                            var cnt = 0
+                            var sy = y0
+                            while sy < y1 {
+                                let row = sy * width
+                                var sx = x0
+                                while sx < x1 {
+                                    let p = (row + sx) * 3
+                                    let lin = applyWBAndCalibration(SIMD3(src.base[p], src.base[p + 1], src.base[p + 2]),
+                                                                    params: params, luts: luts)
+                                    sumL += log2f(max(0, 0.30 * lin.x + 0.59 * lin.y + 0.11 * lin.z) + eps)
+                                    cnt += 1
+                                    sx += xStep
+                                }
+                                sy += yStep
+                            }
+                            dst.base[py * columns + px] = sumL / Float(max(1, cnt))
                         }
-                        sy += yStep
                     }
-                    logLProxy[py * pw + px] = sumL / Float(max(1, cnt))
                 }
             }
         }

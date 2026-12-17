@@ -43,8 +43,7 @@ struct CanvasView: View {
     }
 }
 
-/// What the window is working on: a save or export, then the render. The preview is never final
-/// without saying so. A failed render stays as a warning that shows the engine's message.
+/// Keep native post edits quiet while preserving save, export and error feedback.
 private struct RenderStatusLabel: View {
     let session: PhotoSession
     @State private var showsError = false
@@ -55,7 +54,7 @@ private struct RenderStatusLabel: View {
         if session.isRenderingDetail { return "Rendering full resolution…" }
         if session.renderStatus == .refining {
             if session.postDevelop.isActive {
-                return PostRenderMode.current.usesLightroom ? "Rendering with Lightroom Classic…" : "Rendering post-develop…"
+                return PostRenderMode.current.usesLightroom ? "Rendering with Lightroom Classic…" : nil
             }
             return "Rendering grain and halation…"
         }
